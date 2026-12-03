@@ -5,9 +5,11 @@ Comfy2Deadline - Blender panel & workflow patcher for submitting ComfyUI jobs to
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import textwrap
@@ -393,6 +395,143 @@ def format_image_token(preset, index_1based):
         return f"<Picture {int(index_1based)}>"
 
 
+def order_pools(pools):
+    """Put real pools first in original order, placing 'none' last (or ['none'] if empty)."""
+    cleaned = []
+    seen = set()
+    for p in pools or []:
+        name = (p or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    real = [p for p in cleaned if p.lower() != "none"]
+    nones = [p for p in cleaned if p.lower() == "none"]
+    ordered = real + nones
+    return ordered or ["none"]
+
+
+def read_image_dimensions(filepath):
+    """Read (width, height) from PNG/JPEG/WEBP/BMP/GIF/TIFF headers without loading pixels."""
+    if not filepath or not os.path.isfile(filepath):
+        return None
+    try:
+        with open(filepath, "rb") as f:
+            head = f.read(32)
+            if len(head) < 10:
+                return None
+
+            # PNG
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                w, h = struct.unpack(">II", head[16:24])
+                return (w, h) if w > 0 and h > 0 else None
+
+            # GIF
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                w, h = struct.unpack("<HH", head[6:10])
+                return (w, h) if w > 0 and h > 0 else None
+
+            # BMP
+            if head[:2] == b"BM" and len(head) >= 26:
+                dib_size = struct.unpack("<I", head[14:18])[0]
+                if dib_size == 12:
+                    w, h = struct.unpack("<HH", head[18:22])
+                else:
+                    w, h = struct.unpack("<ii", head[18:26])
+                    h = abs(h)
+                return (w, h) if w > 0 and h > 0 else None
+
+            # WEBP
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunk = head[12:16]
+                if chunk == b"VP8 " and len(head) >= 30:
+                    w = struct.unpack("<H", head[26:28])[0] & 0x3FFF
+                    h = struct.unpack("<H", head[28:30])[0] & 0x3FFF
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8L" and len(head) >= 25:
+                    b0, b1, b2, b3 = head[21:25]
+                    w = 1 + (((b1 & 0x3F) << 8) | b0)
+                    h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                    return (w, h) if w > 0 and h > 0 else None
+                if chunk == b"VP8X" and len(head) >= 30:
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return (w, h) if w > 0 and h > 0 else None
+
+            # JPEG
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                sof_markers = {
+                    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                }
+                while True:
+                    b = f.read(1)
+                    while b == b"\xff":
+                        b = f.read(1)
+                    if not b:
+                        break
+                    marker = b[0]
+                    if marker in (0xD8, 0xD9, 0x00) or (0xD0 <= marker <= 0xD7):
+                        continue
+                    seg_len_bytes = f.read(2)
+                    if len(seg_len_bytes) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_bytes)[0]
+                    if marker in sof_markers:
+                        data = f.read(5)
+                        if len(data) == 5:
+                            h, w = struct.unpack(">HH", data[1:5])
+                            return (w, h) if w > 0 and h > 0 else None
+                        break
+                    if seg_len < 2:
+                        break
+                    f.seek(seg_len - 2, os.SEEK_CUR)
+
+            # TIFF
+            if head[:4] in (b"II*\x00", b"MM\x00*"):
+                endian = "<" if head[:2] == b"II" else ">"
+                ifd_offset = struct.unpack(endian + "I", head[4:8])[0]
+                f.seek(ifd_offset)
+                count_bytes = f.read(2)
+                if len(count_bytes) == 2:
+                    num_entries = struct.unpack(endian + "H", count_bytes)[0]
+                    w = h = None
+                    for _ in range(num_entries):
+                        entry = f.read(12)
+                        if len(entry) < 12:
+                            break
+                        tag, typ, _cnt = struct.unpack(endian + "HHI", entry[:8])
+                        if tag in (256, 257):
+                            val = struct.unpack(endian + ("H" if typ == 3 else "I"), entry[8:10] if typ == 3 else entry[8:12])[0]
+                            if tag == 256:
+                                w = val
+                            else:
+                                h = val
+                    if w and h:
+                        return (w, h)
+    except Exception:
+        return None
+    return None
+
+
+def compute_output_dimensions(src_w, src_h, megapixels, multiple=32):
+    """Match ComfyUI ResizeImageMaskNode ('scale total pixels' -> 'scale to multiple')."""
+    if not src_w or not src_h or src_w <= 0 or src_h <= 0:
+        return None
+    total = int(float(megapixels) * 1024 * 1024)
+    if total <= 0:
+        return None
+    scale_by = math.sqrt(total / (src_w * src_h))
+    w = max(1, round(src_w * scale_by))
+    h = max(1, round(src_h * scale_by))
+    if multiple and multiple > 1:
+        mw = (w // multiple) * multiple
+        mh = (h // multiple) * multiple
+        if mw > 0 and mh > 0:
+            w, h = mw, mh
+    return (w, h)
+
+
 # ---------------------------------------------------------------------------
 # Blender UI, Staging & Deadline Integration
 # ---------------------------------------------------------------------------
@@ -404,6 +543,8 @@ if bpy is not None:
     _CACHED_POOLS = None
     _PREVIEW_COLLECTION = None
     _MAX_PREVIEW_CACHE = 64
+    _IMAGE_DIM_CACHE = {}
+    _SUPPRESS_ENUM_CALLBACKS = False
 
     def _ensure_preview_collection():
         global _PREVIEW_COLLECTION
@@ -471,13 +612,56 @@ if bpy is not None:
         col = container.column(align=True)
         if icon_id:
             col.template_icon(icon_value=icon_id, scale=scale)
-        op = col.operator("comfy2deadline.insert_token", text=f"Insert {token}", icon="ADD")
-        op.token = token
+        row = col.row()
+        row.alignment = "CENTER"
+        row.label(text=token)
+
+    def _get_cached_file_dimensions(filepath):
+        if not filepath:
+            return None
+        try:
+            abs_path = bpy.path.abspath(filepath)
+        except Exception:
+            abs_path = filepath
+        if not abs_path or not os.path.isfile(abs_path):
+            return None
+        try:
+            mtime = int(os.path.getmtime(abs_path))
+        except OSError:
+            mtime = 0
+        key = (abs_path, mtime)
+        if key not in _IMAGE_DIM_CACHE:
+            if len(_IMAGE_DIM_CACHE) >= 128:
+                _IMAGE_DIM_CACHE.clear()
+            _IMAGE_DIM_CACHE[key] = read_image_dimensions(abs_path)
+        return _IMAGE_DIM_CACHE[key]
+
+    def _get_source_image_dimensions(settings, scene):
+        mode = settings.source_mode
+        if mode == "FILE":
+            return _get_cached_file_dimensions(settings.source_image_path)
+        if mode == "BLENDER_IMAGE" and settings.source_blender_image is not None:
+            img = settings.source_blender_image
+            try:
+                w, h = int(img.size[0]), int(img.size[1])
+                if w > 0 and h > 0:
+                    return (w, h)
+            except Exception:
+                pass
+            if img.filepath:
+                return _get_cached_file_dimensions(img.filepath)
+            return None
+        if mode == "RENDER_RESULT" and scene is not None:
+            try:
+                pct = scene.render.resolution_percentage / 100.0
+                w = max(1, int(round(scene.render.resolution_x * pct)))
+                h = max(1, int(round(scene.render.resolution_y * pct)))
+                return (w, h)
+            except Exception:
+                return None
+        return None
 
     def _draw_wrapped_text(container, text, width=48, max_lines=8):
-        if not text or not text.strip():
-            container.label(text="(Prompt is empty)", icon="INFO")
-            return
         lines = []
         for raw_line in text.splitlines() or [""]:
             if not raw_line.strip():
@@ -486,10 +670,12 @@ if bpy is not None:
             wrapped = textwrap.wrap(raw_line, width=width, break_long_words=True, break_on_hyphens=False)
             lines.extend(wrapped or [""])
         truncated = len(lines) > max_lines
+        col = container.column(align=True)
+        col.scale_y = 0.75
         for line in lines[:max_lines]:
-            container.label(text=line if line else " ")
+            col.label(text=line if line else " ")
         if truncated:
-            container.label(text=f"... ({len(lines) - max_lines} more line(s) - click Multi-line to view all)")
+            col.label(text=f"... ({len(lines) - max_lines} more line(s))")
 
     def _resolve_ext_root():
         getter = globals().get("get_ext_root")
@@ -541,22 +727,29 @@ if bpy is not None:
         return os.path.join(_get_config_dir(), "comfy2deadline_config.json")
 
     def _load_pools_cache():
-        path = _get_pools_cache_path()
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                pools = data.get("pools")
-                if isinstance(pools, list) and pools:
-                    return pools
-            except Exception:
-                pass
+        candidates = [
+            _get_pools_cache_path(),
+            os.path.join(_get_config_dir(), "blender_deadline_pools.json"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    pools = data.get("pools")
+                    if isinstance(pools, list) and pools:
+                        ordered = order_pools(pools)
+                        if any(p.lower() != "none" for p in ordered):
+                            return ordered
+                except Exception:
+                    pass
         return None
 
     def _save_pools_cache(pools):
         try:
+            ordered = order_pools(pools)
             with open(_get_pools_cache_path(), "w", encoding="utf-8") as f:
-                json.dump({"pools": pools, "timestamp": time.time()}, f)
+                json.dump({"pools": ordered, "timestamp": time.time()}, f)
         except Exception as exc:
             print(f"Comfy2Deadline: Failed to save pools cache: {exc}")
 
@@ -576,7 +769,7 @@ if bpy is not None:
             if res.returncode == 0:
                 pools = [p.strip() for p in res.stdout.splitlines() if p.strip()]
                 if pools:
-                    return pools
+                    return order_pools(pools)
         except Exception as exc:
             print(f"Comfy2Deadline: Failed to query Deadline pools: {exc}")
         return ["none"]
@@ -604,8 +797,56 @@ if bpy is not None:
         global _ENUM_POOLS_CACHE, _CACHED_POOLS
         if _CACHED_POOLS is None:
             _CACHED_POOLS = _load_pools_cache() or ["none"]
+        _CACHED_POOLS = order_pools(_CACHED_POOLS)
         _ENUM_POOLS_CACHE = [(p, p, f"Submit to Deadline pool '{p}'") for p in _CACHED_POOLS]
         return _ENUM_POOLS_CACHE
+
+    def _ensure_first_real_pool(settings):
+        pools = order_pools(_CACHED_POOLS or _load_pools_cache() or ["none"])
+        first_real = next((p for p in pools if p.lower() != "none"), None)
+        if first_real and (not settings.deadline_pool or settings.deadline_pool.lower() == "none"):
+            try:
+                settings.deadline_pool = first_real
+            except Exception:
+                pass
+
+    def _restore_saved_enums(settings):
+        global _SUPPRESS_ENUM_CALLBACKS
+        _SUPPRESS_ENUM_CALLBACKS = True
+        try:
+            if settings.saved_preset_id and settings.saved_preset_id in _PRESET_OBJECTS:
+                try:
+                    settings.preset = settings.saved_preset_id
+                except Exception:
+                    pass
+            elif not settings.saved_preset_id and settings.preset and settings.preset != "NONE":
+                settings.saved_preset_id = settings.preset
+
+            pool_ids = {item[0] for item in get_pool_items(settings, getattr(bpy, "context", None))}
+            if settings.saved_pool_name and settings.saved_pool_name in pool_ids:
+                try:
+                    settings.deadline_pool = settings.saved_pool_name
+                except Exception:
+                    pass
+            else:
+                _ensure_first_real_pool(settings)
+                if settings.deadline_pool and settings.deadline_pool.lower() != "none":
+                    settings.saved_pool_name = settings.deadline_pool
+        finally:
+            _SUPPRESS_ENUM_CALLBACKS = False
+
+    def _scene_has_saved_settings(settings):
+        return bool(
+            settings.is_initialized
+            or settings.output_dir
+            or settings.source_image_path
+            or settings.source_blender_image is not None
+            or settings.prompt
+            or len(settings.ref_images) > 0
+            or settings.saved_preset_id
+            or settings.saved_pool_name
+            or settings.use_custom_workflow
+        )
 
     def _save_user_prefs(settings):
         try:
@@ -632,10 +873,25 @@ if bpy is not None:
             if data.get("priority"):
                 s.job_priority = int(data["priority"])
             pool = data.get("pool")
-            if pool and any(item[0] == pool for item in get_pool_items(s, bpy.context)):
-                s.deadline_pool = pool
+            if pool and pool.lower() != "none":
+                s.saved_pool_name = pool
         except Exception:
             pass
+
+    def _restore_or_init_scene(scene):
+        if not scene or not hasattr(scene, "comfy2deadline"):
+            return
+        s = scene.comfy2deadline
+        if _scene_has_saved_settings(s):
+            _restore_saved_enums(s)
+            s.is_initialized = True
+        else:
+            _load_user_prefs_into_scene(scene)
+            _apply_preset_defaults_to_settings(s)
+            _restore_saved_enums(s)
+            if not s.saved_preset_id and s.preset and s.preset != "NONE":
+                s.saved_preset_id = s.preset
+            s.is_initialized = True
 
     def _get_active_preset_and_workflow(settings):
         if settings.use_custom_workflow:
@@ -684,7 +940,15 @@ if bpy is not None:
             print(f"Comfy2Deadline: Could not load preset defaults: {exc}")
 
     def on_preset_changed(self, context):
+        if _SUPPRESS_ENUM_CALLBACKS:
+            return
+        self.saved_preset_id = self.preset
         _apply_preset_defaults_to_settings(self)
+
+    def on_pool_changed(self, context):
+        if _SUPPRESS_ENUM_CALLBACKS:
+            return
+        self.saved_pool_name = self.deadline_pool
 
     def _sanitize_filename(name):
         cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
@@ -732,10 +996,6 @@ if bpy is not None:
         raise ValueError(f"Unknown image source mode: {mode}")
 
     def _get_prompt_text(settings):
-        if settings.use_text_block:
-            if not settings.prompt_text_block:
-                raise ValueError("Use Text Datablock is enabled, but no Text datablock is selected.")
-            return settings.prompt_text_block.as_string()
         return settings.prompt
 
     def _prepare_patched_workflow_and_images(context, temp_dir):
@@ -869,16 +1129,6 @@ if bpy is not None:
             description="Prompt / edit instruction (reference images as <Picture 1>, <Picture 2>, ...)",
             default="",
         )
-        use_text_block: BoolProperty(
-            name="Use Text Datablock",
-            description="Read a multi-line prompt from a Blender Text datablock",
-            default=False,
-        )
-        prompt_text_block: PointerProperty(
-            name="Prompt Text",
-            type=bpy.types.Text,
-            description="Blender Text datablock containing the prompt",
-        )
         megapixels: FloatProperty(
             name="Target Megapixels",
             description="Canvas megapixel target (4 MP for fast tests, 16 MP native for MiniMax H3)",
@@ -941,11 +1191,8 @@ if bpy is not None:
             name="Pool",
             description="Deadline pool to submit the ComfyUI job to",
             items=get_pool_items,
-        )
-        deadline_group: StringProperty(
-            name="Group",
-            description="Optional Deadline group",
-            default="",
+            default=0,
+            update=on_pool_changed,
         )
         job_priority: IntProperty(
             name="Priority",
@@ -962,6 +1209,18 @@ if bpy is not None:
         last_job_id: StringProperty(
             name="Last Job ID",
             default="",
+        )
+        is_initialized: BoolProperty(
+            default=False,
+            options={"HIDDEN"},
+        )
+        saved_preset_id: StringProperty(
+            default="",
+            options={"HIDDEN"},
+        )
+        saved_pool_name: StringProperty(
+            default="",
+            options={"HIDDEN"},
         )
 
     # -----------------------------------------------------------------------
@@ -989,94 +1248,22 @@ if bpy is not None:
             self.report({"INFO"}, "Loaded preset defaults.")
             return {"FINISHED"}
 
-    class COMFY2DEADLINE_OT_edit_prompt_text(bpy.types.Operator):
-        bl_idname = "comfy2deadline.edit_prompt_text"
-        bl_label = "Edit Multi-line Prompt"
-        bl_description = "Create/open a Blender Text datablock for multi-line prompt editing"
-
-        def execute(self, context):
-            settings = context.scene.comfy2deadline
-            txt = settings.prompt_text_block
-            if txt is None:
-                txt = bpy.data.texts.get("Comfy2Deadline_Prompt")
-                if txt is None:
-                    txt = bpy.data.texts.new("Comfy2Deadline_Prompt")
-                settings.prompt_text_block = txt
-            if not txt.as_string().strip() and settings.prompt:
-                txt.clear()
-                txt.write(settings.prompt)
-            settings.use_text_block = True
-
-            best_area = None
-            best_size = 0
-            skip = {"PROPERTIES", "OUTLINER", "INFO", "STATUSBAR", "HEADER", "TOPBAR", "PREFERENCES"}
-            for area in context.screen.areas:
-                if area.type in skip:
-                    continue
-                sz = area.width * area.height
-                if sz > best_size:
-                    best_size = sz
-                    best_area = area
-
-            if best_area:
-                best_area.type = "TEXT_EDITOR"
-                for space in best_area.spaces:
-                    if space.type == "TEXT_EDITOR":
-                        space.text = txt
-                        space.show_word_wrap = True
-                        space.show_line_numbers = False
-                        space.show_syntax_highlight = False
-                        break
-
-            self.report({"INFO"}, f"Editing prompt in Text datablock '{txt.name}'")
-            return {"FINISHED"}
-
     class COMFY2DEADLINE_OT_insert_token(bpy.types.Operator):
         bl_idname = "comfy2deadline.insert_token"
         bl_label = "Insert Image Token"
-        bl_description = "Insert this image reference token into the prompt (at cursor in Text Block mode)"
+        bl_description = "Append this image reference token to the prompt"
 
         token: StringProperty(default="<Picture 1>")
 
         def execute(self, context):
             settings = context.scene.comfy2deadline
             token = self.token or "<Picture 1>"
-
-            if settings.use_text_block:
-                txt = settings.prompt_text_block
-                if txt is None:
-                    txt = bpy.data.texts.get("Comfy2Deadline_Prompt") or bpy.data.texts.new("Comfy2Deadline_Prompt")
-                    if not txt.as_string().strip() and settings.prompt:
-                        txt.write(settings.prompt)
-                    settings.prompt_text_block = txt
-
-                insert_str = token
-                try:
-                    line_body = txt.current_line.body if txt.current_line else ""
-                    char_idx = getattr(txt, "current_character", len(line_body))
-                    before = line_body[:char_idx]
-                    if before and not before[-1].isspace():
-                        insert_str = " " + insert_str
-                    after = line_body[char_idx:]
-                    if after and not after[0].isspace():
-                        insert_str = insert_str + " "
-                except Exception:
-                    pass
-
-                txt.write(insert_str)
-                for window in context.window_manager.windows:
-                    for area in window.screen.areas:
-                        if area.type == "TEXT_EDITOR":
-                            area.tag_redraw()
-                self.report({"INFO"}, f"Inserted {token} at cursor in '{txt.name}'")
+            cur = settings.prompt or ""
+            if cur and not cur[-1].isspace():
+                settings.prompt = f"{cur} {token}"
             else:
-                cur = settings.prompt or ""
-                if cur and not cur[-1].isspace():
-                    settings.prompt = f"{cur} {token}"
-                else:
-                    settings.prompt = f"{cur}{token}"
-                self.report({"INFO"}, f"Appended {token} to prompt (switch to Text Block for cursor insertion)")
-
+                settings.prompt = f"{cur}{token}"
+            self.report({"INFO"}, f"Added {token} to prompt")
             return {"FINISHED"}
 
     class COMFY2DEADLINE_OT_add_ref_image(bpy.types.Operator):
@@ -1153,6 +1340,7 @@ if bpy is not None:
             pools = _query_deadline_pools_from_server()
             _CACHED_POOLS = pools
             _save_pools_cache(pools)
+            _restore_saved_enums(context.scene.comfy2deadline)
             self.report({"INFO"}, f"Pools updated: {', '.join(pools)}")
             return {"FINISHED"}
 
@@ -1229,8 +1417,6 @@ if bpy is not None:
                         f.write(f"ChunkSize={batch_size}\n")
                         f.write(f"Priority={int(settings.job_priority)}\n")
                         f.write(f"Pool={settings.deadline_pool}\n")
-                        if settings.deadline_group.strip():
-                            f.write(f"Group={settings.deadline_group.strip()}\n")
                         if settings.submit_suspended:
                             f.write("InitialStatus=Suspended\n")
                         f.write(f"OutputDirectory0={out_dir}\n")
@@ -1361,10 +1547,7 @@ if bpy is not None:
 
         # 4. Prompt & Preset Parameters
         box = layout.box()
-        p_row = box.row()
-        p_row.label(text="Prompt", icon="TEXT")
-        p_row.prop(settings, "use_text_block", text="Text Block")
-        p_row.operator("comfy2deadline.edit_prompt_text", text="Multi-line", icon="GREASEPENCIL")
+        box.label(text="Prompt", icon="TEXT")
 
         token_row = box.row(align=True)
         token_row.label(text="Tokens:")
@@ -1374,16 +1557,10 @@ if bpy is not None:
             op = token_row.operator("comfy2deadline.insert_token", text=tok)
             op.token = tok
 
-        if settings.use_text_block:
-            box.prop(settings, "prompt_text_block", text="Text")
-            preview_text = settings.prompt_text_block.as_string() if settings.prompt_text_block else ""
-            box.label(text="Click a token to insert at cursor in Text Editor", icon="INFO")
-        else:
-            box.prop(settings, "prompt", text="")
-            preview_text = settings.prompt
-
-        preview_box = box.box()
-        _draw_wrapped_text(preview_box, preview_text)
+        box.prop(settings, "prompt", text="")
+        if settings.prompt and settings.prompt.strip():
+            preview_box = box.box()
+            _draw_wrapped_text(preview_box, settings.prompt)
 
         extra_keys = {p.get("key") for p in (active_preset.get("extra_params", []) if active_preset else [])}
         if "megapixels" in extra_keys or "enable_pe" in extra_keys:
@@ -1392,6 +1569,23 @@ if bpy is not None:
                 row.prop(settings, "megapixels")
             if "enable_pe" in extra_keys:
                 row.prop(settings, "enable_pe")
+
+        if "megapixels" in extra_keys:
+            src_dims = _get_source_image_dimensions(settings, context.scene)
+            if src_dims:
+                out_dims = compute_output_dimensions(src_dims[0], src_dims[1], settings.megapixels)
+                if out_dims:
+                    box.label(
+                        text=f"Output: {out_dims[0]} x {out_dims[1]} px (from {src_dims[0]} x {src_dims[1]})",
+                        icon="IMAGE_PLANE",
+                    )
+            else:
+                approx_dims = compute_output_dimensions(1000, 1000, settings.megapixels)
+                if approx_dims:
+                    box.label(
+                        text=f"Output: ~{approx_dims[0]} x {approx_dims[1]} px (at 1:1 - load {src_token} for exact size)",
+                        icon="IMAGE_PLANE",
+                    )
 
         # 5. Output & Farm Distribution
         box = layout.box()
@@ -1417,7 +1611,6 @@ if bpy is not None:
         row = box.row(align=True)
         row.prop(settings, "deadline_pool", text="Pool")
         row.operator("comfy2deadline.refresh_pools", text="", icon="FILE_REFRESH")
-        box.prop(settings, "deadline_group", text="Group")
         row = box.row(align=True)
         row.prop(settings, "job_priority", slider=True)
         row.prop(settings, "submit_suspended")
@@ -1452,22 +1645,11 @@ if bpy is not None:
         def draw(self, context):
             draw_comfy2deadline_ui(self.layout, context)
 
-    class TEXT_PT_comfy2deadline(bpy.types.Panel):
-        bl_label = "Comfy2Deadline"
-        bl_idname = "TEXT_PT_comfy2deadline"
-        bl_space_type = "TEXT_EDITOR"
-        bl_region_type = "UI"
-        bl_category = "Comfy2Deadline"
-
-        def draw(self, context):
-            draw_comfy2deadline_ui(self.layout, context)
-
     _CLASSES = (
         Comfy2DeadlineRefImage,
         Comfy2DeadlineSettings,
         COMFY2DEADLINE_OT_refresh_presets,
         COMFY2DEADLINE_OT_load_defaults,
-        COMFY2DEADLINE_OT_edit_prompt_text,
         COMFY2DEADLINE_OT_insert_token,
         COMFY2DEADLINE_OT_add_ref_image,
         COMFY2DEADLINE_OT_browse_ref_images,
@@ -1478,29 +1660,44 @@ if bpy is not None:
         COMFY2DEADLINE_OT_submit,
         RENDER_PT_comfy2deadline,
         IMAGE_PT_comfy2deadline,
-        TEXT_PT_comfy2deadline,
     )
 
     @persistent
-    def _on_load_post(_dummy):
+    def _comfy2deadline_on_load_post(_dummy):
         for scene in bpy.data.scenes:
-            _load_user_prefs_into_scene(scene)
-            if hasattr(scene, "comfy2deadline") and not scene.comfy2deadline.prompt:
-                _apply_preset_defaults_to_settings(scene.comfy2deadline)
+            _restore_or_init_scene(scene)
 
     def _deferred_init():
+        global _CACHED_POOLS
         try:
             _refresh_preset_cache()
-            if bpy.context and bpy.context.scene:
-                _load_user_prefs_into_scene(bpy.context.scene)
-                if not bpy.context.scene.comfy2deadline.prompt:
-                    _apply_preset_defaults_to_settings(bpy.context.scene.comfy2deadline)
+            cached = _load_pools_cache()
+            if not cached or all(p.lower() == "none" for p in cached):
+                fetched = _query_deadline_pools_from_server()
+                if any(p.lower() != "none" for p in fetched):
+                    _CACHED_POOLS = fetched
+                    _save_pools_cache(fetched)
+            else:
+                _CACHED_POOLS = cached
+
+            if bpy.context and bpy.context.scene and hasattr(bpy.context.scene, "comfy2deadline"):
+                _restore_saved_enums(bpy.context.scene.comfy2deadline)
         except Exception:
             pass
         return None
 
+    def _remove_existing_load_handlers():
+        for h in list(bpy.app.handlers.load_post):
+            if getattr(h, "__name__", "") == "_comfy2deadline_on_load_post":
+                try:
+                    bpy.app.handlers.load_post.remove(h)
+                except Exception:
+                    pass
+
     def register():
+        global _CACHED_POOLS
         _clear_preview_collection()
+        _remove_existing_load_handlers()
         for cls in reversed(_CLASSES):
             try:
                 bpy.utils.unregister_class(cls)
@@ -1514,20 +1711,30 @@ if bpy is not None:
 
         _ensure_preview_collection()
         _refresh_preset_cache()
+        cached_pools = _load_pools_cache()
+        if cached_pools:
+            _CACHED_POOLS = cached_pools
+
         for cls in _CLASSES:
             bpy.utils.register_class(cls)
 
         bpy.types.Scene.comfy2deadline = PointerProperty(type=Comfy2DeadlineSettings)
 
-        if _on_load_post not in bpy.app.handlers.load_post:
-            bpy.app.handlers.load_post.append(_on_load_post)
+        if hasattr(bpy, "data") and hasattr(bpy.data, "scenes"):
+            for scene in bpy.data.scenes:
+                try:
+                    _restore_or_init_scene(scene)
+                except Exception:
+                    pass
 
-        bpy.app.timers.register(_deferred_init, first_interval=0.1)
+        bpy.app.handlers.load_post.append(_comfy2deadline_on_load_post)
+
+        if not _CACHED_POOLS or all(p.lower() == "none" for p in _CACHED_POOLS):
+            bpy.app.timers.register(_deferred_init, first_interval=0.1)
 
     def unregister():
         _clear_preview_collection()
-        if _on_load_post in bpy.app.handlers.load_post:
-            bpy.app.handlers.load_post.remove(_on_load_post)
+        _remove_existing_load_handlers()
         if hasattr(bpy.types.Scene, "comfy2deadline"):
             del bpy.types.Scene.comfy2deadline
         for cls in reversed(_CLASSES):

@@ -477,6 +477,14 @@ def run_task(config):
                 db_url = "sqlite:///" + db_path.replace("\\", "/")
                 cmd.extend(["--database-url", db_url])
 
+            base_dir = config.get("base_directory")
+            if base_dir:
+                cmd.extend(["--base-directory", base_dir])
+
+            for cfg_yaml in config.get("extra_model_paths_configs") or []:
+                if cfg_yaml:
+                    cmd.extend(["--extra-model-paths-config", cfg_yaml])
+
             for arg in config.get("extra_args", []):
                 if arg:
                     cmd.append(arg)

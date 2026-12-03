@@ -9,6 +9,20 @@ from Deadline.Plugins import DeadlinePlugin, PluginType
 from Deadline.Scripting import RepositoryUtils
 
 
+def _split_extra_args(raw):
+    if not raw or not raw.strip():
+        return []
+    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned = []
+        for tok in tokens:
+            if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
 def GetDeadlinePlugin():
     return ComfyUIDeadlinePlugin()
 
@@ -78,17 +92,44 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
         except Exception:
             pass
 
-    def _resolve_install_and_python(self):
+    def _expand_and_map(self, path_str):
+        expanded = os.path.expandvars((path_str or "").strip())
+        return RepositoryUtils.CheckPathMapping(expanded)
+
+    def _resolve_base_directory(self):
+        raw_paths = self.GetConfigEntryWithDefault("ComfyUIBaseDirectory", "")
+        candidates = [p.strip() for p in raw_paths.replace(";", "\n").splitlines() if p.strip()]
+        for entry in candidates:
+            mapped = self._expand_and_map(entry)
+            if os.path.isdir(mapped):
+                return mapped
+            self.LogWarning(f"Configured ComfyUIBaseDirectory not found on worker: {mapped}")
+        return ""
+
+    def _resolve_extra_model_paths_configs(self):
+        raw_paths = self.GetConfigEntryWithDefault("ExtraModelPathsConfig", "")
+        candidates = [p.strip() for p in raw_paths.replace(";", "\n").splitlines() if p.strip()]
+        resolved = []
+        for entry in candidates:
+            mapped = self._expand_and_map(entry)
+            if os.path.isfile(mapped):
+                resolved.append(mapped)
+            else:
+                self.LogWarning(f"Configured ExtraModelPathsConfig not found on worker: {mapped}")
+        return resolved
+
+    def _resolve_install_and_python(self, base_dir=""):
         raw_paths = self.GetConfigEntryWithDefault("ComfyUIPath", r"C:\ComfyUI_windows_portable")
         install_candidates = [p.strip() for p in raw_paths.replace(";", "\n").splitlines() if p.strip()]
         configured_python = self.GetConfigEntryWithDefault("ComfyUIPythonExecutable", "").strip()
 
         checked_details = []
         for root in install_candidates:
-            mapped_root = RepositoryUtils.CheckPathMapping(root)
+            mapped_root = self._expand_and_map(root)
             main_py = None
             for candidate in (
                 os.path.join(mapped_root, "ComfyUI", "main.py"),
+                os.path.join(mapped_root, "resources", "ComfyUI", "main.py"),
                 os.path.join(mapped_root, "main.py"),
             ):
                 if os.path.isfile(candidate):
@@ -100,7 +141,7 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
                 continue
 
             if configured_python:
-                py_candidate = RepositoryUtils.CheckPathMapping(configured_python)
+                py_candidate = self._expand_and_map(configured_python)
                 if not os.path.isabs(py_candidate):
                     py_candidate = os.path.join(mapped_root, py_candidate)
                 if os.path.isfile(py_candidate):
@@ -118,6 +159,14 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
                 (os.path.join(mapped_root, "venv", "bin", "python"), False),
                 (os.path.join(mapped_root, ".venv", "bin", "python"), False),
             ]
+            if base_dir:
+                auto_python_candidates.extend([
+                    (os.path.join(base_dir, ".venv", "Scripts", "python.exe"), False),
+                    (os.path.join(base_dir, "venv", "Scripts", "python.exe"), False),
+                    (os.path.join(base_dir, ".venv", "bin", "python"), False),
+                    (os.path.join(base_dir, "venv", "bin", "python"), False),
+                ])
+
             found_py = None
             for py_path, is_emb in auto_python_candidates:
                 if os.path.isfile(py_path):
@@ -126,7 +175,7 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
 
             if found_py:
                 return mapped_root, main_py, found_py[0], found_py[1]
-            checked_details.append(f"Found {main_py} but no Python executable in {mapped_root}")
+            checked_details.append(f"Found {main_py} but no Python executable in {mapped_root}" + (f" or {base_dir}" if base_dir else ""))
 
         detail_str = "; ".join(checked_details) if checked_details else "ComfyUIPath is empty"
         self.FailRender(f"Could not locate a valid ComfyUI installation and Python executable. Checked: {detail_str}")
@@ -164,7 +213,9 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
         self.LogInfo("ComfyUI plugin PreRenderTasks starting...")
 
         existing_url = self.GetConfigEntryWithDefault("ExistingServerUrl", "").strip()
-        install_root, main_py, python_exe, is_embedded = self._resolve_install_and_python()
+        base_dir = self._resolve_base_directory()
+        extra_model_configs = self._resolve_extra_model_paths_configs()
+        install_root, main_py, python_exe, is_embedded = self._resolve_install_and_python(base_dir=base_dir)
         if not python_exe:
             return
 
@@ -173,6 +224,10 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
         self.LogInfo(f"Using ComfyUI install: {install_root}")
         self.LogInfo(f"Using main.py: {main_py}")
         self.LogInfo(f"Using Python executable: {self.python_exe} (isolated={self.use_isolated_flag})")
+        if base_dir:
+            self.LogInfo(f"Using ComfyUI base directory: {base_dir}")
+        for cfg_yaml in extra_model_configs:
+            self.LogInfo(f"Using extra model paths config: {cfg_yaml}")
 
         workflow_path = self._resolve_workflow_file()
         if not workflow_path:
@@ -203,7 +258,7 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
         extra_args_str = self.GetConfigEntryWithDefault("ExtraArgs", "").strip()
         job_extra_args = self.GetPluginInfoEntryWithDefault("ExtraArgs", "").strip()
         combined_extra = f"{extra_args_str} {job_extra_args}".strip()
-        extra_args = shlex.split(combined_extra, posix=(os.name != "nt")) if combined_extra else []
+        extra_args = _split_extra_args(combined_extra)
 
         seed_targets_raw = self.GetPluginInfoEntryWithDefault("SeedTargetsJson", "").strip()
         seed_targets = None
@@ -220,6 +275,8 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
             "main_py": main_py,
             "python_exe": self.python_exe,
             "use_isolated_flag": self.use_isolated_flag,
+            "base_directory": base_dir,
+            "extra_model_paths_configs": extra_model_configs,
             "port": port,
             "cuda_device": gpu_index,
             "extra_args": extra_args,

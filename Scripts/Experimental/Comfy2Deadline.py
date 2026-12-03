@@ -802,12 +802,19 @@ if bpy is not None:
             description="Base filename prefix for generated images (each output appends _0001, _0002, ...)",
             default="comfy_edit",
         )
-        num_outputs: IntProperty(
-            name="Number of Outputs",
-            description="Number of variations/outputs to generate across Deadline render nodes",
+        num_tasks: IntProperty(
+            name="Tasks",
+            description="Number of parallel Deadline tasks across render nodes",
             default=4,
             min=1,
             max=200,
+        )
+        batch_size: IntProperty(
+            name="Batch Size",
+            description="Outputs rendered per Deadline task (keeps ComfyUI models loaded in VRAM across the batch)",
+            default=1,
+            min=1,
+            max=100,
         )
         seed_mode: EnumProperty(
             name="Seed Mode",
@@ -1056,7 +1063,9 @@ if bpy is not None:
                     )
                     preset_label = preset.get("name", "ComfyUI")
                     job_name = settings.job_name.strip() or f"{blend_stem}_{preset_label}_{settings.filename_prefix}"
-                    num_outputs = max(1, int(settings.num_outputs))
+                    num_tasks = max(1, int(settings.num_tasks))
+                    batch_size = max(1, int(settings.batch_size))
+                    total_outputs = num_tasks * batch_size
 
                     job_info_path = os.path.join(tmp_dir, "job_info.job")
                     plugin_info_path = os.path.join(tmp_dir, "plugin_info.plugin")
@@ -1064,8 +1073,8 @@ if bpy is not None:
                     with open(job_info_path, "w", encoding="utf-8") as f:
                         f.write("Plugin=ComfyUI\n")
                         f.write(f"Name={job_name}\n")
-                        f.write(f"Frames=1-{num_outputs}\n")
-                        f.write("ChunkSize=1\n")
+                        f.write(f"Frames=1-{total_outputs}\n")
+                        f.write(f"ChunkSize={batch_size}\n")
                         f.write(f"Priority={int(settings.job_priority)}\n")
                         f.write(f"Pool={settings.deadline_pool}\n")
                         if settings.deadline_group.strip():
@@ -1119,7 +1128,7 @@ if bpy is not None:
 
                     settings.last_job_id = job_id
                     _save_user_prefs(settings)
-                    msg = f"Submitted ComfyUI job '{job_name}' ({num_outputs} output(s))"
+                    msg = f"Submitted ComfyUI job '{job_name}' ({total_outputs} outputs: {num_tasks} task(s) x {batch_size}/task)"
                     if job_id:
                         msg += f" - JobID: {job_id}"
                     self.report({"INFO"}, msg)
@@ -1222,8 +1231,14 @@ if bpy is not None:
         box.prop(settings, "filename_prefix", text="Prefix")
 
         row = box.row(align=True)
-        row.prop(settings, "num_outputs")
-        row.prop(settings, "seed_mode", text="Seed")
+        row.prop(settings, "num_tasks")
+        row.prop(settings, "batch_size")
+        total_outputs = settings.num_tasks * settings.batch_size
+        box.label(
+            text=f"Total: {total_outputs} output(s) ({settings.num_tasks} task(s) x {settings.batch_size}/task)",
+            icon="INFO",
+        )
+        box.prop(settings, "seed_mode", text="Seed")
         if settings.seed_mode in ("increment", "fixed"):
             box.prop(settings, "base_seed")
 

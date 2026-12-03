@@ -22,7 +22,7 @@ Label=ComfyUI Installation Paths
 Category=Configuration
 Index=0
 Default=C:\ComfyUI_windows_portable
-Description=One ComfyUI installation path per line (local drive letters or UNC paths). Workers try each entry in order and pick the first valid install containing ComfyUI\main.py or main.py.
+Description=One ComfyUI installation path per line (local drive letters, UNC paths, or Windows env vars like %LOCALAPPDATA%\Programs\ComfyUI). Workers try each entry in order and pick the first valid install containing ComfyUI\main.py, resources\ComfyUI\main.py, or main.py.
 
 [ComfyUIPythonExecutable]
 Type=filename
@@ -30,13 +30,29 @@ Label=ComfyUI Python Executable (Optional)
 Category=Configuration
 Index=1
 Default=
-Description=Optional Python executable path (absolute or relative to the ComfyUI installation path). Leave empty to auto-detect python_embeded\python.exe or a venv inside the install folder.
+Description=Optional Python executable path (absolute, relative to the ComfyUI installation path, or using env vars). Leave empty to auto-detect python_embeded\python.exe or a venv/.venv inside the installation or ComfyUIBaseDirectory.
+
+[ComfyUIBaseDirectory]
+Type=multilinemultifilename
+Label=ComfyUI Base / User Data Directory (Optional)
+Category=Configuration
+Index=2
+Default=
+Description=Optional ComfyUI Desktop base directory (one path per line, e.g. I:\Comfy\ComfyFiles or %USERPROFILE%\Documents\ComfyUI). The first existing folder is passed via --base-directory and searched for .venv\Scripts\python.exe when ComfyUIPythonExecutable is blank.
+
+[ExtraModelPathsConfig]
+Type=multilinemultifilename
+Label=Extra Model Paths Config YAML (Optional)
+Category=Configuration
+Index=3
+Default=
+Description=Optional path(s) to extra_model_paths.yaml or extra_models_config.yaml (one per line, supports env vars like %APPDATA%\ComfyUI\extra_models_config.yaml). Each existing file is passed via --extra-model-paths-config.
 
 [DefaultOutputDirectory]
 Type=filename
 Label=Default Output Directory (Optional)
 Category=Configuration
-Index=2
+Index=4
 Default=
 Description=Optional fallback network output folder used when a job does not specify OutputDirectory.
 
@@ -46,7 +62,7 @@ Minimum=1024
 Maximum=65000
 Label=Base API Port
 Category=Configuration
-Index=3
+Index=5
 Default=8188
 Description=Base localhost port for the ComfyUI API server (offset by 100 * GPU index; auto-probes next free port if occupied).
 
@@ -54,7 +70,7 @@ Description=Base localhost port for the ComfyUI API server (offset by 100 * GPU 
 Type=string
 Label=Extra ComfyUI Arguments
 Category=Configuration
-Index=4
+Index=6
 Default=
 Description=Optional extra CLI flags appended to ComfyUI main.py (for example: --lowvram --fp8_e4m3fn-unet).
 
@@ -64,7 +80,7 @@ Minimum=30
 Maximum=1800
 Label=Startup Timeout (Seconds)
 Category=Configuration
-Index=5
+Index=7
 Default=300
 Description=Maximum seconds to wait for the local ComfyUI server to become ready.
 
@@ -74,7 +90,7 @@ Minimum=10
 Maximum=600
 Label=HTTP Request Timeout (Seconds)
 Category=Configuration
-Index=6
+Index=8
 Default=60
 Description=Timeout in seconds for ComfyUI HTTP API requests.
 
@@ -82,6 +98,6 @@ Description=Timeout in seconds for ComfyUI HTTP API requests.
 Type=string
 Label=Existing ComfyUI Server URL (Optional)
 Category=Advanced
-Index=7
+Index=9
 Default=
-Description=Optional URL of an already-running ComfyUI instance (e.g. http://127.0.0.1:8188) to reuse instead of launching a headless ComfyUI process per task.
+Description=Optional URL of an already-running ComfyUI instance (e.g. http://127.0.0.1:8188 or http://127.0.0.1:8000 for ComfyUI Desktop) to reuse instead of launching a headless ComfyUI process per task.

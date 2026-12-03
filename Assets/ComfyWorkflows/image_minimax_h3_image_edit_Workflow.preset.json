@@ -12,6 +12,7 @@
   },
   "reference_images": {
     "max_count": 4,
+    "token_format": "<Picture {n}>",
     "targets": [
       {
         "node_id": "34",

@@ -10,10 +10,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import time
 
 try:
     import bpy
+    import bpy.utils.previews
     from bpy.app.handlers import persistent
     from bpy.props import (
         BoolProperty,
@@ -34,7 +36,7 @@ except ImportError:
 # Pure-Python ComfyUI Workflow & Preset Engine (importable without bpy)
 # ---------------------------------------------------------------------------
 
-NON_EXECUTABLE_NODE_TYPES = {"MarkdownNote", "Note"}
+NON_EXECUTABLE_NODE_TYPES = {"MarkdownNote", "Note", "ImageCompare"}
 NON_SERIALIZED_WIDGET_KEYS = {"upload", "control_after_generate"}
 
 COMMON_WIDGET_ORDER = {
@@ -381,6 +383,16 @@ def build_patched_api_workflow(
     return api_prompt
 
 
+def format_image_token(preset, index_1based):
+    """Return the prompt token for the Nth image (e.g. '<Picture 1>', '<Picture 2>')."""
+    ref_cfg = (preset or {}).get("reference_images") or {}
+    fmt = ref_cfg.get("token_format") or "<Picture {n}>"
+    try:
+        return fmt.format(n=int(index_1based))
+    except Exception:
+        return f"<Picture {int(index_1based)}>"
+
+
 # ---------------------------------------------------------------------------
 # Blender UI, Staging & Deadline Integration
 # ---------------------------------------------------------------------------
@@ -390,6 +402,94 @@ if bpy is not None:
     _ENUM_POOLS_CACHE = [("none", "none", "Default pool")]
     _PRESET_OBJECTS = {}
     _CACHED_POOLS = None
+    _PREVIEW_COLLECTION = None
+    _MAX_PREVIEW_CACHE = 64
+
+    def _ensure_preview_collection():
+        global _PREVIEW_COLLECTION
+        if _PREVIEW_COLLECTION is None:
+            _PREVIEW_COLLECTION = bpy.utils.previews.new()
+        return _PREVIEW_COLLECTION
+
+    def _clear_preview_collection():
+        global _PREVIEW_COLLECTION
+        if _PREVIEW_COLLECTION is not None:
+            try:
+                bpy.utils.previews.remove(_PREVIEW_COLLECTION)
+            except Exception:
+                pass
+            _PREVIEW_COLLECTION = None
+
+    def _get_file_preview_icon_id(filepath):
+        if not filepath:
+            return 0
+        try:
+            abs_path = bpy.path.abspath(filepath)
+        except Exception:
+            abs_path = filepath
+        if not abs_path or not os.path.isfile(abs_path):
+            return 0
+        try:
+            mtime = int(os.path.getmtime(abs_path))
+        except OSError:
+            mtime = 0
+        pcoll = _ensure_preview_collection()
+        key = f"{abs_path}|{mtime}"
+        if key not in pcoll:
+            if len(pcoll) >= _MAX_PREVIEW_CACHE:
+                pcoll.clear()
+            try:
+                pcoll.load(key, abs_path, "IMAGE")
+            except Exception:
+                return 0
+        return pcoll[key].icon_id
+
+    def _get_image_preview_icon_id(mode, filepath, blender_image):
+        if mode == "FILE":
+            return _get_file_preview_icon_id(filepath)
+        if mode == "BLENDER_IMAGE" and blender_image is not None:
+            if blender_image.filepath and not blender_image.packed_file and not blender_image.is_dirty:
+                file_icon = _get_file_preview_icon_id(blender_image.filepath)
+                if file_icon:
+                    return file_icon
+            try:
+                prev = blender_image.preview_ensure()
+                return prev.icon_id if prev else 0
+            except Exception:
+                return 0
+        if mode == "RENDER_RESULT":
+            img = bpy.data.images.get("Render Result")
+            if img is not None:
+                try:
+                    prev = img.preview_ensure()
+                    return prev.icon_id if prev else 0
+                except Exception:
+                    return 0
+        return 0
+
+    def _draw_image_preview_and_token(container, icon_id, token, scale=5.0):
+        col = container.column(align=True)
+        if icon_id:
+            col.template_icon(icon_value=icon_id, scale=scale)
+        op = col.operator("comfy2deadline.insert_token", text=f"Insert {token}", icon="ADD")
+        op.token = token
+
+    def _draw_wrapped_text(container, text, width=48, max_lines=8):
+        if not text or not text.strip():
+            container.label(text="(Prompt is empty)", icon="INFO")
+            return
+        lines = []
+        for raw_line in text.splitlines() or [""]:
+            if not raw_line.strip():
+                lines.append("")
+                continue
+            wrapped = textwrap.wrap(raw_line, width=width, break_long_words=True, break_on_hyphens=False)
+            lines.extend(wrapped or [""])
+        truncated = len(lines) > max_lines
+        for line in lines[:max_lines]:
+            container.label(text=line if line else " ")
+        if truncated:
+            container.label(text=f"... ({len(lines) - max_lines} more line(s) - click Multi-line to view all)")
 
     def _resolve_ext_root():
         getter = globals().get("get_ext_root")
@@ -901,9 +1001,10 @@ if bpy is not None:
                 txt = bpy.data.texts.get("Comfy2Deadline_Prompt")
                 if txt is None:
                     txt = bpy.data.texts.new("Comfy2Deadline_Prompt")
-                    if settings.prompt:
-                        txt.write(settings.prompt)
                 settings.prompt_text_block = txt
+            if not txt.as_string().strip() and settings.prompt:
+                txt.clear()
+                txt.write(settings.prompt)
             settings.use_text_block = True
 
             best_area = None
@@ -922,9 +1023,60 @@ if bpy is not None:
                 for space in best_area.spaces:
                     if space.type == "TEXT_EDITOR":
                         space.text = txt
+                        space.show_word_wrap = True
+                        space.show_line_numbers = False
+                        space.show_syntax_highlight = False
                         break
 
             self.report({"INFO"}, f"Editing prompt in Text datablock '{txt.name}'")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_insert_token(bpy.types.Operator):
+        bl_idname = "comfy2deadline.insert_token"
+        bl_label = "Insert Image Token"
+        bl_description = "Insert this image reference token into the prompt (at cursor in Text Block mode)"
+
+        token: StringProperty(default="<Picture 1>")
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            token = self.token or "<Picture 1>"
+
+            if settings.use_text_block:
+                txt = settings.prompt_text_block
+                if txt is None:
+                    txt = bpy.data.texts.get("Comfy2Deadline_Prompt") or bpy.data.texts.new("Comfy2Deadline_Prompt")
+                    if not txt.as_string().strip() and settings.prompt:
+                        txt.write(settings.prompt)
+                    settings.prompt_text_block = txt
+
+                insert_str = token
+                try:
+                    line_body = txt.current_line.body if txt.current_line else ""
+                    char_idx = getattr(txt, "current_character", len(line_body))
+                    before = line_body[:char_idx]
+                    if before and not before[-1].isspace():
+                        insert_str = " " + insert_str
+                    after = line_body[char_idx:]
+                    if after and not after[0].isspace():
+                        insert_str = insert_str + " "
+                except Exception:
+                    pass
+
+                txt.write(insert_str)
+                for window in context.window_manager.windows:
+                    for area in window.screen.areas:
+                        if area.type == "TEXT_EDITOR":
+                            area.tag_redraw()
+                self.report({"INFO"}, f"Inserted {token} at cursor in '{txt.name}'")
+            else:
+                cur = settings.prompt or ""
+                if cur and not cur[-1].isspace():
+                    settings.prompt = f"{cur} {token}"
+                else:
+                    settings.prompt = f"{cur}{token}"
+                self.report({"INFO"}, f"Appended {token} to prompt (switch to Text Block for cursor insertion)")
+
             return {"FINISHED"}
 
     class COMFY2DEADLINE_OT_add_ref_image(bpy.types.Operator):
@@ -1145,6 +1297,7 @@ if bpy is not None:
 
     def draw_comfy2deadline_ui(layout, context):
         settings = context.scene.comfy2deadline
+        active_preset = _PRESET_OBJECTS.get(settings.preset) if not settings.use_custom_workflow else None
 
         # 1. Preset / Workflow
         box = layout.box()
@@ -1160,8 +1313,9 @@ if bpy is not None:
             box.prop(settings, "custom_workflow_path", text="JSON")
 
         # 2. Source Image (<Picture 1>)
+        src_token = format_image_token(active_preset, 1)
         box = layout.box()
-        box.label(text="Source Image (<Picture 1>)", icon="IMAGE_DATA")
+        box.label(text=f"Source Image ({src_token})", icon="IMAGE_DATA")
         box.prop(settings, "source_mode", text="Source")
         if settings.source_mode == "FILE":
             box.prop(settings, "source_image_path", text="Image")
@@ -1173,6 +1327,8 @@ if bpy is not None:
                 text="Will use current Render Result" if has_rr else "No Render Result yet (render first)",
                 icon="INFO" if has_rr else "ERROR",
             )
+        src_icon = _get_image_preview_icon_id(settings.source_mode, settings.source_image_path, settings.source_blender_image)
+        _draw_image_preview_and_token(box, src_icon, src_token, scale=5.0)
 
         # 3. Reference Images (<Picture 2>, <Picture 3>, ...)
         box = layout.box()
@@ -1182,9 +1338,10 @@ if bpy is not None:
         header.operator("comfy2deadline.add_ref_image", text="", icon="ADD")
 
         for idx, item in enumerate(settings.ref_images):
+            ref_token = format_image_token(active_preset, idx + 2)
             sub = box.box()
             row = sub.row(align=True)
-            row.label(text=f"<Picture {idx + 2}>")
+            row.label(text=ref_token)
             row.prop(item, "source_mode", text="")
             up = row.operator("comfy2deadline.move_ref_image", text="", icon="TRIA_UP")
             up.index = idx
@@ -1199,6 +1356,8 @@ if bpy is not None:
                 sub.prop(item, "filepath", text="File")
             else:
                 sub.prop(item, "blender_image", text="Image")
+            ref_icon = _get_image_preview_icon_id(item.source_mode, item.filepath, item.blender_image)
+            _draw_image_preview_and_token(sub, ref_icon, ref_token, scale=4.5)
 
         # 4. Prompt & Preset Parameters
         box = layout.box()
@@ -1207,12 +1366,25 @@ if bpy is not None:
         p_row.prop(settings, "use_text_block", text="Text Block")
         p_row.operator("comfy2deadline.edit_prompt_text", text="Multi-line", icon="GREASEPENCIL")
 
+        token_row = box.row(align=True)
+        token_row.label(text="Tokens:")
+        total_imgs = 1 + len(settings.ref_images)
+        for img_idx in range(1, total_imgs + 1):
+            tok = format_image_token(active_preset, img_idx)
+            op = token_row.operator("comfy2deadline.insert_token", text=tok)
+            op.token = tok
+
         if settings.use_text_block:
             box.prop(settings, "prompt_text_block", text="Text")
+            preview_text = settings.prompt_text_block.as_string() if settings.prompt_text_block else ""
+            box.label(text="Click a token to insert at cursor in Text Editor", icon="INFO")
         else:
             box.prop(settings, "prompt", text="")
+            preview_text = settings.prompt
 
-        active_preset = _PRESET_OBJECTS.get(settings.preset) if not settings.use_custom_workflow else None
+        preview_box = box.box()
+        _draw_wrapped_text(preview_box, preview_text)
+
         extra_keys = {p.get("key") for p in (active_preset.get("extra_params", []) if active_preset else [])}
         if "megapixels" in extra_keys or "enable_pe" in extra_keys:
             row = box.row(align=True)
@@ -1280,12 +1452,23 @@ if bpy is not None:
         def draw(self, context):
             draw_comfy2deadline_ui(self.layout, context)
 
+    class TEXT_PT_comfy2deadline(bpy.types.Panel):
+        bl_label = "Comfy2Deadline"
+        bl_idname = "TEXT_PT_comfy2deadline"
+        bl_space_type = "TEXT_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Comfy2Deadline"
+
+        def draw(self, context):
+            draw_comfy2deadline_ui(self.layout, context)
+
     _CLASSES = (
         Comfy2DeadlineRefImage,
         Comfy2DeadlineSettings,
         COMFY2DEADLINE_OT_refresh_presets,
         COMFY2DEADLINE_OT_load_defaults,
         COMFY2DEADLINE_OT_edit_prompt_text,
+        COMFY2DEADLINE_OT_insert_token,
         COMFY2DEADLINE_OT_add_ref_image,
         COMFY2DEADLINE_OT_browse_ref_images,
         COMFY2DEADLINE_OT_remove_ref_image,
@@ -1295,6 +1478,7 @@ if bpy is not None:
         COMFY2DEADLINE_OT_submit,
         RENDER_PT_comfy2deadline,
         IMAGE_PT_comfy2deadline,
+        TEXT_PT_comfy2deadline,
     )
 
     @persistent
@@ -1316,6 +1500,7 @@ if bpy is not None:
         return None
 
     def register():
+        _clear_preview_collection()
         for cls in reversed(_CLASSES):
             try:
                 bpy.utils.unregister_class(cls)
@@ -1327,6 +1512,7 @@ if bpy is not None:
             except Exception:
                 pass
 
+        _ensure_preview_collection()
         _refresh_preset_cache()
         for cls in _CLASSES:
             bpy.utils.register_class(cls)
@@ -1339,6 +1525,7 @@ if bpy is not None:
         bpy.app.timers.register(_deferred_init, first_interval=0.1)
 
     def unregister():
+        _clear_preview_collection()
         if _on_load_post in bpy.app.handlers.load_post:
             bpy.app.handlers.load_post.remove(_on_load_post)
         if hasattr(bpy.types.Scene, "comfy2deadline"):

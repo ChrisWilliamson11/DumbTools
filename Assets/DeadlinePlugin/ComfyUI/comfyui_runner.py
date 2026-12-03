@@ -25,7 +25,7 @@ import uuid
 
 
 MAX_SEED_VALUE = 2147483647
-NON_EXECUTABLE_NODE_TYPES = {"MarkdownNote", "Note"}
+NON_EXECUTABLE_NODE_TYPES = {"MarkdownNote", "Note", "ImageCompare"}
 NON_SERIALIZED_WIDGET_KEYS = {"upload", "control_after_generate"}
 FILE_OUTPUT_GROUPS = ("images", "gifs", "videos", "audio")
 AUTO_SEED_KEYS = ("seed", "noise_seed", "sampling_mode.seed")
@@ -118,6 +118,20 @@ def convert_ui_workflow_to_api(workflow_data, object_info_fetcher=None):
     # Already API format if it doesn't have the UI 'nodes' list and has class_type entries
     if "nodes" not in workflow_data:
         api_copy = copy.deepcopy(workflow_data)
+        removed_ids = {
+            nid for nid, node in api_copy.items()
+            if isinstance(node, dict) and node.get("class_type") in NON_EXECUTABLE_NODE_TYPES
+        }
+        for nid in removed_ids:
+            api_copy.pop(nid, None)
+        if removed_ids:
+            for node in api_copy.values():
+                if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                    continue
+                for k in list(node["inputs"].keys()):
+                    val = node["inputs"][k]
+                    if isinstance(val, list) and len(val) == 2 and str(val[0]) in removed_ids:
+                        del node["inputs"][k]
         return api_copy
 
     nodes_list = workflow_data.get("nodes", [])
@@ -389,7 +403,12 @@ def _stream_process_output(proc):
         for line in iter(proc.stdout.readline, ""):
             if not line:
                 break
-            sys.stdout.write(f"[ComfyUI] {line}")
+            out_line = f"[ComfyUI] {line}"
+            try:
+                sys.stdout.write(out_line)
+            except UnicodeEncodeError:
+                enc = sys.stdout.encoding or "utf-8"
+                sys.stdout.write(out_line.encode(enc, errors="replace").decode(enc, errors="replace"))
             sys.stdout.flush()
     except Exception:
         pass
@@ -490,12 +509,17 @@ def run_task(config):
                     cmd.append(arg)
 
             print(f"Launching ComfyUI: {' '.join(cmd)}", flush=True)
+            child_env = os.environ.copy()
+            child_env["PYTHONUTF8"] = "1"
+            child_env["PYTHONIOENCODING"] = "utf-8:replace"
             proc = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(os.path.abspath(main_py)),
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
             )
             reader = threading.Thread(target=_stream_process_output, args=(proc,), daemon=True)
@@ -640,6 +664,12 @@ def run_task(config):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(description="Headless ComfyUI runner for Deadline")
     parser.add_argument("--config", required=True, help="Path to task_config.json")
     args = parser.parse_args()

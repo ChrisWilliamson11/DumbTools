@@ -1,5 +1,6 @@
 from __future__ import absolute_import
 
+import glob
 import json
 import os
 import shlex
@@ -112,7 +113,13 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
         resolved = []
         for entry in candidates:
             mapped = self._expand_and_map(entry)
-            if os.path.isfile(mapped):
+            if any(ch in mapped for ch in "*?["):
+                matches = [m for m in sorted(glob.glob(mapped)) if os.path.isfile(m)]
+                if matches:
+                    resolved.extend(matches)
+                else:
+                    self.LogWarning(f"ExtraModelPathsConfig pattern matched no files on worker: {mapped}")
+            elif os.path.isfile(mapped):
                 resolved.append(mapped)
             else:
                 self.LogWarning(f"Configured ExtraModelPathsConfig not found on worker: {mapped}")
@@ -302,6 +309,8 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
 
         self.SetProcessEnvironmentVariable("GIT_PYTHON_REFRESH", "quiet")
         self.SetProcessEnvironmentVariable("PYTHONUNBUFFERED", "1")
+        self.SetProcessEnvironmentVariable("PYTHONUTF8", "1")
+        self.SetProcessEnvironmentVariable("PYTHONIOENCODING", "utf-8:replace")
         try:
             self.SetProcessEnvironmentVariable("DEADLINE_WORKER_NAME", str(self.GetSlaveName() or ""))
             job = self.GetJob()

@@ -46,7 +46,7 @@ Label=Extra Model Paths Config YAML (Optional)
 Category=Configuration
 Index=3
 Default=
-Description=Optional path(s) to extra_model_paths.yaml or extra_models_config.yaml (one per line, supports env vars like %APPDATA%\ComfyUI\extra_models_config.yaml). Each existing file is passed via --extra-model-paths-config.
+Description=Optional path(s) to extra_model_paths.yaml or extra_models_config.yaml (one per line, supports env vars and wildcards like %APPDATA%\Comfy Desktop\instance-model-paths\*.yaml or %APPDATA%\ComfyUI\extra_models_config.yaml). Each matching file is passed via --extra-model-paths-config.
 
 [DefaultOutputDirectory]
 Type=filename

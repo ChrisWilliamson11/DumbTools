@@ -1,0 +1,64 @@
+{
+  "name": "MiniMax H3 Image Edit",
+  "description": "Edit a source image (<Picture 1>) with optional reference images (<Picture 2>, <Picture 3>, ...) using MiniMax H3 Image and Qwen3.5 Prompt Enhancer.",
+  "workflow": "image_minimax_h3_image_edit_Workflow.json",
+  "prompt": {
+    "node_id": "43",
+    "input_name": "value"
+  },
+  "source_image": {
+    "node_id": "45",
+    "input_name": "image"
+  },
+  "reference_images": {
+    "max_count": 4,
+    "targets": [
+      {
+        "node_id": "34",
+        "input_prefix": "images.image",
+        "start_index": 2
+      },
+      {
+        "node_id": "32",
+        "input_prefix": "images.image_",
+        "start_index": 2
+      }
+    ]
+  },
+  "output": {
+    "node_id": "9",
+    "input_name": "filename_prefix"
+  },
+  "seeds": [
+    {
+      "node_id": "38",
+      "input_name": "seed"
+    },
+    {
+      "node_id": "34",
+      "input_name": "sampling_mode.seed"
+    }
+  ],
+  "extra_params": [
+    {
+      "key": "megapixels",
+      "label": "Target Megapixels",
+      "type": "float",
+      "node_id": "56",
+      "input_name": "resize_type.megapixels",
+      "default": 16.0,
+      "min": 1.0,
+      "max": 24.0,
+      "description": "Canvas scale in megapixels (4 MP for faster previews, 16 MP native)."
+    },
+    {
+      "key": "enable_pe",
+      "label": "Enable Prompt Enhancer (PE)",
+      "type": "bool",
+      "node_id": "61",
+      "input_name": "value",
+      "default": true,
+      "description": "Use Qwen3.5 9B to expand your short instruction into a detailed edit description."
+    }
+  ]
+}

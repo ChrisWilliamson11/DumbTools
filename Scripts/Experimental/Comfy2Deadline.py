@@ -1,0 +1,1341 @@
+# Tooltip: Edit ComfyUI workflow presets and submit parallel image outputs to Deadline
+"""
+Comfy2Deadline - Blender panel & workflow patcher for submitting ComfyUI jobs to Thinkbox Deadline.
+"""
+
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+try:
+    import bpy
+    from bpy.app.handlers import persistent
+    from bpy.props import (
+        BoolProperty,
+        CollectionProperty,
+        EnumProperty,
+        FloatProperty,
+        IntProperty,
+        PointerProperty,
+        StringProperty,
+    )
+    from bpy_extras.io_utils import ImportHelper
+except ImportError:
+    bpy = None
+    persistent = None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python ComfyUI Workflow & Preset Engine (importable without bpy)
+# ---------------------------------------------------------------------------
+
+NON_EXECUTABLE_NODE_TYPES = {"MarkdownNote", "Note"}
+NON_SERIALIZED_WIDGET_KEYS = {"upload", "control_after_generate"}
+
+COMMON_WIDGET_ORDER = {
+    "LoadImage": ["image", "upload"],
+    "LoadImageMask": ["image", "channel", "upload"],
+    "SaveImage": ["filename_prefix"],
+    "PreviewImage": [],
+    "KSampler": ["seed", "control_after_generate", "steps", "cfg", "sampler_name", "scheduler", "denoise"],
+    "KSamplerAdvanced": [
+        "add_noise",
+        "noise_seed",
+        "control_after_generate",
+        "steps",
+        "cfg",
+        "sampler_name",
+        "scheduler",
+        "start_at_step",
+        "end_at_step",
+        "return_with_leftover_noise",
+    ],
+    "CLIPTextEncode": ["text"],
+    "CheckpointLoaderSimple": ["ckpt_name"],
+    "UNETLoader": ["unet_name", "weight_dtype"],
+    "CLIPLoader": ["clip_name", "type", "device"],
+    "VAELoader": ["vae_name"],
+    "EmptyLatentImage": ["width", "height", "batch_size"],
+    "PrimitiveStringMultiline": ["value"],
+    "PrimitiveString": ["value"],
+    "PrimitiveBoolean": ["value"],
+    "PrimitiveInt": ["value"],
+    "PrimitiveFloat": ["value"],
+    "StringReplace": ["string", "find", "replace"],
+    "JsonExtractString": ["json_string", "key"],
+    "ComfySwitchNode": ["switch"],
+}
+
+
+def _wrap_widget_value(value):
+    if isinstance(value, list):
+        return {"__value__": value}
+    return value
+
+
+def convert_ui_workflow_to_api(wf_data):
+    """Convert a ComfyUI UI workflow dict into ComfyUI API prompt format (or deep-copy if already API)."""
+    if not isinstance(wf_data, dict):
+        raise ValueError("Workflow JSON must be a dictionary.")
+
+    if "nodes" not in wf_data:
+        return copy.deepcopy(wf_data)
+
+    nodes_list = wf_data.get("nodes", [])
+    links_list = wf_data.get("links", [])
+
+    link_map = {}
+    for link in links_list:
+        if isinstance(link, (list, tuple)) and len(link) >= 5:
+            link_id = link[0]
+            origin_id = str(link[1])
+            origin_slot = int(link[2])
+            link_map[link_id] = [origin_id, origin_slot]
+
+    skipped_ids = set()
+    for node in nodes_list:
+        nid = str(node.get("id"))
+        ntype = node.get("type", "")
+        mode = node.get("mode", 0)
+        if ntype in NON_EXECUTABLE_NODE_TYPES or mode in (2, 4):
+            skipped_ids.add(nid)
+
+    api_prompt = {}
+    for node in nodes_list:
+        nid = str(node.get("id"))
+        if nid in skipped_ids:
+            continue
+
+        ntype = node.get("type")
+        if not ntype:
+            continue
+
+        inputs = {}
+
+        widgets_named = node.get("widgets_values_named")
+        if isinstance(widgets_named, dict) and widgets_named:
+            for key, val in widgets_named.items():
+                if key in NON_SERIALIZED_WIDGET_KEYS:
+                    continue
+                inputs[key] = _wrap_widget_value(copy.deepcopy(val))
+        else:
+            widgets_vals = node.get("widgets_values")
+            if isinstance(widgets_vals, dict):
+                for key, val in widgets_vals.items():
+                    if key in NON_SERIALIZED_WIDGET_KEYS:
+                        continue
+                    inputs[key] = _wrap_widget_value(copy.deepcopy(val))
+            elif isinstance(widgets_vals, list) and widgets_vals:
+                ordered_names = COMMON_WIDGET_ORDER.get(ntype)
+                if ordered_names:
+                    for key, val in zip(ordered_names, widgets_vals):
+                        if key in NON_SERIALIZED_WIDGET_KEYS:
+                            continue
+                        inputs[key] = _wrap_widget_value(copy.deepcopy(val))
+
+        for inp in node.get("inputs", []):
+            inp_name = inp.get("name")
+            link_id = inp.get("link")
+            if inp_name and link_id is not None and link_id in link_map:
+                origin_id, origin_slot = link_map[link_id]
+                if origin_id not in skipped_ids:
+                    inputs[inp_name] = [origin_id, origin_slot]
+
+        entry = {
+            "inputs": inputs,
+            "class_type": ntype,
+        }
+        title = node.get("title")
+        if title:
+            entry["_meta"] = {"title": title}
+        api_prompt[nid] = entry
+
+    return api_prompt
+
+
+def auto_detect_preset(wf_data, filename="custom_workflow.json"):
+    """Heuristically build a preset descriptor for a workflow without a .preset.json sidecar."""
+    api = convert_ui_workflow_to_api(wf_data)
+    stem = os.path.splitext(os.path.basename(filename))[0]
+
+    prompt_target = None
+    source_target = None
+    output_target = None
+    seeds = []
+    ref_targets = []
+
+    for nid, node in api.items():
+        if not isinstance(node, dict):
+            continue
+        ctype = node.get("class_type", "")
+        inputs = node.get("inputs", {})
+        title = node.get("_meta", {}).get("title", "").lower()
+
+        if prompt_target is None:
+            if ctype in ("PrimitiveStringMultiline", "PrimitiveString") and ("user" in title or "prompt" in title) and "system" not in title and "task" not in title:
+                prompt_target = {"node_id": nid, "input_name": "value"}
+            elif ctype == "CLIPTextEncode" and "negative" not in title:
+                prompt_target = {"node_id": nid, "input_name": "text"}
+
+        if source_target is None and ctype in ("LoadImage", "LoadImageMask"):
+            source_target = {"node_id": nid, "input_name": "image"}
+
+        if output_target is None and ctype in ("SaveImage", "SaveVideo", "VHS_VideoCombine") and "filename_prefix" in inputs:
+            output_target = {"node_id": nid, "input_name": "filename_prefix"}
+
+        if "seed" in inputs and not isinstance(inputs["seed"], list):
+            seeds.append({"node_id": nid, "input_name": "seed"})
+        elif "noise_seed" in inputs and not isinstance(inputs["noise_seed"], list):
+            seeds.append({"node_id": nid, "input_name": "noise_seed"})
+        elif "sampling_mode.seed" in inputs and not isinstance(inputs["sampling_mode.seed"], list):
+            seeds.append({"node_id": nid, "input_name": "sampling_mode.seed"})
+
+        if ctype == "TextGenerateV2":
+            ref_targets.append({"node_id": nid, "input_prefix": "images.image", "start_index": 2})
+        elif ctype in ("MiniMaxH3ImageConditioning", "PH3ImageConditioning"):
+            ref_targets.append({"node_id": nid, "input_prefix": "images.image_", "start_index": 2})
+
+    return {
+        "id": stem,
+        "name": stem.replace("_", " "),
+        "description": f"Auto-detected preset from {os.path.basename(filename)}",
+        "workflow": os.path.basename(filename),
+        "prompt": prompt_target,
+        "source_image": source_target,
+        "reference_images": {"max_count": 4, "targets": ref_targets} if ref_targets else {"max_count": 0, "targets": []},
+        "output": output_target,
+        "seeds": seeds,
+        "extra_params": [],
+    }
+
+
+def discover_presets(workflows_dir):
+    """Discover workflow presets in workflows_dir (reading .preset.json sidecars when present)."""
+    presets = []
+    if not workflows_dir or not os.path.isdir(workflows_dir):
+        return presets
+
+    for fname in sorted(os.listdir(workflows_dir)):
+        if not fname.lower().endswith(".json"):
+            continue
+        if fname.lower().endswith(".preset.json"):
+            continue
+
+        wf_path = os.path.join(workflows_dir, fname)
+        stem = fname[:-5]
+        sidecar_path = os.path.join(workflows_dir, f"{stem}.preset.json")
+
+        if os.path.isfile(sidecar_path):
+            try:
+                with open(sidecar_path, "r", encoding="utf-8") as f:
+                    preset = json.load(f)
+                preset.setdefault("id", stem)
+                preset.setdefault("name", stem.replace("_", " "))
+                preset.setdefault("workflow", fname)
+                preset["workflow_path"] = os.path.join(workflows_dir, preset["workflow"])
+                preset["sidecar_path"] = sidecar_path
+                presets.append(preset)
+                continue
+            except Exception as exc:
+                print(f"Comfy2Deadline: Failed to load preset sidecar '{sidecar_path}': {exc}")
+
+        try:
+            with open(wf_path, "r", encoding="utf-8") as f:
+                wf_data = json.load(f)
+            preset = auto_detect_preset(wf_data, fname)
+            preset["workflow_path"] = wf_path
+            preset["sidecar_path"] = None
+            presets.append(preset)
+        except Exception as exc:
+            print(f"Comfy2Deadline: Failed to inspect workflow '{wf_path}': {exc}")
+
+    return presets
+
+
+def extract_preset_defaults(wf_data, preset):
+    """Extract default prompt and extra_param values from a template workflow."""
+    api = convert_ui_workflow_to_api(wf_data)
+    defaults = {"prompt": "", "filename_prefix": "comfy_edit", "extra_params": {}}
+
+    prompt_spec = preset.get("prompt") or {}
+    p_nid = str(prompt_spec.get("node_id", ""))
+    p_key = prompt_spec.get("input_name", "")
+    if p_nid in api and p_key:
+        val = api[p_nid].get("inputs", {}).get(p_key)
+        if isinstance(val, str):
+            defaults["prompt"] = val
+
+    out_spec = preset.get("output") or {}
+    o_nid = str(out_spec.get("node_id", ""))
+    o_key = out_spec.get("input_name", "")
+    if o_nid in api and o_key:
+        val = api[o_nid].get("inputs", {}).get(o_key)
+        if isinstance(val, str) and val:
+            defaults["filename_prefix"] = val
+
+    for param in preset.get("extra_params", []):
+        key = param.get("key")
+        nid = str(param.get("node_id", ""))
+        inp = param.get("input_name", "")
+        val = param.get("default")
+        if nid in api and inp and inp in api[nid].get("inputs", {}):
+            val = api[nid]["inputs"][inp]
+        if key:
+            defaults["extra_params"][key] = val
+
+    return defaults
+
+
+def _next_numeric_node_id(api_prompt):
+    max_id = 0
+    for key in api_prompt.keys():
+        try:
+            max_id = max(max_id, int(key))
+        except (TypeError, ValueError):
+            pass
+    return max_id + 1
+
+
+def build_patched_api_workflow(
+    wf_data,
+    preset,
+    prompt_text,
+    source_image_filename,
+    ref_image_filenames,
+    filename_prefix,
+    extra_param_values=None,
+):
+    """Convert wf_data to API format and apply prompt, source, reference images, output prefix, and extra params."""
+    api_prompt = convert_ui_workflow_to_api(wf_data)
+
+    # 1. Prompt
+    prompt_spec = preset.get("prompt")
+    if prompt_spec and prompt_text is not None:
+        nid = str(prompt_spec["node_id"])
+        inp = prompt_spec["input_name"]
+        if nid not in api_prompt:
+            raise ValueError(f"Prompt node ID '{nid}' not found in workflow.")
+        api_prompt[nid]["inputs"][inp] = prompt_text
+
+    # 2. Source image (<Picture 1>)
+    source_spec = preset.get("source_image")
+    if source_spec and source_image_filename:
+        nid = str(source_spec["node_id"])
+        inp = source_spec["input_name"]
+        if nid not in api_prompt:
+            raise ValueError(f"Source image node ID '{nid}' not found in workflow.")
+        api_prompt[nid]["inputs"][inp] = source_image_filename
+
+    # 3. Optional additional reference images (<Picture 2>, <Picture 3>, ...)
+    ref_cfg = preset.get("reference_images") or {}
+    targets = ref_cfg.get("targets") or []
+    max_count = int(ref_cfg.get("max_count", len(ref_image_filenames)))
+    if ref_image_filenames:
+        if not targets:
+            raise ValueError("This workflow preset does not support additional reference images.")
+        if len(ref_image_filenames) > max_count:
+            raise ValueError(f"At most {max_count} reference images are supported by this preset.")
+
+        next_id = _next_numeric_node_id(api_prompt)
+        for idx, ref_name in enumerate(ref_image_filenames):
+            new_nid = str(next_id + idx)
+            pic_num = idx + 2
+            api_prompt[new_nid] = {
+                "inputs": {"image": ref_name},
+                "class_type": "LoadImage",
+                "_meta": {"title": f"Load Image (<Picture {pic_num}>)"},
+            }
+            for target in targets:
+                t_nid = str(target["node_id"])
+                if t_nid not in api_prompt:
+                    raise ValueError(f"Reference target node ID '{t_nid}' not found in workflow.")
+                slot_index = int(target.get("start_index", 2)) + idx
+                slot_name = f"{target['input_prefix']}{slot_index}"
+                api_prompt[t_nid]["inputs"][slot_name] = [new_nid, 0]
+
+    # 4. Extra preset parameters (e.g., megapixels, enable_pe)
+    if extra_param_values:
+        for param in preset.get("extra_params", []):
+            key = param.get("key")
+            if key not in extra_param_values:
+                continue
+            nid = str(param["node_id"])
+            inp = param["input_name"]
+            if nid in api_prompt:
+                api_prompt[nid]["inputs"][inp] = extra_param_values[key]
+
+    # 5. Output filename prefix
+    out_spec = preset.get("output")
+    if out_spec and filename_prefix:
+        nid = str(out_spec["node_id"])
+        inp = out_spec["input_name"]
+        if nid not in api_prompt:
+            raise ValueError(f"Output node ID '{nid}' not found in workflow.")
+        api_prompt[nid]["inputs"][inp] = filename_prefix
+
+    return api_prompt
+
+
+# ---------------------------------------------------------------------------
+# Blender UI, Staging & Deadline Integration
+# ---------------------------------------------------------------------------
+
+if bpy is not None:
+    _ENUM_PRESETS_CACHE = [("NONE", "No Presets Found", "No workflow JSON files found in Assets/ComfyWorkflows")]
+    _ENUM_POOLS_CACHE = [("none", "none", "Default pool")]
+    _PRESET_OBJECTS = {}
+    _CACHED_POOLS = None
+
+    def _resolve_ext_root():
+        getter = globals().get("get_ext_root")
+        if callable(getter):
+            return getter()
+        if "__file__" in globals():
+            # Scripts/Startup/Comfy2Deadline.py -> repo root
+            return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return os.getcwd()
+
+    def _get_workflows_dir():
+        return os.path.join(_resolve_ext_root(), "Assets", "ComfyWorkflows")
+
+    def _get_deadline_path():
+        default_path = r"\\wlgsrvrnd\DeadlineRepository10\bin\Windows\64bit\deadlinecommand.exe"
+        getter = globals().get("get_dumbtools_prefs")
+        if callable(getter):
+            try:
+                prefs = getter()
+                return getattr(prefs, "deadline_path", default_path) or default_path
+            except Exception:
+                pass
+        return default_path
+
+    def _create_clean_deadline_environment():
+        env = os.environ.copy()
+        for var in (
+            "PYTHONPATH", "PYTHONHOME", "PYTHON", "PYTHONSTARTUP", "PYTHONIOENCODING",
+            "PYTHONEXECUTABLE", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
+            "PYTHONOPTIMIZE", "PYTHONDEBUG", "PYTHONVERBOSE", "PYTHONCASEOK",
+            "PYTHONUSERBASE", "PYTHONUSERSITE", "PYTHONHASHSEED", "PYTHONMALLOCSTATS",
+            "PYTHONASYNCIODEBUG", "PYTHONTRACEMALLOC", "PYTHONFAULTHANDLER",
+            "PYTHONLEGACYWINDOWSFSENCODING", "PYTHONLEGACYWINDOWSSTDIO",
+            "PYTHONCOERCECLOCALE", "PYTHONDEVMODE", "PYTHONWARNINGS",
+            "BLENDER_SYSTEM_PYTHON", "BLENDER_USER_SCRIPTS", "BLENDER_SYSTEM_SCRIPTS",
+        ):
+            env.pop(var, None)
+        return env
+
+    def _get_config_dir():
+        cfg = bpy.utils.user_resource("CONFIG")
+        os.makedirs(cfg, exist_ok=True)
+        return cfg
+
+    def _get_pools_cache_path():
+        return os.path.join(_get_config_dir(), "comfy2deadline_pools_cache.json")
+
+    def _get_user_config_path():
+        return os.path.join(_get_config_dir(), "comfy2deadline_config.json")
+
+    def _load_pools_cache():
+        path = _get_pools_cache_path()
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                pools = data.get("pools")
+                if isinstance(pools, list) and pools:
+                    return pools
+            except Exception:
+                pass
+        return None
+
+    def _save_pools_cache(pools):
+        try:
+            with open(_get_pools_cache_path(), "w", encoding="utf-8") as f:
+                json.dump({"pools": pools, "timestamp": time.time()}, f)
+        except Exception as exc:
+            print(f"Comfy2Deadline: Failed to save pools cache: {exc}")
+
+    def _query_deadline_pools_from_server():
+        deadline_cmd = _get_deadline_path()
+        env = _create_clean_deadline_environment()
+        try:
+            res = subprocess.run(
+                [deadline_cmd, "-GetPoolNames"],
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            if res.returncode == 0:
+                pools = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+                if pools:
+                    return pools
+        except Exception as exc:
+            print(f"Comfy2Deadline: Failed to query Deadline pools: {exc}")
+        return ["none"]
+
+    def _refresh_preset_cache():
+        global _ENUM_PRESETS_CACHE, _PRESET_OBJECTS
+        presets = discover_presets(_get_workflows_dir())
+        _PRESET_OBJECTS = {p["id"]: p for p in presets}
+        if presets:
+            _ENUM_PRESETS_CACHE = [
+                (p["id"], p.get("name", p["id"]), p.get("description", ""))
+                for p in presets
+            ]
+        else:
+            _ENUM_PRESETS_CACHE = [
+                ("NONE", "No Presets Found", "Place workflow JSON files in Assets/ComfyWorkflows")
+            ]
+
+    def get_preset_items(self, context):
+        if not _PRESET_OBJECTS:
+            _refresh_preset_cache()
+        return _ENUM_PRESETS_CACHE
+
+    def get_pool_items(self, context):
+        global _ENUM_POOLS_CACHE, _CACHED_POOLS
+        if _CACHED_POOLS is None:
+            _CACHED_POOLS = _load_pools_cache() or ["none"]
+        _ENUM_POOLS_CACHE = [(p, p, f"Submit to Deadline pool '{p}'") for p in _CACHED_POOLS]
+        return _ENUM_POOLS_CACHE
+
+    def _save_user_prefs(settings):
+        try:
+            data = {
+                "output_dir": settings.output_dir,
+                "pool": settings.deadline_pool,
+                "priority": settings.job_priority,
+            }
+            with open(_get_user_config_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_user_prefs_into_scene(scene):
+        path = _get_user_config_path()
+        if not os.path.isfile(path) or not scene or not hasattr(scene, "comfy2deadline"):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            s = scene.comfy2deadline
+            if not s.output_dir and data.get("output_dir"):
+                s.output_dir = data["output_dir"]
+            if data.get("priority"):
+                s.job_priority = int(data["priority"])
+            pool = data.get("pool")
+            if pool and any(item[0] == pool for item in get_pool_items(s, bpy.context)):
+                s.deadline_pool = pool
+        except Exception:
+            pass
+
+    def _get_active_preset_and_workflow(settings):
+        if settings.use_custom_workflow:
+            wf_path = bpy.path.abspath(settings.custom_workflow_path)
+            if not wf_path or not os.path.isfile(wf_path):
+                raise ValueError(f"Custom workflow file not found: {wf_path}")
+            with open(wf_path, "r", encoding="utf-8") as f:
+                wf_data = json.load(f)
+            stem = os.path.splitext(os.path.basename(wf_path))[0]
+            sidecar = os.path.join(os.path.dirname(wf_path), f"{stem}.preset.json")
+            if os.path.isfile(sidecar):
+                with open(sidecar, "r", encoding="utf-8") as f:
+                    preset = json.load(f)
+                preset.setdefault("id", stem)
+                preset.setdefault("name", stem)
+            else:
+                preset = auto_detect_preset(wf_data, wf_path)
+            preset["workflow_path"] = wf_path
+            return preset, wf_data
+
+        if not _PRESET_OBJECTS:
+            _refresh_preset_cache()
+        preset = _PRESET_OBJECTS.get(settings.preset)
+        if not preset:
+            raise ValueError("No valid ComfyUI workflow preset selected.")
+        wf_path = preset.get("workflow_path", "")
+        if not os.path.isfile(wf_path):
+            raise ValueError(f"Preset workflow file not found: {wf_path}")
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf_data = json.load(f)
+        return preset, wf_data
+
+    def _apply_preset_defaults_to_settings(settings):
+        try:
+            preset, wf_data = _get_active_preset_and_workflow(settings)
+            defaults = extract_preset_defaults(wf_data, preset)
+            settings.prompt = defaults["prompt"]
+            if not settings.filename_prefix or settings.filename_prefix == "comfy_edit":
+                settings.filename_prefix = defaults["filename_prefix"]
+            ep = defaults["extra_params"]
+            if "megapixels" in ep and ep["megapixels"] is not None:
+                settings.megapixels = float(ep["megapixels"])
+            if "enable_pe" in ep and ep["enable_pe"] is not None:
+                settings.enable_pe = bool(ep["enable_pe"])
+        except Exception as exc:
+            print(f"Comfy2Deadline: Could not load preset defaults: {exc}")
+
+    def on_preset_changed(self, context):
+        _apply_preset_defaults_to_settings(self)
+
+    def _sanitize_filename(name):
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+        return cleaned or "image.png"
+
+    def _stage_image(mode, filepath, blender_image, dest_prefix, temp_dir, scene):
+        """Stage a source or reference image into temp_dir and return the staged file path."""
+        if mode == "FILE":
+            abs_path = bpy.path.abspath(filepath)
+            if not abs_path or not os.path.isfile(abs_path):
+                raise ValueError(f"Image file not found: {filepath or '(empty)'}")
+            base = _sanitize_filename(os.path.basename(abs_path))
+            dest = os.path.join(temp_dir, f"{dest_prefix}_{base}")
+            shutil.copy2(abs_path, dest)
+            return dest
+
+        if mode == "RENDER_RESULT":
+            img = bpy.data.images.get("Render Result")
+            if img is None:
+                raise ValueError("No 'Render Result' image found in Blender. Render a frame first.")
+            dest = os.path.join(temp_dir, f"{dest_prefix}_render_result.png")
+            img.save_render(filepath=dest, scene=scene)
+            if not os.path.isfile(dest):
+                raise ValueError("Failed to save 'Render Result' image (render may be empty).")
+            return dest
+
+        if mode == "BLENDER_IMAGE":
+            img = blender_image
+            if img is None:
+                raise ValueError("No Blender image datablock selected.")
+            if img.filepath and not img.packed_file and not img.is_dirty:
+                abs_path = bpy.path.abspath(img.filepath)
+                if os.path.isfile(abs_path):
+                    base = _sanitize_filename(os.path.basename(abs_path))
+                    dest = os.path.join(temp_dir, f"{dest_prefix}_{base}")
+                    shutil.copy2(abs_path, dest)
+                    return dest
+            safe_name = _sanitize_filename(os.path.splitext(img.name)[0])
+            dest = os.path.join(temp_dir, f"{dest_prefix}_{safe_name}.png")
+            img.save_render(filepath=dest, scene=scene)
+            if not os.path.isfile(dest):
+                raise ValueError(f"Failed to export Blender image '{img.name}'.")
+            return dest
+
+        raise ValueError(f"Unknown image source mode: {mode}")
+
+    def _get_prompt_text(settings):
+        if settings.use_text_block:
+            if not settings.prompt_text_block:
+                raise ValueError("Use Text Datablock is enabled, but no Text datablock is selected.")
+            return settings.prompt_text_block.as_string()
+        return settings.prompt
+
+    def _prepare_patched_workflow_and_images(context, temp_dir):
+        settings = context.scene.comfy2deadline
+        preset, wf_data = _get_active_preset_and_workflow(settings)
+        prompt_text = _get_prompt_text(settings)
+
+        staged_files = []
+        source_filename = None
+        if preset.get("source_image"):
+            src_staged = _stage_image(
+                settings.source_mode,
+                settings.source_image_path,
+                settings.source_blender_image,
+                "pic1",
+                temp_dir,
+                context.scene,
+            )
+            staged_files.append(src_staged)
+            source_filename = os.path.basename(src_staged)
+
+        ref_filenames = []
+        for idx, ref_item in enumerate(settings.ref_images):
+            ref_staged = _stage_image(
+                ref_item.source_mode,
+                ref_item.filepath,
+                ref_item.blender_image,
+                f"pic{idx + 2}",
+                temp_dir,
+                context.scene,
+            )
+            staged_files.append(ref_staged)
+            ref_filenames.append(os.path.basename(ref_staged))
+
+        extra_values = {
+            "megapixels": float(settings.megapixels),
+            "enable_pe": bool(settings.enable_pe),
+        }
+
+        prefix = (settings.filename_prefix or "comfy_edit").strip()
+        api_workflow = build_patched_api_workflow(
+            wf_data=wf_data,
+            preset=preset,
+            prompt_text=prompt_text,
+            source_image_filename=source_filename,
+            ref_image_filenames=ref_filenames,
+            filename_prefix=prefix,
+            extra_param_values=extra_values,
+        )
+        return preset, api_workflow, staged_files
+
+    def _looks_like_network_path(path):
+        if not path:
+            return False
+        norm = path.strip()
+        if norm.startswith("\\\\") or norm.startswith("//"):
+            return True
+        # Mapped network drives on Windows are commonly above C:/D:, though not guaranteed;
+        # specifically warn on C:\ or local temp/user paths.
+        drive, _ = os.path.splitdrive(norm)
+        if drive.upper() in ("C:", "D:"):
+            return False
+        return bool(drive)
+
+    # -----------------------------------------------------------------------
+    # Property Groups
+    # -----------------------------------------------------------------------
+
+    class Comfy2DeadlineRefImage(bpy.types.PropertyGroup):
+        source_mode: EnumProperty(
+            name="Source",
+            items=[
+                ("FILE", "File", "Load reference image from disk"),
+                ("BLENDER_IMAGE", "Blender Image", "Use an image datablock from Blender"),
+            ],
+            default="FILE",
+        )
+        filepath: StringProperty(
+            name="Reference Image",
+            description="Path to reference image file",
+            subtype="FILE_PATH",
+            default="",
+        )
+        blender_image: PointerProperty(
+            name="Image",
+            type=bpy.types.Image,
+            description="Blender image datablock to use as reference",
+        )
+
+    class Comfy2DeadlineSettings(bpy.types.PropertyGroup):
+        preset: EnumProperty(
+            name="Workflow Preset",
+            description="ComfyUI workflow preset from Assets/ComfyWorkflows",
+            items=get_preset_items,
+            update=on_preset_changed,
+        )
+        use_custom_workflow: BoolProperty(
+            name="Use Custom Workflow JSON",
+            description="Load a custom ComfyUI workflow JSON file instead of a built-in preset",
+            default=False,
+        )
+        custom_workflow_path: StringProperty(
+            name="Workflow JSON",
+            description="Path to custom ComfyUI workflow JSON",
+            subtype="FILE_PATH",
+            default="",
+        )
+        source_mode: EnumProperty(
+            name="Source Image Mode",
+            items=[
+                ("FILE", "File on Disk", "Use an image file from disk (<Picture 1>)"),
+                ("BLENDER_IMAGE", "Blender Image", "Use an image datablock in this .blend (<Picture 1>)"),
+                ("RENDER_RESULT", "Render Result", "Use Blender's current Render Result (<Picture 1>)"),
+            ],
+            default="FILE",
+        )
+        source_image_path: StringProperty(
+            name="Source Image",
+            description="Primary input image (<Picture 1>)",
+            subtype="FILE_PATH",
+            default="",
+        )
+        source_blender_image: PointerProperty(
+            name="Blender Image",
+            type=bpy.types.Image,
+            description="Blender image datablock for <Picture 1>",
+        )
+        ref_images: CollectionProperty(type=Comfy2DeadlineRefImage)
+        prompt: StringProperty(
+            name="Prompt",
+            description="Prompt / edit instruction (reference images as <Picture 1>, <Picture 2>, ...)",
+            default="",
+        )
+        use_text_block: BoolProperty(
+            name="Use Text Datablock",
+            description="Read a multi-line prompt from a Blender Text datablock",
+            default=False,
+        )
+        prompt_text_block: PointerProperty(
+            name="Prompt Text",
+            type=bpy.types.Text,
+            description="Blender Text datablock containing the prompt",
+        )
+        megapixels: FloatProperty(
+            name="Target Megapixels",
+            description="Canvas megapixel target (4 MP for fast tests, 16 MP native for MiniMax H3)",
+            default=16.0,
+            min=1.0,
+            max=24.0,
+        )
+        enable_pe: BoolProperty(
+            name="Enable Prompt Enhancer (PE)",
+            description="Use Qwen3.5 9B inside the workflow to expand your prompt",
+            default=True,
+        )
+        output_dir: StringProperty(
+            name="Output Folder",
+            description="Network output directory accessible to all Deadline render nodes (e.g. \\\\server\\share\\renders)",
+            subtype="DIR_PATH",
+            default="",
+        )
+        filename_prefix: StringProperty(
+            name="Filename Prefix",
+            description="Base filename prefix for generated images (each output appends _0001, _0002, ...)",
+            default="comfy_edit",
+        )
+        num_outputs: IntProperty(
+            name="Number of Outputs",
+            description="Number of variations/outputs to generate across Deadline render nodes",
+            default=4,
+            min=1,
+            max=200,
+        )
+        seed_mode: EnumProperty(
+            name="Seed Mode",
+            items=[
+                ("randomize", "Randomize", "Generate a random seed per output"),
+                ("increment", "Increment", "Use Base Seed + (output_index - 1)"),
+                ("fixed", "Fixed", "Use the exact Base Seed for all outputs"),
+            ],
+            default="randomize",
+        )
+        base_seed: IntProperty(
+            name="Base Seed",
+            description="Starting seed used when Seed Mode is Increment or Fixed",
+            default=42,
+            min=0,
+            max=2147483647,
+        )
+        job_name: StringProperty(
+            name="Job Name",
+            description="Optional Deadline job name (auto-generated if empty)",
+            default="",
+        )
+        deadline_pool: EnumProperty(
+            name="Pool",
+            description="Deadline pool to submit the ComfyUI job to",
+            items=get_pool_items,
+        )
+        deadline_group: StringProperty(
+            name="Group",
+            description="Optional Deadline group",
+            default="",
+        )
+        job_priority: IntProperty(
+            name="Priority",
+            description="Deadline job priority (1-100)",
+            default=50,
+            min=1,
+            max=100,
+        )
+        submit_suspended: BoolProperty(
+            name="Submit Suspended",
+            description="Submit the Deadline job in Suspended state",
+            default=False,
+        )
+        last_job_id: StringProperty(
+            name="Last Job ID",
+            default="",
+        )
+
+    # -----------------------------------------------------------------------
+    # Operators
+    # -----------------------------------------------------------------------
+
+    class COMFY2DEADLINE_OT_refresh_presets(bpy.types.Operator):
+        bl_idname = "comfy2deadline.refresh_presets"
+        bl_label = "Refresh Presets"
+        bl_description = "Rescan Assets/ComfyWorkflows for workflow presets"
+
+        def execute(self, context):
+            _refresh_preset_cache()
+            self.report({"INFO"}, f"Found {len(_PRESET_OBJECTS)} workflow preset(s).")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_load_defaults(bpy.types.Operator):
+        bl_idname = "comfy2deadline.load_preset_defaults"
+        bl_label = "Load Defaults"
+        bl_description = "Load default prompt and parameter values from the selected workflow preset"
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            _apply_preset_defaults_to_settings(settings)
+            self.report({"INFO"}, "Loaded preset defaults.")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_edit_prompt_text(bpy.types.Operator):
+        bl_idname = "comfy2deadline.edit_prompt_text"
+        bl_label = "Edit Multi-line Prompt"
+        bl_description = "Create/open a Blender Text datablock for multi-line prompt editing"
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            txt = settings.prompt_text_block
+            if txt is None:
+                txt = bpy.data.texts.get("Comfy2Deadline_Prompt")
+                if txt is None:
+                    txt = bpy.data.texts.new("Comfy2Deadline_Prompt")
+                    if settings.prompt:
+                        txt.write(settings.prompt)
+                settings.prompt_text_block = txt
+            settings.use_text_block = True
+
+            best_area = None
+            best_size = 0
+            skip = {"PROPERTIES", "OUTLINER", "INFO", "STATUSBAR", "HEADER", "TOPBAR", "PREFERENCES"}
+            for area in context.screen.areas:
+                if area.type in skip:
+                    continue
+                sz = area.width * area.height
+                if sz > best_size:
+                    best_size = sz
+                    best_area = area
+
+            if best_area:
+                best_area.type = "TEXT_EDITOR"
+                for space in best_area.spaces:
+                    if space.type == "TEXT_EDITOR":
+                        space.text = txt
+                        break
+
+            self.report({"INFO"}, f"Editing prompt in Text datablock '{txt.name}'")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_add_ref_image(bpy.types.Operator):
+        bl_idname = "comfy2deadline.add_ref_image"
+        bl_label = "Add Reference Image"
+        bl_description = "Add an optional reference image slot (<Picture 2>, <Picture 3>, ...)"
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            settings.ref_images.add()
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_browse_ref_images(bpy.types.Operator, ImportHelper):
+        bl_idname = "comfy2deadline.browse_ref_images"
+        bl_label = "Add Reference Images..."
+        bl_description = "Browse and add one or more reference image files"
+
+        files: CollectionProperty(name="Files", type=bpy.types.OperatorFileListElement)
+        directory: StringProperty(subtype="DIR_PATH")
+        filter_glob: StringProperty(
+            default="*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.exr",
+            options={"HIDDEN"},
+        )
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            added = 0
+            for elem in self.files:
+                fpath = os.path.join(self.directory, elem.name)
+                if os.path.isfile(fpath):
+                    item = settings.ref_images.add()
+                    item.source_mode = "FILE"
+                    item.filepath = fpath
+                    added += 1
+            if added:
+                self.report({"INFO"}, f"Added {added} reference image(s).")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_remove_ref_image(bpy.types.Operator):
+        bl_idname = "comfy2deadline.remove_ref_image"
+        bl_label = "Remove Reference Image"
+        bl_description = "Remove this reference image slot"
+
+        index: IntProperty()
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            if 0 <= self.index < len(settings.ref_images):
+                settings.ref_images.remove(self.index)
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_move_ref_image(bpy.types.Operator):
+        bl_idname = "comfy2deadline.move_ref_image"
+        bl_label = "Reorder Reference Image"
+        bl_description = "Move reference image up or down (<Picture N> order)"
+
+        index: IntProperty()
+        direction: EnumProperty(items=[("UP", "Up", ""), ("DOWN", "Down", "")])
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            target = self.index - 1 if self.direction == "UP" else self.index + 1
+            if 0 <= self.index < len(settings.ref_images) and 0 <= target < len(settings.ref_images):
+                settings.ref_images.move(self.index, target)
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_refresh_pools(bpy.types.Operator):
+        bl_idname = "comfy2deadline.refresh_pools"
+        bl_label = "Refresh Deadline Pools"
+        bl_description = "Fetch available Deadline pools from the server"
+
+        def execute(self, context):
+            global _CACHED_POOLS
+            pools = _query_deadline_pools_from_server()
+            _CACHED_POOLS = pools
+            _save_pools_cache(pools)
+            self.report({"INFO"}, f"Pools updated: {', '.join(pools)}")
+            return {"FINISHED"}
+
+    class COMFY2DEADLINE_OT_export_workflow(bpy.types.Operator, ImportHelper):
+        bl_idname = "comfy2deadline.export_workflow"
+        bl_label = "Export Patched API JSON"
+        bl_description = "Save the edited ComfyUI API workflow JSON to disk for inspection or manual testing"
+
+        filename_ext = ".json"
+        filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+        def execute(self, context):
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    _, api_wf, _ = _prepare_patched_workflow_and_images(context, tmp_dir)
+                    with open(self.filepath, "w", encoding="utf-8") as f:
+                        json.dump(api_wf, f, indent=2)
+                self.report({"INFO"}, f"Exported patched API workflow to {self.filepath}")
+                return {"FINISHED"}
+            except Exception as exc:
+                self.report({"ERROR"}, f"Export failed: {exc}")
+                return {"CANCELLED"}
+
+    class COMFY2DEADLINE_OT_submit(bpy.types.Operator):
+        bl_idname = "comfy2deadline.submit"
+        bl_label = "Submit to Deadline"
+        bl_description = "Patch the workflow, stage images, and submit parallel output tasks to Deadline"
+
+        def execute(self, context):
+            settings = context.scene.comfy2deadline
+            raw_out_dir = (settings.output_dir or "").strip()
+            if not raw_out_dir:
+                self.report({"ERROR"}, "Please set an Output Folder (network path) before submitting.")
+                return {"CANCELLED"}
+
+            out_dir = os.path.normpath(bpy.path.abspath(raw_out_dir))
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+            except Exception as exc:
+                self.report({"ERROR"}, f"Cannot access/create Output Folder '{out_dir}': {exc}")
+                return {"CANCELLED"}
+
+            deadline_cmd = _get_deadline_path()
+            if not deadline_cmd:
+                self.report({"ERROR"}, "Deadline Command Path is not configured in DumbTools Preferences.")
+                return {"CANCELLED"}
+
+            try:
+                with tempfile.TemporaryDirectory(prefix="comfy2deadline_") as tmp_dir:
+                    preset, api_wf, staged_images = _prepare_patched_workflow_and_images(context, tmp_dir)
+
+                    wf_api_path = os.path.join(tmp_dir, "workflow_api.json")
+                    with open(wf_api_path, "w", encoding="utf-8") as f:
+                        json.dump(api_wf, f, indent=2)
+
+                    blend_stem = (
+                        os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+                        if bpy.data.filepath
+                        else "untitled"
+                    )
+                    preset_label = preset.get("name", "ComfyUI")
+                    job_name = settings.job_name.strip() or f"{blend_stem}_{preset_label}_{settings.filename_prefix}"
+                    num_outputs = max(1, int(settings.num_outputs))
+
+                    job_info_path = os.path.join(tmp_dir, "job_info.job")
+                    plugin_info_path = os.path.join(tmp_dir, "plugin_info.plugin")
+
+                    with open(job_info_path, "w", encoding="utf-8") as f:
+                        f.write("Plugin=ComfyUI\n")
+                        f.write(f"Name={job_name}\n")
+                        f.write(f"Frames=1-{num_outputs}\n")
+                        f.write("ChunkSize=1\n")
+                        f.write(f"Priority={int(settings.job_priority)}\n")
+                        f.write(f"Pool={settings.deadline_pool}\n")
+                        if settings.deadline_group.strip():
+                            f.write(f"Group={settings.deadline_group.strip()}\n")
+                        if settings.submit_suspended:
+                            f.write("InitialStatus=Suspended\n")
+                        f.write(f"OutputDirectory0={out_dir}\n")
+
+                    seed_targets = [
+                        [str(s["node_id"]), s["input_name"]]
+                        for s in (preset.get("seeds") or [])
+                        if s.get("node_id") and s.get("input_name")
+                    ]
+                    out_spec = preset.get("output") or {}
+                    out_node_ids = str(out_spec.get("node_id", "")) if out_spec.get("node_id") else ""
+
+                    with open(plugin_info_path, "w", encoding="utf-8") as f:
+                        f.write("WorkflowFile=workflow_api.json\n")
+                        f.write(f"OutputDirectory={out_dir}\n")
+                        f.write(f"FilenamePrefix={settings.filename_prefix.strip() or 'comfy_edit'}\n")
+                        f.write(f"SeedMode={settings.seed_mode}\n")
+                        f.write(f"BaseSeed={int(settings.base_seed)}\n")
+                        if seed_targets:
+                            f.write(f"SeedTargetsJson={json.dumps(seed_targets)}\n")
+                        if out_node_ids:
+                            f.write(f"OutputNodeIds={out_node_ids}\n")
+
+                    cmd = [deadline_cmd, "-SubmitJob", job_info_path, plugin_info_path, wf_api_path]
+                    cmd.extend(staged_images)
+
+                    res = subprocess.run(
+                        cmd,
+                        shell=False,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=_create_clean_deadline_environment(),
+                        timeout=60,
+                    )
+
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or "Unknown Deadline error").strip()
+                        self.report({"ERROR"}, f"Deadline submission failed: {err}")
+                        return {"CANCELLED"}
+
+                    job_id = ""
+                    for line in res.stdout.splitlines():
+                        if "JobID=" in line:
+                            job_id = line.split("JobID=", 1)[1].strip()
+                            break
+
+                    settings.last_job_id = job_id
+                    _save_user_prefs(settings)
+                    msg = f"Submitted ComfyUI job '{job_name}' ({num_outputs} output(s))"
+                    if job_id:
+                        msg += f" - JobID: {job_id}"
+                    self.report({"INFO"}, msg)
+                    print(f"Comfy2Deadline: {msg}")
+                    return {"FINISHED"}
+
+            except Exception as exc:
+                self.report({"ERROR"}, f"Comfy2Deadline error: {exc}")
+                return {"CANCELLED"}
+
+    # -----------------------------------------------------------------------
+    # UI Drawing & Panels
+    # -----------------------------------------------------------------------
+
+    def draw_comfy2deadline_ui(layout, context):
+        settings = context.scene.comfy2deadline
+
+        # 1. Preset / Workflow
+        box = layout.box()
+        box.label(text="Workflow Preset", icon="NODETREE")
+        row = box.row(align=True)
+        row.enabled = not settings.use_custom_workflow
+        row.prop(settings, "preset", text="")
+        row.operator("comfy2deadline.refresh_presets", text="", icon="FILE_REFRESH")
+        row.operator("comfy2deadline.load_preset_defaults", text="", icon="LOOP_BACK")
+
+        box.prop(settings, "use_custom_workflow")
+        if settings.use_custom_workflow:
+            box.prop(settings, "custom_workflow_path", text="JSON")
+
+        # 2. Source Image (<Picture 1>)
+        box = layout.box()
+        box.label(text="Source Image (<Picture 1>)", icon="IMAGE_DATA")
+        box.prop(settings, "source_mode", text="Source")
+        if settings.source_mode == "FILE":
+            box.prop(settings, "source_image_path", text="Image")
+        elif settings.source_mode == "BLENDER_IMAGE":
+            box.prop(settings, "source_blender_image", text="Image")
+        else:
+            has_rr = bpy.data.images.get("Render Result") is not None
+            box.label(
+                text="Will use current Render Result" if has_rr else "No Render Result yet (render first)",
+                icon="INFO" if has_rr else "ERROR",
+            )
+
+        # 3. Reference Images (<Picture 2>, <Picture 3>, ...)
+        box = layout.box()
+        header = box.row()
+        header.label(text=f"Reference Images ({len(settings.ref_images)})", icon="RENDERLAYERS")
+        header.operator("comfy2deadline.browse_ref_images", text="Browse...", icon="FILE_FOLDER")
+        header.operator("comfy2deadline.add_ref_image", text="", icon="ADD")
+
+        for idx, item in enumerate(settings.ref_images):
+            sub = box.box()
+            row = sub.row(align=True)
+            row.label(text=f"<Picture {idx + 2}>")
+            row.prop(item, "source_mode", text="")
+            up = row.operator("comfy2deadline.move_ref_image", text="", icon="TRIA_UP")
+            up.index = idx
+            up.direction = "UP"
+            dn = row.operator("comfy2deadline.move_ref_image", text="", icon="TRIA_DOWN")
+            dn.index = idx
+            dn.direction = "DOWN"
+            rm = row.operator("comfy2deadline.remove_ref_image", text="", icon="X")
+            rm.index = idx
+
+            if item.source_mode == "FILE":
+                sub.prop(item, "filepath", text="File")
+            else:
+                sub.prop(item, "blender_image", text="Image")
+
+        # 4. Prompt & Preset Parameters
+        box = layout.box()
+        p_row = box.row()
+        p_row.label(text="Prompt", icon="TEXT")
+        p_row.prop(settings, "use_text_block", text="Text Block")
+        p_row.operator("comfy2deadline.edit_prompt_text", text="Multi-line", icon="GREASEPENCIL")
+
+        if settings.use_text_block:
+            box.prop(settings, "prompt_text_block", text="Text")
+        else:
+            box.prop(settings, "prompt", text="")
+
+        active_preset = _PRESET_OBJECTS.get(settings.preset) if not settings.use_custom_workflow else None
+        extra_keys = {p.get("key") for p in (active_preset.get("extra_params", []) if active_preset else [])}
+        if "megapixels" in extra_keys or "enable_pe" in extra_keys:
+            row = box.row(align=True)
+            if "megapixels" in extra_keys:
+                row.prop(settings, "megapixels")
+            if "enable_pe" in extra_keys:
+                row.prop(settings, "enable_pe")
+
+        # 5. Output & Farm Distribution
+        box = layout.box()
+        box.label(text="Output & Deadline Farm", icon="NETWORK_DRIVE")
+        box.prop(settings, "output_dir", text="Output Folder")
+        if settings.output_dir and not _looks_like_network_path(bpy.path.abspath(settings.output_dir)):
+            warn = box.row()
+            warn.label(text="Use a UNC network path (\\\\server\\share\\...) for farm nodes", icon="ERROR")
+        box.prop(settings, "filename_prefix", text="Prefix")
+
+        row = box.row(align=True)
+        row.prop(settings, "num_outputs")
+        row.prop(settings, "seed_mode", text="Seed")
+        if settings.seed_mode in ("increment", "fixed"):
+            box.prop(settings, "base_seed")
+
+        row = box.row(align=True)
+        row.prop(settings, "deadline_pool", text="Pool")
+        row.operator("comfy2deadline.refresh_pools", text="", icon="FILE_REFRESH")
+        box.prop(settings, "deadline_group", text="Group")
+        row = box.row(align=True)
+        row.prop(settings, "job_priority", slider=True)
+        row.prop(settings, "submit_suspended")
+        box.prop(settings, "job_name", text="Job Name")
+
+        # 6. Actions
+        row = layout.row(align=True)
+        row.scale_y = 1.3
+        row.operator("comfy2deadline.submit", icon="RENDER_STILL")
+        row.operator("comfy2deadline.export_workflow", text="", icon="EXPORT")
+
+        if settings.last_job_id:
+            layout.label(text=f"Last Job ID: {settings.last_job_id}", icon="CHECKMARK")
+
+    class RENDER_PT_comfy2deadline(bpy.types.Panel):
+        bl_label = "Comfy2Deadline"
+        bl_idname = "RENDER_PT_comfy2deadline"
+        bl_space_type = "PROPERTIES"
+        bl_region_type = "WINDOW"
+        bl_context = "render"
+
+        def draw(self, context):
+            draw_comfy2deadline_ui(self.layout, context)
+
+    class IMAGE_PT_comfy2deadline(bpy.types.Panel):
+        bl_label = "Comfy2Deadline"
+        bl_idname = "IMAGE_PT_comfy2deadline"
+        bl_space_type = "IMAGE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Comfy2Deadline"
+
+        def draw(self, context):
+            draw_comfy2deadline_ui(self.layout, context)
+
+    _CLASSES = (
+        Comfy2DeadlineRefImage,
+        Comfy2DeadlineSettings,
+        COMFY2DEADLINE_OT_refresh_presets,
+        COMFY2DEADLINE_OT_load_defaults,
+        COMFY2DEADLINE_OT_edit_prompt_text,
+        COMFY2DEADLINE_OT_add_ref_image,
+        COMFY2DEADLINE_OT_browse_ref_images,
+        COMFY2DEADLINE_OT_remove_ref_image,
+        COMFY2DEADLINE_OT_move_ref_image,
+        COMFY2DEADLINE_OT_refresh_pools,
+        COMFY2DEADLINE_OT_export_workflow,
+        COMFY2DEADLINE_OT_submit,
+        RENDER_PT_comfy2deadline,
+        IMAGE_PT_comfy2deadline,
+    )
+
+    @persistent
+    def _on_load_post(_dummy):
+        for scene in bpy.data.scenes:
+            _load_user_prefs_into_scene(scene)
+            if hasattr(scene, "comfy2deadline") and not scene.comfy2deadline.prompt:
+                _apply_preset_defaults_to_settings(scene.comfy2deadline)
+
+    def _deferred_init():
+        try:
+            _refresh_preset_cache()
+            if bpy.context and bpy.context.scene:
+                _load_user_prefs_into_scene(bpy.context.scene)
+                if not bpy.context.scene.comfy2deadline.prompt:
+                    _apply_preset_defaults_to_settings(bpy.context.scene.comfy2deadline)
+        except Exception:
+            pass
+        return None
+
+    def register():
+        for cls in reversed(_CLASSES):
+            try:
+                bpy.utils.unregister_class(cls)
+            except Exception:
+                pass
+        if hasattr(bpy.types.Scene, "comfy2deadline"):
+            try:
+                del bpy.types.Scene.comfy2deadline
+            except Exception:
+                pass
+
+        _refresh_preset_cache()
+        for cls in _CLASSES:
+            bpy.utils.register_class(cls)
+
+        bpy.types.Scene.comfy2deadline = PointerProperty(type=Comfy2DeadlineSettings)
+
+        if _on_load_post not in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.append(_on_load_post)
+
+        bpy.app.timers.register(_deferred_init, first_interval=0.1)
+
+    def unregister():
+        if _on_load_post in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.remove(_on_load_post)
+        if hasattr(bpy.types.Scene, "comfy2deadline"):
+            del bpy.types.Scene.comfy2deadline
+        for cls in reversed(_CLASSES):
+            try:
+                bpy.utils.unregister_class(cls)
+            except Exception:
+                pass
+
+    register()
+    try:
+        bpy.ops.wm.call_panel(name="RENDER_PT_comfy2deadline", keep_open=True)
+    except Exception:
+        pass

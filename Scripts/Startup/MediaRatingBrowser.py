@@ -770,6 +770,7 @@ class BrowserState:
         self.anchor_path = ""
         self.show_preview = True
         self.splitter_ratio = 0.62
+        self.dragging_splitter = False
 
         # Hover & interaction
         self.mouse_x = -1.0
@@ -1482,12 +1483,17 @@ def _draw_callback():
     ui.rect(0, 0, W, H, THEME["BG"])
 
     # Compute split between grid and preview
-    if STATE.show_preview and W > 460.0 * u:
-        split_x = max(240.0 * u, min(W - 240.0 * u, W * STATE.splitter_ratio))
+    if STATE.show_preview and W > 380.0 * u:
+        split_x = max(180.0 * u, min(W - 180.0 * u, W * STATE.splitter_ratio))
         _draw_grid(ui, wm, 0.0, body_y0, split_x - 3.0 * u, body_y1)
         _draw_preview_pane(ui, split_x + 3.0 * u, body_y0, W, body_y1)
-        ui.rect(split_x - 2.0 * u, body_y0, split_x + 2.0 * u, body_y1, THEME["LINE"])
-        ui.hit(split_x - 5.0 * u, body_y0, split_x + 5.0 * u, body_y1, "mb_splitter")
+        split_active = STATE.dragging_splitter or (STATE.hover_kind == "mb_splitter")
+        div_col = THEME["ACCENT"] if split_active else THEME["LINE"]
+        ui.rect(split_x - 2.5 * u, body_y0, split_x + 2.5 * u, body_y1, div_col)
+        mid_y = (body_y0 + body_y1) * 0.5
+        grip_col = THEME["TEXT_HI"] if split_active else THEME["TEXT_DIM"]
+        ui.rrect(split_x - 2.0 * u, mid_y - 18.0 * u, split_x + 2.0 * u, mid_y + 18.0 * u, grip_col, r=2.0 * u)
+        ui.hit(split_x - 7.0 * u, body_y0, split_x + 7.0 * u, body_y1, "mb_splitter")
     else:
         _draw_grid(ui, wm, 0.0, body_y0, W, body_y1)
 
@@ -1679,6 +1685,17 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
         else:
             STATE.hover_scrub_slot = -1
 
+        if STATE.hover_kind == "mb_splitter" and old_kind != "mb_splitter":
+            try:
+                context.window.cursor_set("MOVE_X")
+            except Exception:
+                pass
+        elif old_kind == "mb_splitter" and STATE.hover_kind != "mb_splitter" and not STATE.dragging_splitter:
+            try:
+                context.window.cursor_set("DEFAULT")
+            except Exception:
+                pass
+
         if (
             STATE.hover_path != old_hov_path
             or STATE.hover_star != old_star
@@ -1826,6 +1843,12 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_splitter":
                 self._mode = "SPLITTER"
+                STATE.dragging_splitter = True
+                try:
+                    context.window.cursor_modal_set("MOVE_X")
+                except Exception:
+                    pass
+                context.region.tag_redraw()
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
@@ -1853,7 +1876,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
         if event.type == "MOUSEMOVE":
             mx = float(event.mouse_region_x)
             if self._mode == "SPLITTER" and context.region:
-                STATE.splitter_ratio = max(0.25, min(0.85, mx / max(1.0, context.region.width)))
+                STATE.splitter_ratio = max(0.15, min(0.88, mx / max(1.0, context.region.width)))
                 context.region.tag_redraw()
             elif self._mode == "SCRUB":
                 self._update_scrub(mx)
@@ -1861,8 +1884,24 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.region.tag_redraw()
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            if self._mode == "SPLITTER":
+                STATE.dragging_splitter = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                if context.region:
+                    context.region.tag_redraw()
             return {"FINISHED"}
         if event.type in {"RIGHTMOUSE", "ESC"}:
+            if self._mode == "SPLITTER":
+                STATE.dragging_splitter = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                if context.region:
+                    context.region.tag_redraw()
             return {"CANCELLED"}
         return {"RUNNING_MODAL"}
 

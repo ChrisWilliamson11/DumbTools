@@ -210,7 +210,7 @@ class UI:
         self._images = []
         HITS[region.as_pointer()] = []
 
-    def hit(self, x0, y0, x1, y1, kind, **data):
+    def hit(self, x0, y0, x1, y1, kind, /, **data):
         HITS[self.region.as_pointer()].append((x0, y0, x1, y1, kind, data))
 
     def rect(self, x0, y0, x1, y1, color):
@@ -766,6 +766,8 @@ class BrowserState:
         self.scroll_y = 0.0
         self.max_scroll = 0.0
         self.selected_path = ""
+        self.selected_paths = set()
+        self.anchor_path = ""
         self.show_preview = True
         self.splitter_ratio = 0.62
 
@@ -915,6 +917,10 @@ class BrowserState:
             res.sort(key=lambda x: x["name"].lower())
 
         self.filtered_items = res
+        vis_paths = {it["path"] for it in res}
+        self.selected_paths.intersection_update(vis_paths)
+        if self.anchor_path and self.anchor_path not in vis_paths:
+            self.anchor_path = ""
 
     def set_rating(self, filename, new_rating, record_undo=True, wm=None):
         new_rating = max(0, min(5, int(new_rating)))
@@ -960,16 +966,60 @@ class BrowserState:
     def clear_preview(self):
         self.preview_playing = False
         self.selected_path = ""
+        self.selected_paths.clear()
+        self.anchor_path = ""
         if self.preview_entry and self.preview_entry[3] is not None:
             _safe_remove_image(self.preview_entry[3])
         self.preview_entry = None
         self.preview_key = None
 
-    def select_item(self, item):
+    def get_selected_items(self):
+        if self.selected_paths:
+            return [it for it in self.filtered_items if it["path"] in self.selected_paths]
+        if self.selected_path:
+            return [it for it in self.filtered_items if it["path"] == self.selected_path]
+        return []
+
+    def select_item(self, item, extend_range=False, toggle=False):
         if not item:
             self.clear_preview()
             return
         path = item["path"]
+
+        if extend_range:
+            anchor = self.anchor_path or self.selected_path
+            idx_a = next((i for i, it in enumerate(self.filtered_items) if it["path"] == anchor), -1)
+            idx_b = next((i for i, it in enumerate(self.filtered_items) if it["path"] == path), -1)
+            if idx_a >= 0 and idx_b >= 0:
+                lo, hi = min(idx_a, idx_b), max(idx_a, idx_b)
+                range_paths = {it["path"] for it in self.filtered_items[lo:hi + 1]}
+                if toggle:
+                    self.selected_paths |= range_paths
+                else:
+                    self.selected_paths = range_paths
+            else:
+                self.selected_paths = {path}
+                self.anchor_path = path
+        elif toggle:
+            if path in self.selected_paths:
+                self.selected_paths.discard(path)
+                if self.selected_path == path:
+                    nxt = next((it for it in self.filtered_items if it["path"] in self.selected_paths), None)
+                    if nxt:
+                        item = nxt
+                        path = nxt["path"]
+                    else:
+                        self.clear_preview()
+                        return
+                else:
+                    return
+            else:
+                self.selected_paths.add(path)
+                self.anchor_path = path
+        else:
+            self.selected_paths = {path}
+            self.anchor_path = path
+
         if path != self.selected_path:
             self.preview_playing = False
             self.selected_path = path
@@ -1222,12 +1272,16 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
 
         path = item["path"]
         name = item["name"]
-        is_sel = path == STATE.selected_path
+        is_sel = path in STATE.selected_paths or path == STATE.selected_path
+        is_active = path == STATE.selected_path
         is_hov = path == STATE.hover_path
         rating = STATE.get_rating(name)
 
         card_bg = THEME["SEL"] if is_sel else (THEME["HOVER"] if is_hov else THEME["BG_ROW"])
-        card_out = THEME["ACCENT"] if is_sel else (THEME["TEXT_DIM"] if is_hov else THEME["LINE"])
+        card_out = (
+            THEME["TEXT_HI"] if (is_active and len(STATE.selected_paths) > 1)
+            else (THEME["ACCENT"] if is_sel else (THEME["TEXT_DIM"] if is_hov else THEME["LINE"]))
+        )
         ui.rrect(cx0, cy0, cx1, cy1, card_bg, r=5.0 * u, outline=card_out)
 
         # Register card hit first; stars will register on top
@@ -1361,7 +1415,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             fill_x = sx0 + STATE.preview_norm_t * (sx1 - sx0)
             ui.rrect(sx0, by0 + 5.0 * u, fill_x, by1 - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
             ui.rect(fill_x - 2.0 * u, by0 + 2.0 * u, fill_x + 2.0 * u, by1 - 2.0 * u, THEME["TEXT_HI"])
-            ui.hit(sx0, by0, sx1, by1, "mb_preview_scrub", x0=sx0, x1=sx1)
+            ui.hit(sx0, by0, sx1, by1, "mb_preview_scrub", bar_x0=sx0, bar_x1=sx1)
 
         fr_txt = f"{STATE.preview_frame + 1}/{STATE.preview_total_frames}"
         ui.text(ix1, by0, by1, fr_txt, THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
@@ -1478,7 +1532,31 @@ def _draw_callback():
         f"Sort: {STATE.sort_mode.title()}", kind="mb_sort_cycle",
         hover=(STATE.hover_kind == "mb_sort_cycle"), size=10,
     )
-    tx += sort_w + 6.0 * u
+    tx += sort_w + 8.0 * u
+    copy_w = 104.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + copy_w, ty1 - 5.0 * u,
+        "Copy to Selects", kind="mb_copy_selects",
+        hover=(STATE.hover_kind == "mb_copy_selects"), size=10,
+    )
+    tx += copy_w + 4.0 * u
+
+    del_w = 56.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + del_w, ty1 - 5.0 * u,
+        "Delete", kind="mb_delete_selected",
+        color=THEME["DANGER"] if STATE.hover_kind == "mb_delete_selected" else THEME["BTN"],
+        hover=(STATE.hover_kind == "mb_delete_selected"), size=10,
+    )
+    tx += del_w + 4.0 * u
+
+    open_w = 48.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + open_w, ty1 - 5.0 * u,
+        "Open", kind="mb_open_selected",
+        hover=(STATE.hover_kind == "mb_open_selected"), size=10,
+    )
+    tx += open_w + 8.0 * u
 
     if STATE.undo_stack:
         uw = 58.0 * u
@@ -1500,7 +1578,11 @@ def _draw_callback():
     )
     rx -= prev_w + 10.0 * u
 
-    cnt_txt = f"{len(STATE.filtered_items)} / {len(STATE.all_items)} items"
+    sel_cnt = len(STATE.selected_paths)
+    if sel_cnt > 1:
+        cnt_txt = f"{sel_cnt} sel  |  {len(STATE.filtered_items)} / {len(STATE.all_items)}"
+    else:
+        cnt_txt = f"{len(STATE.filtered_items)} / {len(STATE.all_items)} items"
     ui.text(rx, ty0, ty1, cnt_txt, THEME["TEXT_DIM"], size=11 * u, align="RIGHT")
 
     # Bottom Footer
@@ -1651,7 +1733,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             if kind == "mb_card":
                 item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
                 if item:
-                    STATE.select_item(item)
+                    STATE.select_item(item, extend_range=event.shift, toggle=event.ctrl)
                     context.region.tag_redraw()
                 return {"FINISHED"}
 
@@ -1680,6 +1762,18 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.sort_mode = nxt
                 STATE.rebuild_filtered(wm=wm)
                 context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_copy_selects":
+                bpy.ops.dumb_mb.copy_selects("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_delete_selected":
+                bpy.ops.dumb_mb.delete_selected("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_open_selected":
+                bpy.ops.dumb_mb.open_selected("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
             if kind == "mb_undo":
@@ -1737,8 +1831,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_preview_scrub":
                 self._mode = "SCRUB"
-                self._scrub_x0 = float(data["x0"])
-                self._scrub_x1 = float(data["x1"])
+                self._scrub_x0 = float(data["bar_x0"])
+                self._scrub_x1 = float(data["bar_x1"])
                 STATE.preview_playing = False
                 self._update_scrub(mx)
                 context.region.tag_redraw()
@@ -1892,6 +1986,114 @@ class DUMB_MB_OT_choose_folder(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class DUMB_MB_OT_copy_selects(bpy.types.Operator):
+    bl_idname = "dumb_mb.copy_selects"
+    bl_label = "Copy to Selects"
+    bl_description = "Copy selected file(s) into a 'selects' subfolder"
+
+    def execute(self, context):
+        items = STATE.get_selected_items()
+        if not items or not STATE.folder:
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+        dest_dir = os.path.join(STATE.folder, "selects")
+        os.makedirs(dest_dir, exist_ok=True)
+        copied = 0
+        for item in items:
+            try:
+                shutil.copy2(item["path"], os.path.join(dest_dir, item["name"]))
+                copied += 1
+            except Exception as e:
+                self.report({"WARNING"}, f"Failed copying {item['name']}: {e}")
+        self.report({"INFO"}, f"Copied {copied} file(s) to selects/")
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_delete_selected(bpy.types.Operator):
+    bl_idname = "dumb_mb.delete_selected"
+    bl_label = "Delete Selected Files"
+    bl_description = "Permanently delete selected file(s) from disk"
+
+    def invoke(self, context, event):
+        if not STATE.get_selected_items():
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=380)
+
+    def draw(self, context):
+        items = STATE.get_selected_items()
+        layout = self.layout
+        layout.label(text=f"Permanently delete {len(items)} file(s) from disk?", icon="ERROR")
+        box = layout.box()
+        for it in items[:6]:
+            box.label(text=it["name"])
+        if len(items) > 6:
+            box.label(text=f"... and {len(items) - 6} more")
+
+    def execute(self, context):
+        items = STATE.get_selected_items()
+        if not items:
+            return {"CANCELLED"}
+
+        # Release open video/image handles before deleting on Windows
+        STATE.decoder.close_all()
+        STATE.clear_preview()
+
+        deleted_paths = set()
+        failed = 0
+        for item in items:
+            try:
+                os.remove(item["path"])
+                deleted_paths.add(item["path"])
+                STATE.ratings.pop(item["name"], None)
+                STATE.item_by_path.pop(item["path"], None)
+            except Exception as e:
+                failed += 1
+                self.report({"WARNING"}, f"Failed deleting {item['name']}: {e}")
+
+        if deleted_paths:
+            STATE.all_items = [it for it in STATE.all_items if it["path"] not in deleted_paths]
+            STATE.selected_paths.difference_update(deleted_paths)
+            STATE.save_sidecar()
+            STATE.rebuild_filtered(wm=context.window_manager)
+            if STATE.filtered_items:
+                STATE.select_item(STATE.filtered_items[0])
+            _tag_redraw_all()
+
+        msg = f"Deleted {len(deleted_paths)} file(s)"
+        if failed:
+            msg += f" ({failed} failed)"
+        self.report({"INFO"} if not failed else {"WARNING"}, msg)
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_open_selected(bpy.types.Operator):
+    bl_idname = "dumb_mb.open_selected"
+    bl_label = "Open Selected Files"
+    bl_description = "Open selected file(s) in the system default application"
+
+    def execute(self, context):
+        items = STATE.get_selected_items()
+        if not items:
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+        opened = 0
+        for item in items:
+            p = item["path"]
+            try:
+                if sys.platform == "win32":
+                    os.startfile(os.path.normpath(p))
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", p])
+                else:
+                    subprocess.Popen(["xdg-open", p])
+                opened += 1
+            except Exception as e:
+                self.report({"WARNING"}, f"Could not open {item['name']}: {e}")
+        self.report({"INFO"}, f"Opened {opened} file(s)")
+        return {"FINISHED"}
+
+
 class DUMB_MB_OT_refresh(bpy.types.Operator):
     bl_idname = "dumb_mb.refresh"
     bl_label = "Refresh Media Folder"
@@ -1944,6 +2146,9 @@ _CLASSES = (
     DUMB_MB_OT_wheel,
     DUMB_MB_OT_key,
     DUMB_MB_OT_choose_folder,
+    DUMB_MB_OT_copy_selects,
+    DUMB_MB_OT_delete_selected,
+    DUMB_MB_OT_open_selected,
     DUMB_MB_OT_refresh,
     DUMB_MB_OT_install_opencv,
 )
@@ -1966,14 +2171,17 @@ def _register_keymaps():
         return
     km = kc.keymaps.new(name="Node Editor", space_type="NODE_EDITOR")
 
-    def _add(idname, key, value, ctrl=False, **props):
-        kmi = km.keymap_items.new(idname, key, value, ctrl=ctrl)
+    def _add(idname, key, value, ctrl=False, shift=False, **props):
+        kmi = km.keymap_items.new(idname, key, value, ctrl=ctrl, shift=shift)
         for k, v in props.items():
             setattr(kmi.properties, k, v)
         _KEYMAP_ITEMS.append((km, kmi))
 
     _add("dumb_mb.hover", "MOUSEMOVE", "ANY")
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS")
+    _add("dumb_mb.click", "LEFTMOUSE", "PRESS", shift=True)
+    _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True)
+    _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True, shift=True)
     _add("dumb_mb.click", "RIGHTMOUSE", "PRESS")
     _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", direction=1)
     _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", direction=-1)

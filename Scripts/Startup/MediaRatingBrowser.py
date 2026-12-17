@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import site
 import subprocess
@@ -34,6 +35,7 @@ VIDEO_EXTS = {
 SIDECAR_NAME = ".media_ratings.json"
 THUMB_CACHE_DIR = ".media_thumbs"
 TEMP_IMG_PREFIX = ".__mb_"
+_SEQ_RE = re.compile(r"^(.*?)([._-]?)(\d+)\.(\w+)$")
 
 MAX_THUMB_TEX = 150
 MAX_SCRUB_TEX = 120
@@ -93,6 +95,7 @@ THEME = {
     "STAR_OFF": [0.36, 0.36, 0.38, 0.85],
     "DANGER": [0.72, 0.24, 0.24, 1.0],
     "VIDEO_BADGE": [0.16, 0.45, 0.72, 0.92],
+    "SEQ_BADGE": [0.46, 0.28, 0.72, 0.92],
     "BTN": [0.25, 0.25, 0.26, 1.0],
     "BTN_OUT": [0.34, 0.34, 0.36, 1.0],
 }
@@ -851,6 +854,8 @@ class BrowserState:
             return
 
         self.load_sidecar(folder)
+        raw_images = []
+        raw_videos = []
         try:
             with os.scandir(folder) as it:
                 for entry in it:
@@ -860,11 +865,7 @@ class BrowserState:
                     if name.startswith("."):
                         continue
                     ext = os.path.splitext(name)[1].lower()
-                    if ext in IMAGE_EXTS:
-                        is_vid = False
-                    elif ext in VIDEO_EXTS:
-                        is_vid = True
-                    else:
+                    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
                         continue
                     try:
                         st = entry.stat()
@@ -872,17 +873,87 @@ class BrowserState:
                         mtime = st.st_mtime
                     except Exception:
                         size, mtime = 0, 0.0
-                    item_dict = {
-                        "name": name,
-                        "path": entry.path,
-                        "is_video": is_vid,
-                        "size": size,
-                        "mtime": mtime,
-                    }
-                    self.all_items.append(item_dict)
-                    self.item_by_path[entry.path] = item_dict
+                    rec = {"name": name, "path": entry.path, "size": size, "mtime": mtime}
+                    if ext in VIDEO_EXTS:
+                        raw_videos.append(rec)
+                    else:
+                        raw_images.append(rec)
         except Exception as e:
             print(f"[MediaBrowser] Scan error: {e}")
+
+        for rec in raw_videos:
+            item_dict = {
+                "name": rec["name"],
+                "display_name": rec["name"],
+                "path": rec["path"],
+                "is_video": True,
+                "is_sequence": False,
+                "frames": [rec["path"]],
+                "size": rec["size"],
+                "mtime": rec["mtime"],
+            }
+            self.all_items.append(item_dict)
+            self.item_by_path[item_dict["path"]] = item_dict
+
+        try:
+            collapse = getattr(bpy.context.window_manager, "dumb_mb_collapse_seq", True)
+        except Exception:
+            collapse = True
+
+        seq_groups = {}
+        standalone_images = []
+        if collapse:
+            for rec in raw_images:
+                m = _SEQ_RE.match(rec["name"])
+                if m:
+                    base, sep, frame_str, ext = m.groups()
+                    key = (base, sep, ext.lower())
+                    seq_groups.setdefault(key, []).append((int(frame_str), frame_str, ext, rec))
+                else:
+                    standalone_images.append(rec)
+        else:
+            standalone_images = raw_images
+
+        for (base, sep, _ext_l), group in seq_groups.items():
+            group.sort(key=lambda x: (x[0], x[3]["name"]))
+            is_padded = any(len(g[1]) >= 2 and g[1].startswith("0") for g in group) or any(len(g[1]) >= 3 for g in group)
+            if (len(group) >= 3 and (sep != "" or is_padded)) or (len(group) == 2 and is_padded):
+                pad = len(group[0][1])
+                ext_orig = group[0][2]
+                first_f = group[0][1]
+                last_f = group[-1][1]
+                rating_key = f"{base}{sep}{'#' * max(1, pad)}.{ext_orig}"
+                display_name = f"{rating_key} [{first_f}-{last_f}]"
+                frames = [g[3]["path"] for g in group]
+                item_dict = {
+                    "name": rating_key,
+                    "display_name": display_name,
+                    "path": frames[0],
+                    "is_video": False,
+                    "is_sequence": True,
+                    "frames": frames,
+                    "size": sum(g[3]["size"] for g in group),
+                    "mtime": max(g[3]["mtime"] for g in group),
+                }
+                self.all_items.append(item_dict)
+                self.item_by_path[item_dict["path"]] = item_dict
+            else:
+                for g in group:
+                    standalone_images.append(g[3])
+
+        for rec in standalone_images:
+            item_dict = {
+                "name": rec["name"],
+                "display_name": rec["name"],
+                "path": rec["path"],
+                "is_video": False,
+                "is_sequence": False,
+                "frames": [rec["path"]],
+                "size": rec["size"],
+                "mtime": rec["mtime"],
+            }
+            self.all_items.append(item_dict)
+            self.item_by_path[item_dict["path"]] = item_dict
 
         self.rebuild_filtered()
         if self.filtered_items and not self.selected_path:
@@ -900,11 +971,12 @@ class BrowserState:
 
         res = []
         for item in self.all_items:
+            is_seq = item.get("is_sequence", False)
             if media_f == "IMAGE" and item["is_video"]:
                 continue
-            if media_f == "VIDEO" and not item["is_video"]:
+            if media_f == "VIDEO" and not item["is_video"] and not is_seq:
                 continue
-            if search and search not in item["name"].lower():
+            if search and search not in item.get("display_name", item["name"]).lower():
                 continue
             if self.get_rating(item["name"]) < min_r:
                 continue
@@ -1031,6 +1103,11 @@ class BrowserState:
                 self.preview_total_frames = max(1, fc)
                 self.preview_fps = fps
                 self.preview_frame = int(round(self.preview_norm_t * max(0, fc - 1)))
+            elif item.get("is_sequence"):
+                fc = max(1, len(item.get("frames", ())))
+                self.preview_total_frames = fc
+                self.preview_fps = 24.0
+                self.preview_frame = int(round(self.preview_norm_t * max(0, fc - 1)))
             else:
                 self.preview_total_frames = 1
                 self.preview_fps = 24.0
@@ -1043,6 +1120,12 @@ class BrowserState:
             if self.preview_key == key and self.preview_entry is not None:
                 return
             entry = self.decoder.decode_frame(path, self.preview_norm_t, max_dim=PREVIEW_MAX_DIM)
+        elif item.get("is_sequence"):
+            frame_path = _sequence_frame_path(item, self.preview_norm_t)
+            key = (path, self.preview_frame)
+            if self.preview_key == key and self.preview_entry is not None:
+                return
+            entry = _load_image_tex(frame_path, max_dim=PREVIEW_MAX_DIM)
         else:
             key = (path, 0)
             if self.preview_key == key and self.preview_entry is not None:
@@ -1062,6 +1145,16 @@ STATE = BrowserState()
 # ---------------------------------------------------------------------------
 # Helpers & Progressive / Playback Timers
 # ---------------------------------------------------------------------------
+
+def _item_is_playable(item):
+    return bool(item and (item.get("is_video") or item.get("is_sequence")))
+
+
+def _sequence_frame_path(item, norm_t):
+    frames = item.get("frames") or (item["path"],)
+    idx = min(len(frames) - 1, max(0, int(round(_clamp01(norm_t) * max(0, len(frames) - 1)))))
+    return frames[idx]
+
 
 def is_ours(ctx):
     if ctx is None:
@@ -1107,6 +1200,8 @@ def _loader_tick():
             save_path = _thumb_cache_path(STATE.folder, item, "poster", ".jpg") if (item and STATE.folder) else None
             if is_vid:
                 entry = STATE.decoder.decode_frame(path, 0.1, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
+            elif item and item.get("is_sequence"):
+                entry = _load_image_tex(_sequence_frame_path(item, 0.1), max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
             else:
                 entry = _load_image_tex(path, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
         if entry is not None:
@@ -1134,7 +1229,7 @@ def _playback_tick():
         STATE._play_timer_active = False
         return None
     item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-    if not item or not item["is_video"]:
+    if not item or not _item_is_playable(item):
         STATE.preview_playing = False
         STATE._play_timer_active = False
         return None
@@ -1196,6 +1291,10 @@ def _draw_header(self, context):
     layout.separator(factor=0.6)
     row = layout.row(align=True)
     row.prop(wm, "dumb_mb_media_type", expand=True)
+
+    layout.separator(factor=0.6)
+    row = layout.row(align=True)
+    row.prop(wm, "dumb_mb_collapse_seq", text="Seq", toggle=True)
 
     layout.separator(factor=0.6)
     row = layout.row(align=True)
@@ -1296,7 +1395,8 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
         ui.rrect(tx0, ty0, tx1, ty1, THEME["BG_DARK"], r=3.0 * u)
 
         tex_entry = None
-        if item["is_video"] and is_hov and STATE.hover_scrub_slot >= 0:
+        playable = _item_is_playable(item)
+        if playable and is_hov and STATE.hover_scrub_slot >= 0:
             tex_entry = STATE.scrub_cache.get((path, STATE.hover_scrub_slot))
         if tex_entry is None:
             tex_entry = STATE.thumb_cache.get(path)
@@ -1320,14 +1420,16 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
             lbl = "Loading..." if path not in STATE.failed_paths else "No Preview"
             ui.text((tx0 + tx1) * 0.5, ty0, ty1, lbl, THEME["TEXT_DIM"], size=10 * u, align="CENTER")
 
-        # Video badge & hover scrub bar
-        if item["is_video"]:
+        # Video / Sequence badge & hover scrub bar
+        if playable:
             bx1 = tx1 - 4.0 * u
             bx0 = bx1 - 28.0 * u
             by1 = ty1 - 4.0 * u
             by0 = by1 - 15.0 * u
-            ui.rrect(bx0, by0, bx1, by1, THEME["VIDEO_BADGE"], r=3.0 * u)
-            ui.text((bx0 + bx1) * 0.5, by0, by1, "VID", THEME["TEXT_HI"], size=9 * u, align="CENTER")
+            badge_col = THEME["VIDEO_BADGE"] if item["is_video"] else THEME["SEQ_BADGE"]
+            badge_txt = "VID" if item["is_video"] else "SEQ"
+            ui.rrect(bx0, by0, bx1, by1, badge_col, r=3.0 * u)
+            ui.text((bx0 + bx1) * 0.5, by0, by1, badge_txt, THEME["TEXT_HI"], size=9 * u, align="CENTER")
 
             if is_hov:
                 bar_y0 = ty0 + 2.0 * u
@@ -1338,7 +1440,8 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
                 ui.rect(px - 1.5 * u, bar_y0 - 2.0 * u, px + 1.5 * u, bar_y1 + 2.0 * u, THEME["TEXT_HI"])
 
         # Filename
-        ui.text(cx0 + 6.0 * u, cy0 + 22.0 * u, cy0 + 39.0 * u, name,
+        disp_name = item.get("display_name", name)
+        ui.text(cx0 + 6.0 * u, cy0 + 22.0 * u, cy0 + 39.0 * u, disp_name,
                 THEME["TEXT_HI"] if (is_sel or is_hov) else THEME["TEXT"],
                 size=11 * u, x1=cx1 - 6.0 * u, align="LEFT")
 
@@ -1372,7 +1475,8 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     pad = 12.0 * u
     ix0 = px0 + pad
     ix1 = px1 - pad
-    meta_h = 112.0 * u if item["is_video"] else 82.0 * u
+    playable = _item_is_playable(item)
+    meta_h = 112.0 * u if playable else 82.0 * u
     iy0 = py0 + pad + meta_h
     iy1 = py1 - pad
 
@@ -1393,9 +1497,9 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         dy0 = iy0 + 4.0 * u + (bh - dh) * 0.5
         ui.image(tex, dx0, dy0, dx0 + dw, dy0 + dh)
 
-    # Video scrub bar + Play/Pause
+    # Video / Sequence scrub bar + Play/Pause
     cur_y = iy0 - 8.0 * u
-    if item["is_video"]:
+    if playable:
         bar_h = 22.0 * u
         by1 = cur_y
         by0 = by1 - bar_h
@@ -1424,7 +1528,8 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
 
     # Metadata line
     dims = f"{src_w}x{src_h}" if src_w > 0 else "Unknown"
-    info_txt = f"{item['name']}   |   {dims}   |   {_format_bytes(item['size'])}"
+    disp_name = item.get("display_name", item["name"])
+    info_txt = f"{disp_name}   |   {dims}   |   {_format_bytes(item['size'])}"
     ui.text(ix0, cur_y - 18.0 * u, cur_y, info_txt, THEME["TEXT_HI"], size=12 * u, x1=ix1, align="LEFT")
     cur_y -= 24.0 * u
 
@@ -1564,6 +1669,38 @@ def _draw_callback():
     )
     tx += open_w + 8.0 * u
 
+    vse_w = 104.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + vse_w, ty1 - 5.0 * u,
+        "Add to Sequencer", kind="mb_add_vse",
+        hover=(STATE.hover_kind == "mb_add_vse"), size=10,
+    )
+    tx += vse_w + 3.0 * u
+
+    vse_scene_val = getattr(wm, "dumb_mb_vse_scene", "__ACTIVE__")
+    if vse_scene_val == "__ACTIVE__":
+        try:
+            sc_lbl = f"{bpy.context.scene.name} (Act) ▾"
+        except Exception:
+            sc_lbl = "Active Scene ▾"
+    else:
+        sc_lbl = f"{vse_scene_val} ▾"
+    sc_w = 96.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + sc_w, ty1 - 5.0 * u,
+        sc_lbl, kind="mb_pick_vse_scene",
+        hover=(STATE.hover_kind == "mb_pick_vse_scene"), size=10,
+    )
+    tx += sc_w + 6.0 * u
+
+    mp4_w = 68.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + mp4_w, ty1 - 5.0 * u,
+        "Save MP4", kind="mb_save_mp4",
+        hover=(STATE.hover_kind == "mb_save_mp4"), size=10,
+    )
+    tx += mp4_w + 8.0 * u
+
     if STATE.undo_stack:
         uw = 58.0 * u
         ui.button(
@@ -1660,7 +1797,7 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
                 path = data["path"]
                 STATE.hover_path = path
                 item = next((it for it in STATE.filtered_items if it["path"] == path), None)
-                if item and item["is_video"]:
+                if item and _item_is_playable(item):
                     x0, _, x1, _ = rect
                     t = _clamp01((mx - x0) / max(1.0, x1 - x0))
                     slot = min(SCRUB_SLOTS - 1, int(t * SCRUB_SLOTS))
@@ -1677,7 +1814,10 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
                             if now - STATE.last_scrub_decode_t >= SCRUB_THROTTLE_SEC:
                                 STATE.last_scrub_decode_t = now
                                 save_path = _thumb_cache_path(STATE.folder, item, f"s{slot:02d}", ".jpg") if STATE.folder else None
-                                entry = STATE.decoder.decode_frame(path, t, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
+                                if item["is_video"]:
+                                    entry = STATE.decoder.decode_frame(path, t, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
+                                else:
+                                    entry = _load_image_tex(_sequence_frame_path(item, t), max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
                                 if entry is not None:
                                     STATE.scrub_cache.put((path, slot), entry)
                 else:
@@ -1793,6 +1933,18 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 bpy.ops.dumb_mb.open_selected("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
+            if kind == "mb_add_vse":
+                bpy.ops.dumb_mb.add_to_sequencer("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_pick_vse_scene":
+                context.window_manager.popup_menu(_draw_vse_scene_menu, title="Target VSE Scene")
+                return {"FINISHED"}
+
+            if kind == "mb_save_mp4":
+                bpy.ops.dumb_mb.save_as_mp4("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_undo":
                 STATE.undo_rating(wm=wm)
                 context.region.tag_redraw()
@@ -1812,10 +1964,17 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_open_img_ed":
                 try:
+                    item = STATE.item_by_path.get(data["path"])
                     img = bpy.data.images.load(data["path"], check_existing=True)
+                    if item and item.get("is_sequence"):
+                        img.source = "SEQUENCE"
                     for area in context.screen.areas:
                         if area.type == "IMAGE_EDITOR":
-                            area.spaces[0].image = img
+                            sp = area.spaces[0]
+                            sp.image = img
+                            if item and item.get("is_sequence") and hasattr(sp, "image_user"):
+                                sp.image_user.frame_duration = len(item.get("frames", ()))
+                                sp.image_user.use_auto_refresh = True
                             break
                 except Exception as e:
                     self.report({"WARNING"}, f"Could not open image: {e}")
@@ -1955,7 +2114,7 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         if act == "PLAY":
             item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-            if item and item["is_video"]:
+            if item and _item_is_playable(item):
                 STATE.preview_playing = not STATE.preview_playing
                 if STATE.preview_playing:
                     _ensure_playback_timer()
@@ -2039,11 +2198,12 @@ class DUMB_MB_OT_copy_selects(bpy.types.Operator):
         os.makedirs(dest_dir, exist_ok=True)
         copied = 0
         for item in items:
-            try:
-                shutil.copy2(item["path"], os.path.join(dest_dir, item["name"]))
-                copied += 1
-            except Exception as e:
-                self.report({"WARNING"}, f"Failed copying {item['name']}: {e}")
+            for fp in item.get("frames", (item["path"],)):
+                try:
+                    shutil.copy2(fp, os.path.join(dest_dir, os.path.basename(fp)))
+                    copied += 1
+                except Exception as e:
+                    self.report({"WARNING"}, f"Failed copying {os.path.basename(fp)}: {e}")
         self.report({"INFO"}, f"Copied {copied} file(s) to selects/")
         return {"FINISHED"}
 
@@ -2061,11 +2221,15 @@ class DUMB_MB_OT_delete_selected(bpy.types.Operator):
 
     def draw(self, context):
         items = STATE.get_selected_items()
+        total_files = sum(len(it.get("frames", (it["path"],))) for it in items)
         layout = self.layout
-        layout.label(text=f"Permanently delete {len(items)} file(s) from disk?", icon="ERROR")
+        layout.label(text=f"Permanently delete {total_files} file(s) from disk?", icon="ERROR")
         box = layout.box()
         for it in items[:6]:
-            box.label(text=it["name"])
+            if it.get("is_sequence"):
+                box.label(text=f"{it.get('display_name', it['name'])} ({len(it['frames'])} files)")
+            else:
+                box.label(text=it["name"])
         if len(items) > 6:
             box.label(text=f"... and {len(items) - 6} more")
 
@@ -2078,28 +2242,34 @@ class DUMB_MB_OT_delete_selected(bpy.types.Operator):
         STATE.decoder.close_all()
         STATE.clear_preview()
 
-        deleted_paths = set()
+        deleted_item_paths = set()
+        deleted_files = 0
         failed = 0
         for item in items:
-            try:
-                os.remove(item["path"])
-                deleted_paths.add(item["path"])
+            item_ok = True
+            for fp in item.get("frames", (item["path"],)):
+                try:
+                    os.remove(fp)
+                    deleted_files += 1
+                except Exception as e:
+                    item_ok = False
+                    failed += 1
+                    self.report({"WARNING"}, f"Failed deleting {os.path.basename(fp)}: {e}")
+            if item_ok:
+                deleted_item_paths.add(item["path"])
                 STATE.ratings.pop(item["name"], None)
                 STATE.item_by_path.pop(item["path"], None)
-            except Exception as e:
-                failed += 1
-                self.report({"WARNING"}, f"Failed deleting {item['name']}: {e}")
 
-        if deleted_paths:
-            STATE.all_items = [it for it in STATE.all_items if it["path"] not in deleted_paths]
-            STATE.selected_paths.difference_update(deleted_paths)
+        if deleted_item_paths:
+            STATE.all_items = [it for it in STATE.all_items if it["path"] not in deleted_item_paths]
+            STATE.selected_paths.difference_update(deleted_item_paths)
             STATE.save_sidecar()
             STATE.rebuild_filtered(wm=context.window_manager)
             if STATE.filtered_items:
                 STATE.select_item(STATE.filtered_items[0])
             _tag_redraw_all()
 
-        msg = f"Deleted {len(deleted_paths)} file(s)"
+        msg = f"Deleted {deleted_files} file(s)"
         if failed:
             msg += f" ({failed} failed)"
         self.report({"INFO"} if not failed else {"WARNING"}, msg)
@@ -2130,6 +2300,304 @@ class DUMB_MB_OT_open_selected(bpy.types.Operator):
             except Exception as e:
                 self.report({"WARNING"}, f"Could not open {item['name']}: {e}")
         self.report({"INFO"}, f"Opened {opened} file(s)")
+        return {"FINISHED"}
+
+
+_SCENE_ENUM_CACHE = []
+
+
+def _vse_scene_items(self, context):
+    global _SCENE_ENUM_CACHE
+    items = [("__ACTIVE__", "Active Scene", "Add to the currently active scene")]
+    try:
+        for sc in bpy.data.scenes:
+            items.append((sc.name, sc.name, f"Add strips to scene '{sc.name}'"))
+    except Exception:
+        pass
+    _SCENE_ENUM_CACHE = items
+    return _SCENE_ENUM_CACHE
+
+
+def _draw_vse_scene_menu(self, context):
+    layout = self.layout
+    op = layout.operator("dumb_mb.pick_vse_scene", text="Active Scene")
+    op.scene_name = "__ACTIVE__"
+    layout.separator()
+    for sc in bpy.data.scenes:
+        op = layout.operator("dumb_mb.pick_vse_scene", text=sc.name)
+        op.scene_name = sc.name
+
+
+def _find_free_vse_channel(strips, frame_start):
+    ch = 1
+    while True:
+        busy = False
+        for s in strips:
+            if getattr(s, "channel", 0) == ch and getattr(s, "frame_final_end", 0) > frame_start:
+                busy = True
+                break
+        if not busy:
+            return ch
+        ch += 1
+
+
+class DUMB_MB_OT_pick_vse_scene(bpy.types.Operator):
+    bl_idname = "dumb_mb.pick_vse_scene"
+    bl_label = "Select Target VSE Scene"
+    bl_options = {"INTERNAL"}
+
+    scene_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        context.window_manager.dumb_mb_vse_scene = self.scene_name
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_add_to_sequencer(bpy.types.Operator):
+    bl_idname = "dumb_mb.add_to_sequencer"
+    bl_label = "Add to Sequencer"
+    bl_description = "Add selected media item(s) to the target scene's Video Sequencer"
+
+    def execute(self, context):
+        items = STATE.get_selected_items()
+        if not items:
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+
+        wm = context.window_manager
+        target_name = getattr(wm, "dumb_mb_vse_scene", "__ACTIVE__")
+        if target_name != "__ACTIVE__" and target_name in bpy.data.scenes:
+            target_scene = bpy.data.scenes[target_name]
+        else:
+            target_scene = context.scene
+
+        if target_scene is None:
+            self.report({"ERROR"}, "No target scene found")
+            return {"CANCELLED"}
+
+        se = target_scene.sequence_editor
+        if se is None:
+            se = target_scene.sequence_editor_create()
+        strips = getattr(se, "strips", None)
+        if strips is None:
+            strips = se.sequences
+
+        cursor = int(getattr(target_scene, "frame_current", 1))
+        ch = _find_free_vse_channel(strips, cursor)
+        fps = float(getattr(target_scene.render, "fps", 24) or 24)
+
+        added = 0
+        for item in items:
+            try:
+                if item["is_video"]:
+                    strip = strips.new_movie(
+                        name=item["name"],
+                        filepath=item["path"],
+                        channel=ch,
+                        frame_start=cursor,
+                    )
+                elif item.get("is_sequence"):
+                    frames = item.get("frames", (item["path"],))
+                    strip = strips.new_image(
+                        name=item["name"],
+                        filepath=frames[0],
+                        channel=ch,
+                        frame_start=cursor,
+                    )
+                    for fp in frames[1:]:
+                        strip.elements.append(os.path.basename(fp))
+                else:
+                    strip = strips.new_image(
+                        name=item["name"],
+                        filepath=item["path"],
+                        channel=ch,
+                        frame_start=cursor,
+                    )
+                    strip.frame_final_duration = max(1, int(round(fps * 3.0)))
+
+                cursor = int(getattr(strip, "frame_final_end", cursor + 50))
+                added += 1
+            except Exception as e:
+                self.report({"WARNING"}, f"Failed adding {item['name']}: {e}")
+
+        self.report({"INFO"}, f"Added {added} strip(s) to '{target_scene.name}' Sequencer")
+        return {"FINISHED"}
+
+
+def _probe_item_resolution(item):
+    """Return even (width, height) for a media item, falling back to (1920, 1080)."""
+    w, h = 0, 0
+    if item["is_video"]:
+        _, _, w, h = STATE.decoder.get_meta(item["path"])
+    else:
+        cached = STATE.thumb_cache.get(item["path"])
+        if cached is not None:
+            w, h = int(cached[1]), int(cached[2])
+        if (w <= 0 or h <= 0) and _cv2 is not None and _np is not None:
+            try:
+                data = _np.fromfile(item["path"], dtype=_np.uint8)
+                frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                if frm is not None:
+                    h, w = frm.shape[:2]
+            except Exception:
+                pass
+        if w <= 0 or h <= 0:
+            try:
+                import imbuf
+                ib = imbuf.load(item["path"])
+                if ib is not None:
+                    w, h = int(ib.size[0]), int(ib.size[1])
+            except Exception:
+                pass
+    if w <= 0 or h <= 0:
+        return 1920, 1080
+    return max(2, w + (w % 2)), max(2, h + (h % 2))
+
+
+class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
+    bl_idname = "dumb_mb.save_as_mp4"
+    bl_label = "Save as MP4"
+    bl_description = "Export selected media item(s) sequentially as a single MP4 video"
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.mp4", options={"HIDDEN"})
+    quality: bpy.props.EnumProperty(
+        name="Quality",
+        items=[
+            ("PERC_LOSSLESS", "Perceptually Lossless", "Highest quality (largest file)"),
+            ("HIGH", "High", "High quality H.264"),
+            ("MEDIUM", "Medium", "Balanced quality and file size"),
+            ("LOW", "Low", "Smaller file size"),
+            ("LOWEST", "Lowest", "Smallest file size"),
+        ],
+        default="HIGH",
+    )
+    fps: bpy.props.IntProperty(name="FPS", min=1, max=120, default=24)
+    image_hold_sec: bpy.props.FloatProperty(name="Still Duration (s)", min=0.1, max=60.0, default=3.0)
+    include_audio: bpy.props.BoolProperty(name="Include Audio", default=True)
+
+    def invoke(self, context, event):
+        items = STATE.get_selected_items()
+        if not items:
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+        base_dir = STATE.folder or os.path.dirname(items[0]["path"])
+        if len(items) == 1:
+            stem = os.path.splitext(items[0]["name"])[0].rstrip("#._-") or "export"
+            fname = f"{stem}.mp4"
+        else:
+            fname = "selects_export.mp4"
+        self.filepath = os.path.join(base_dir, fname)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        layout = self.layout
+        items = STATE.get_selected_items()
+        layout.label(text=f"Export {len(items)} item(s) to MP4", icon="RENDER_ANIMATION")
+        layout.prop(self, "quality")
+        layout.prop(self, "fps")
+        layout.prop(self, "image_hold_sec")
+        layout.prop(self, "include_audio")
+
+    def execute(self, context):
+        items = STATE.get_selected_items()
+        if not items:
+            self.report({"WARNING"}, "No files selected")
+            return {"CANCELLED"}
+
+        out_path = bpy.path.abspath(self.filepath).strip()
+        if not out_path:
+            self.report({"ERROR"}, "No output file path specified")
+            return {"CANCELLED"}
+        if not out_path.lower().endswith(".mp4"):
+            out_path += ".mp4"
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+
+        w, h = _probe_item_resolution(items[0])
+        tmp_scene = bpy.data.scenes.new("__mb_mp4_export__")
+        try:
+            r = tmp_scene.render
+            r.resolution_x = w
+            r.resolution_y = h
+            r.resolution_percentage = 100
+            r.fps = int(self.fps)
+            r.fps_base = 1.0
+            r.use_sequencer = True
+            r.use_compositing = False
+            r.use_file_extension = False
+            r.filepath = out_path
+
+            if hasattr(r.image_settings, "media_type"):
+                r.image_settings.media_type = "VIDEO"
+            r.image_settings.file_format = "FFMPEG"
+            r.ffmpeg.format = "MPEG4"
+            r.ffmpeg.codec = "H264"
+            r.ffmpeg.constant_rate_factor = self.quality
+            r.ffmpeg.ffmpeg_preset = "GOOD"
+            r.ffmpeg.audio_codec = "AAC" if self.include_audio else "NONE"
+
+            try:
+                tmp_scene.view_settings.view_transform = "Standard"
+            except Exception:
+                pass
+
+            se = tmp_scene.sequence_editor or tmp_scene.sequence_editor_create()
+            strips = getattr(se, "strips", None)
+            if strips is None:
+                strips = se.sequences
+
+            cursor = 1
+            for item in items:
+                if item["is_video"]:
+                    strip = strips.new_movie(
+                        name=item["name"],
+                        filepath=item["path"],
+                        channel=1,
+                        frame_start=cursor,
+                    )
+                    if self.include_audio:
+                        try:
+                            strips.new_sound(
+                                name=f"{item['name']}_audio",
+                                filepath=item["path"],
+                                channel=2,
+                                frame_start=cursor,
+                            )
+                        except Exception:
+                            pass
+                elif item.get("is_sequence"):
+                    frames = item.get("frames", (item["path"],))
+                    strip = strips.new_image(
+                        name=item["name"],
+                        filepath=frames[0],
+                        channel=1,
+                        frame_start=cursor,
+                    )
+                    for fp in frames[1:]:
+                        strip.elements.append(os.path.basename(fp))
+                else:
+                    strip = strips.new_image(
+                        name=item["name"],
+                        filepath=item["path"],
+                        channel=1,
+                        frame_start=cursor,
+                    )
+                    strip.frame_final_duration = max(1, int(round(self.fps * self.image_hold_sec)))
+
+                cursor = int(getattr(strip, "frame_final_end", cursor + 50))
+
+            tmp_scene.frame_start = 1
+            tmp_scene.frame_end = max(1, cursor - 1)
+            bpy.ops.render.render(animation=True, scene=tmp_scene.name)
+        finally:
+            try:
+                bpy.data.scenes.remove(tmp_scene)
+            except Exception:
+                pass
+
+        self.report({"INFO"}, f"Saved MP4: {out_path}")
         return {"FINISHED"}
 
 
@@ -2188,6 +2656,9 @@ _CLASSES = (
     DUMB_MB_OT_copy_selects,
     DUMB_MB_OT_delete_selected,
     DUMB_MB_OT_open_selected,
+    DUMB_MB_OT_pick_vse_scene,
+    DUMB_MB_OT_add_to_sequencer,
+    DUMB_MB_OT_save_as_mp4,
     DUMB_MB_OT_refresh,
     DUMB_MB_OT_install_opencv,
 )
@@ -2272,6 +2743,17 @@ def register():
     wm_t.dumb_mb_search = bpy.props.StringProperty(
         name="Search", default="", update=_on_filter_change
     )
+    wm_t.dumb_mb_collapse_seq = bpy.props.BoolProperty(
+        name="Sequences",
+        description="Collapse numbered image sequences into single scrubbable entries",
+        default=True,
+        update=_on_folder_change,
+    )
+    wm_t.dumb_mb_vse_scene = bpy.props.EnumProperty(
+        name="VSE Scene",
+        description="Target scene for Add to Sequencer",
+        items=_vse_scene_items,
+    )
 
     bpy.types.NODE_HT_header.append(_draw_header)
     _DRAW_HANDLE = bpy.types.SpaceNodeEditor.draw_handler_add(
@@ -2328,6 +2810,7 @@ def unregister():
     for prop in (
         "dumb_mb_folder", "dumb_mb_min_rating", "dumb_mb_media_type",
         "dumb_mb_thumb_size", "dumb_mb_search",
+        "dumb_mb_collapse_seq", "dumb_mb_vse_scene",
     ):
         if hasattr(wm_t, prop):
             try:

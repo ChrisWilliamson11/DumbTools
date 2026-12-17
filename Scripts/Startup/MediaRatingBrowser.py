@@ -1,6 +1,7 @@
 # Tooltip: Custom Media Rating Browser editor for reviewing, scrubbing, and star-rating images and videos
 
 from collections import OrderedDict
+import hashlib
 import json
 import math
 import os
@@ -31,6 +32,7 @@ VIDEO_EXTS = {
     ".mpg", ".mpeg", ".wmv", ".flv", ".gif",
 }
 SIDECAR_NAME = ".media_ratings.json"
+THUMB_CACHE_DIR = ".media_thumbs"
 TEMP_IMG_PREFIX = ".__mb_"
 
 MAX_THUMB_TEX = 150
@@ -411,8 +413,16 @@ class UI:
 # Texture & Video Decoding Pipeline (Bounded LRU)
 # ---------------------------------------------------------------------------
 
-def _make_gpu_texture_from_rgba(rgba_bytes, w, h):
-    buf = gpu.types.Buffer("UBYTE", w * h * 4, rgba_bytes)
+def _make_gpu_texture_from_rgba(rgba_data, w, h):
+    if _np is not None:
+        if isinstance(rgba_data, (bytes, bytearray, memoryview)):
+            arr = _np.frombuffer(rgba_data, dtype=_np.uint8).astype(_np.float32) * (1.0 / 255.0)
+        else:
+            arr = rgba_data.astype(_np.float32).ravel() * (1.0 / 255.0)
+        arr = _np.ascontiguousarray(arr, dtype=_np.float32)
+    else:
+        arr = [b * (1.0 / 255.0) for b in rgba_data]
+    buf = gpu.types.Buffer("FLOAT", w * h * 4, arr)
     return gpu.types.GPUTexture((w, h), format="RGBA8", data=buf)
 
 
@@ -516,7 +526,7 @@ class VideoDecoder:
                 pass
         return (1, 24.0, 0, 0)
 
-    def decode_frame(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM):
+    def decode_frame(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
         """Decode frame at normalized [0..1] position. Returns (tex, src_w, src_h, img_db_or_None)."""
         norm_pos = _clamp01(norm_pos)
 
@@ -535,9 +545,11 @@ class VideoDecoder:
                     tw, th = _fit_dims(fw, fh, max_dim)
                     if (tw, th) != (fw, fh):
                         frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
+                    if save_cache_path:
+                        _save_bgr_to_disk_cache(frame, save_cache_path)
                     rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
                     rgba = _np.ascontiguousarray(rgba[::-1])
-                    tex = _make_gpu_texture_from_rgba(rgba.tobytes(), tw, th)
+                    tex = _make_gpu_texture_from_rgba(rgba, tw, th)
                     return (tex, src_w, src_h, None)
 
         # 2. FFmpeg pipe
@@ -558,6 +570,10 @@ class VideoDecoder:
                         timeout=4,
                     )
                     if len(raw) == tw * th * 4:
+                        if save_cache_path and _cv2 is not None and _np is not None:
+                            arr = _np.frombuffer(raw, dtype=_np.uint8).reshape((th, tw, 4))
+                            bgr = _cv2.cvtColor(arr[::-1], _cv2.COLOR_RGBA2BGR)
+                            _save_bgr_to_disk_cache(bgr, save_cache_path)
                         tex = _make_gpu_texture_from_rgba(raw, tw, th)
                         return (tex, src_w, src_h, None)
                 except Exception:
@@ -565,6 +581,82 @@ class VideoDecoder:
 
         # 3. Native Blender fallback (poster frame)
         return _load_blender_image_tex(path)
+
+
+def _thumb_cache_key(item):
+    raw = f"{item['name']}|{item['size']}|{int(item['mtime'])}".encode("utf-8")
+    return hashlib.md5(raw).hexdigest()[:12]
+
+
+def _thumb_cache_path(folder, item, suffix="poster", ext=".jpg"):
+    return os.path.join(folder, THUMB_CACHE_DIR, f"{_thumb_cache_key(item)}_{suffix}{ext}")
+
+
+def _find_disk_cache(folder, item, suffix="poster"):
+    for ext in (".jpg", ".png"):
+        p = _thumb_cache_path(folder, item, suffix=suffix, ext=ext)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _atomic_write_bytes(dest_path, data):
+    parent = os.path.dirname(dest_path)
+    tmp_path = f"{dest_path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
+def _save_bgr_to_disk_cache(frame, cache_path):
+    if _cv2 is None or not cache_path:
+        return
+    try:
+        if frame.ndim == 2:
+            bgr = _cv2.cvtColor(frame, _cv2.COLOR_GRAY2BGR)
+        elif frame.shape[2] == 4:
+            bgr = _cv2.cvtColor(frame, _cv2.COLOR_BGRA2BGR)
+        else:
+            bgr = frame
+        ok, buf = _cv2.imencode(".jpg", bgr, [_cv2.IMWRITE_JPEG_QUALITY, 85])
+        if ok:
+            _atomic_write_bytes(cache_path, buf.tobytes())
+    except Exception:
+        pass
+
+
+def _save_image_via_imbuf(src_path, max_dim, cache_path):
+    if not cache_path:
+        return
+    png_dest = os.path.splitext(cache_path)[0] + ".png"
+    tmp_png = f"{png_dest}.{os.getpid()}.tmp.png"
+    try:
+        import imbuf
+        ibuf = imbuf.load(src_path)
+        if ibuf is None:
+            return
+        w, h = int(ibuf.size[0]), int(ibuf.size[1])
+        tw, th = _fit_dims(w, h, max_dim)
+        if (tw, th) != (w, h):
+            ibuf.resize((tw, th))
+        os.makedirs(os.path.dirname(png_dest), exist_ok=True)
+        imbuf.write(ibuf, filepath=tmp_png)
+        if os.path.isfile(tmp_png):
+            os.replace(tmp_png, png_dest)
+    except Exception:
+        try:
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
+        except Exception:
+            pass
 
 
 def _load_blender_image_tex(path):
@@ -579,7 +671,7 @@ def _load_blender_image_tex(path):
         return None
 
 
-def _load_image_tex(path, max_dim=THUMB_DECODE_DIM):
+def _load_image_tex(path, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
     """Fast image decode (cv2 resize if available, else native Blender)."""
     if _cv2 is not None and _np is not None:
         ext = os.path.splitext(path)[1].lower()
@@ -592,6 +684,8 @@ def _load_image_tex(path, max_dim=THUMB_DECODE_DIM):
                     tw, th = _fit_dims(fw, fh, max_dim)
                     if (tw, th) != (fw, fh):
                         frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
+                    if save_cache_path:
+                        _save_bgr_to_disk_cache(frame, save_cache_path)
                     if frame.ndim == 2:
                         rgba = _cv2.cvtColor(frame, _cv2.COLOR_GRAY2RGBA)
                     elif frame.shape[2] == 4:
@@ -599,10 +693,12 @@ def _load_image_tex(path, max_dim=THUMB_DECODE_DIM):
                     else:
                         rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
                     rgba = _np.ascontiguousarray(rgba[::-1])
-                    tex = _make_gpu_texture_from_rgba(rgba.tobytes(), tw, th)
+                    tex = _make_gpu_texture_from_rgba(rgba, tw, th)
                     return (tex, fw, fh, None)
             except Exception:
                 pass
+    if save_cache_path:
+        _save_image_via_imbuf(path, max_dim, save_cache_path)
     return _load_blender_image_tex(path)
 
 
@@ -662,6 +758,7 @@ class BrowserState:
     def __init__(self):
         self.folder = ""
         self.all_items = []       # list of dicts: name, path, is_video, size, mtime
+        self.item_by_path = {}    # path -> item dict
         self.filtered_items = []  # filtered & sorted subset of all_items
         self.ratings = {}         # filename -> int (0..5)
         self.undo_stack = []      # list of (filename, old_rating, new_rating)
@@ -736,6 +833,7 @@ class BrowserState:
             folder = os.path.normpath(folder)
         self.folder = folder
         self.all_items.clear()
+        self.item_by_path.clear()
         self.filtered_items.clear()
         self.pending_thumbs.clear()
         self.failed_paths.clear()
@@ -771,13 +869,15 @@ class BrowserState:
                         mtime = st.st_mtime
                     except Exception:
                         size, mtime = 0, 0.0
-                    self.all_items.append({
+                    item_dict = {
                         "name": name,
                         "path": entry.path,
                         "is_video": is_vid,
                         "size": size,
                         "mtime": mtime,
-                    })
+                    }
+                    self.all_items.append(item_dict)
+                    self.item_by_path[entry.path] = item_dict
         except Exception as e:
             print(f"[MediaBrowser] Scan error: {e}")
 
@@ -948,10 +1048,16 @@ def _loader_tick():
         path, is_vid = STATE.pending_thumbs.popitem(last=False)
         if STATE.thumb_cache.get(path) is not None or path in STATE.failed_paths:
             continue
-        if is_vid:
-            entry = STATE.decoder.decode_frame(path, 0.1, max_dim=THUMB_DECODE_DIM)
+        item = STATE.item_by_path.get(path)
+        cached = _find_disk_cache(STATE.folder, item, "poster") if (item and STATE.folder) else None
+        if cached:
+            entry = _load_image_tex(cached, max_dim=THUMB_DECODE_DIM)
         else:
-            entry = _load_image_tex(path, max_dim=THUMB_DECODE_DIM)
+            save_path = _thumb_cache_path(STATE.folder, item, "poster", ".jpg") if (item and STATE.folder) else None
+            if is_vid:
+                entry = STATE.decoder.decode_frame(path, 0.1, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
+            else:
+                entry = _load_image_tex(path, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
         if entry is not None:
             STATE.thumb_cache.put(path, entry)
         else:
@@ -1465,12 +1571,19 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
                     STATE.hover_scrub_t = t
                     STATE.hover_scrub_slot = slot
                     if STATE.scrub_cache.get((path, slot)) is None:
-                        now = time.monotonic()
-                        if now - STATE.last_scrub_decode_t >= SCRUB_THROTTLE_SEC:
-                            STATE.last_scrub_decode_t = now
-                            entry = STATE.decoder.decode_frame(path, t, max_dim=THUMB_DECODE_DIM)
+                        cached = _find_disk_cache(STATE.folder, item, f"s{slot:02d}") if STATE.folder else None
+                        if cached:
+                            entry = _load_image_tex(cached, max_dim=THUMB_DECODE_DIM)
                             if entry is not None:
                                 STATE.scrub_cache.put((path, slot), entry)
+                        else:
+                            now = time.monotonic()
+                            if now - STATE.last_scrub_decode_t >= SCRUB_THROTTLE_SEC:
+                                STATE.last_scrub_decode_t = now
+                                save_path = _thumb_cache_path(STATE.folder, item, f"s{slot:02d}", ".jpg") if STATE.folder else None
+                                entry = STATE.decoder.decode_frame(path, t, max_dim=THUMB_DECODE_DIM, save_cache_path=save_path)
+                                if entry is not None:
+                                    STATE.scrub_cache.put((path, slot), entry)
                 else:
                     STATE.hover_scrub_slot = -1
         else:
@@ -1706,7 +1819,22 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         if act.startswith("RATE_"):
             stars = int(act.split("_")[1])
-            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+            target_path = ""
+            hit = find_hit(
+                context.region,
+                float(getattr(event, "mouse_region_x", -1)),
+                float(getattr(event, "mouse_region_y", -1)),
+            )
+            if hit and hit[0] in ("mb_card", "mb_star"):
+                target_path = hit[1]["path"]
+            elif STATE.hover_path:
+                target_path = STATE.hover_path
+            else:
+                target_path = STATE.selected_path
+
+            item = STATE.item_by_path.get(target_path) or next(
+                (it for it in STATE.filtered_items if it["path"] == target_path), None
+            )
             if item:
                 STATE.set_rating(item["name"], stars, wm=wm)
                 context.region.tag_redraw()
@@ -1821,8 +1949,9 @@ def _register_keymaps():
     _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, direction=1)
     _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", ctrl=True, direction=-1)
 
-    for digit in range(6):
-        _add("dumb_mb.key", str(digit), "PRESS", action=f"RATE_{digit}")
+    num_keys = ("ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE")
+    for digit, key_name in enumerate(num_keys):
+        _add("dumb_mb.key", key_name, "PRESS", action=f"RATE_{digit}")
         _add("dumb_mb.key", f"NUMPAD_{digit}", "PRESS", action=f"RATE_{digit}")
 
     _add("dumb_mb.key", "LEFT_ARROW", "PRESS", action="LEFT")

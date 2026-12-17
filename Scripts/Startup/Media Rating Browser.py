@@ -1,0 +1,1940 @@
+# Tooltip: Custom Media Rating Browser editor for reviewing, scrubbing, and star-rating images and videos
+
+from collections import OrderedDict
+import json
+import math
+import os
+import shutil
+import site
+import subprocess
+import sys
+import time
+
+import blf
+import bpy
+import gpu
+from bpy.app.handlers import persistent
+from gpu_extras.batch import batch_for_shader
+
+
+# ---------------------------------------------------------------------------
+# Constants & Extensions
+# ---------------------------------------------------------------------------
+
+TREE_ID = "DUMB_MediaBrowserTree"
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga",
+    ".tif", ".tiff", ".exr", ".hdr", ".psd", ".jp2", ".cin", ".dpx",
+}
+VIDEO_EXTS = {
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v",
+    ".mpg", ".mpeg", ".wmv", ".flv", ".gif",
+}
+SIDECAR_NAME = ".media_ratings.json"
+TEMP_IMG_PREFIX = ".__mb_"
+
+MAX_THUMB_TEX = 150
+MAX_SCRUB_TEX = 120
+MAX_CAP_HANDLES = 4
+SCRUB_SLOTS = 20
+THUMB_DECODE_DIM = 360
+PREVIEW_MAX_DIM = 1440
+PROGRESSIVE_BATCH = 5
+SCRUB_THROTTLE_SEC = 0.03
+
+
+# ---------------------------------------------------------------------------
+# Optional Video Backends (cv2 / ffmpeg)
+# ---------------------------------------------------------------------------
+
+def _ensure_user_site():
+    try:
+        user_site = site.getusersitepackages()
+        if user_site and user_site not in sys.path:
+            sys.path.insert(0, user_site)
+    except Exception:
+        pass
+
+
+def _try_import_cv2():
+    _ensure_user_site()
+    try:
+        import cv2  # noqa: F401
+        import numpy as np  # noqa: F401
+        return cv2, np
+    except Exception:
+        return None, None
+
+
+_cv2, _np = _try_import_cv2()
+_FFMPEG_BIN = shutil.which("ffmpeg")
+_FFPROBE_BIN = shutil.which("ffprobe")
+
+
+# ---------------------------------------------------------------------------
+# Theme & Immediate-Mode UI Engine
+# ---------------------------------------------------------------------------
+
+THEME = {
+    "BG": [0.16, 0.16, 0.16, 1.0],
+    "BG_DARK": [0.11, 0.11, 0.11, 1.0],
+    "BG_ROW": [0.20, 0.20, 0.20, 1.0],
+    "FIELD": [0.13, 0.13, 0.13, 1.0],
+    "LINE": [0.28, 0.28, 0.28, 1.0],
+    "SEL": [0.22, 0.36, 0.56, 1.0],
+    "HOVER": [0.26, 0.26, 0.28, 1.0],
+    "TEXT": [0.85, 0.85, 0.85, 1.0],
+    "TEXT_HI": [1.0, 1.0, 1.0, 1.0],
+    "TEXT_DIM": [0.55, 0.55, 0.55, 1.0],
+    "ACCENT": [0.28, 0.48, 0.78, 1.0],
+    "STAR_ON": [0.98, 0.76, 0.18, 1.0],
+    "STAR_OFF": [0.36, 0.36, 0.38, 0.85],
+    "DANGER": [0.72, 0.24, 0.24, 1.0],
+    "VIDEO_BADGE": [0.16, 0.45, 0.72, 0.92],
+    "BTN": [0.25, 0.25, 0.26, 1.0],
+    "BTN_OUT": [0.34, 0.34, 0.36, 1.0],
+}
+
+
+def _to_rgba(col, alpha=1.0):
+    try:
+        r, g, b = float(col[0]), float(col[1]), float(col[2])
+        a = float(col[3]) if len(col) > 3 else alpha
+        return [r, g, b, a]
+    except Exception:
+        return [0.2, 0.2, 0.2, alpha]
+
+
+def _clamp01(v):
+    return max(0.0, min(1.0, v))
+
+
+def _shift_col(col, delta):
+    return [
+        _clamp01(col[0] + delta),
+        _clamp01(col[1] + delta),
+        _clamp01(col[2] + delta),
+        col[3],
+    ]
+
+
+def sync_theme():
+    try:
+        theme = bpy.context.preferences.themes[0]
+        ui_t = theme.user_interface
+        ne_t = theme.node_editor
+
+        bg = _to_rgba(ne_t.space.back, 1.0)
+        text = _to_rgba(ne_t.space.text, 1.0)
+        text_hi = _to_rgba(ne_t.space.text_hi, 1.0)
+        accent = _to_rgba(ui_t.wcol_regular.item, 1.0)
+        btn = _to_rgba(ui_t.wcol_regular.inner, 1.0)
+        btn_out = _to_rgba(ui_t.wcol_regular.outline, 1.0)
+        field = _to_rgba(ui_t.wcol_text.inner, 1.0)
+
+        THEME["BG"][:] = bg
+        THEME["BG_DARK"][:] = _shift_col(bg, -0.05)
+        THEME["BG_ROW"][:] = _shift_col(bg, 0.04)
+        THEME["FIELD"][:] = field
+        THEME["LINE"][:] = _shift_col(bg, 0.12)
+        THEME["HOVER"][:] = _shift_col(bg, 0.09)
+        THEME["TEXT"][:] = text
+        THEME["TEXT_HI"][:] = text_hi
+        THEME["TEXT_DIM"][:] = [
+            text[0] * 0.65 + bg[0] * 0.35,
+            text[1] * 0.65 + bg[1] * 0.35,
+            text[2] * 0.65 + bg[2] * 0.35,
+            1.0,
+        ]
+        THEME["ACCENT"][:] = accent
+        THEME["SEL"][:] = [accent[0], accent[1], accent[2], 0.32]
+        THEME["BTN"][:] = btn
+        THEME["BTN_OUT"][:] = btn_out
+    except Exception:
+        pass
+
+
+HITS = {}  # region_ptr -> list of (x0, y0, x1, y1, kind, data)
+
+
+def find_hit(region, x, y):
+    if region is None:
+        return None
+    pts = HITS.get(region.as_pointer(), ())
+    for x0, y0, x1, y1, kind, data in reversed(pts):
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return kind, data, (x0, y0, x1, y1)
+    return None
+
+
+def _ellipsize(font_id, txt, max_w):
+    if max_w <= 6:
+        return ""
+    w, _ = blf.dimensions(font_id, txt)
+    if w <= max_w:
+        return txt
+    ell = "..."
+    ew, _ = blf.dimensions(font_id, ell)
+    if ew >= max_w:
+        return ""
+    lo, hi = 0, len(txt)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        tw, _ = blf.dimensions(font_id, txt[:mid] + ell)
+        if tw <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return txt[:lo] + ell
+
+
+class UI:
+    """Lightweight immediate-mode GPU + BLF renderer."""
+
+    def __init__(self, region):
+        sync_theme()
+        self.region = region
+        self.w = float(region.width)
+        self.h = float(region.height)
+        try:
+            self.u = float(bpy.context.preferences.system.ui_scale)
+        except Exception:
+            self.u = 1.0
+        self._tri_pos = []
+        self._tri_col = []
+        self._line_pos = []
+        self._line_col = []
+        self._texts = []
+        self._images = []
+        HITS[region.as_pointer()] = []
+
+    def hit(self, x0, y0, x1, y1, kind, **data):
+        HITS[self.region.as_pointer()].append((x0, y0, x1, y1, kind, data))
+
+    def rect(self, x0, y0, x1, y1, color):
+        if x1 <= x0 or y1 <= y0:
+            return
+        c = tuple(color)
+        self._tri_pos.extend((
+            (x0, y0), (x1, y0), (x1, y1),
+            (x0, y0), (x1, y1), (x0, y1),
+        ))
+        self._tri_col.extend((c, c, c, c, c, c))
+
+    def tri(self, a, b, c_pt, color):
+        c = tuple(color)
+        self._tri_pos.extend((a, b, c_pt))
+        self._tri_col.extend((c, c, c))
+
+    def poly(self, pts, color):
+        if len(pts) < 3:
+            return
+        c = tuple(color)
+        p0 = pts[0]
+        for i in range(1, len(pts) - 1):
+            self._tri_pos.extend((p0, pts[i], pts[i + 1]))
+            self._tri_col.extend((c, c, c))
+
+    def line(self, pts, color, closed=False):
+        if len(pts) < 2:
+            return
+        c = tuple(color)
+        for i in range(len(pts) - 1):
+            self._line_pos.extend((pts[i], pts[i + 1]))
+            self._line_col.extend((c, c))
+        if closed:
+            self._line_pos.extend((pts[-1], pts[0]))
+            self._line_col.extend((c, c))
+
+    def box(self, x0, y0, x1, y1, color):
+        self.line(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), color, closed=True)
+
+    def rrect(self, x0, y0, x1, y1, color, r=4.0, outline=None, top_only=False):
+        if x1 <= x0 or y1 <= y0:
+            return
+        r = min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5)
+        if r <= 0.5:
+            self.rect(x0, y0, x1, y1, color)
+            if outline:
+                self.box(x0, y0, x1, y1, outline)
+            return
+        pts = []
+        segs = 5
+        # bottom-left
+        if top_only:
+            pts.append((x0, y0))
+            pts.append((x1, y0))
+        else:
+            for i in range(segs + 1):
+                ang = math.pi + (math.pi * 0.5) * (i / segs)
+                pts.append((x0 + r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
+            for i in range(segs + 1):
+                ang = 1.5 * math.pi + (math.pi * 0.5) * (i / segs)
+                pts.append((x1 - r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
+        # top-right
+        for i in range(segs + 1):
+            ang = (math.pi * 0.5) * (i / segs)
+            pts.append((x1 - r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
+        # top-left
+        for i in range(segs + 1):
+            ang = math.pi * 0.5 + (math.pi * 0.5) * (i / segs)
+            pts.append((x0 + r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
+
+        self.poly(pts, color)
+        if outline:
+            self.line(pts, outline, closed=True)
+
+    def circle(self, cx, cy, r, color, segs=16):
+        pts = []
+        for i in range(segs):
+            ang = (2.0 * math.pi * i) / segs
+            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+        self.poly(pts, color)
+
+    def star(self, cx, cy, r_outer, color, outline=None):
+        """Draw a 5-point star centered at (cx, cy)."""
+        r_inner = r_outer * 0.42
+        pts = []
+        for i in range(10):
+            ang = math.pi * 0.5 + i * (math.pi / 5.0)
+            r = r_outer if i % 2 == 0 else r_inner
+            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+        # Fan from center so concave star fills cleanly
+        c = tuple(color)
+        center = (cx, cy)
+        for i in range(10):
+            self._tri_pos.extend((center, pts[i], pts[(i + 1) % 10]))
+            self._tri_col.extend((c, c, c))
+        if outline:
+            self.line(pts, outline, closed=True)
+
+    def image(self, tex, x0, y0, x1, y1):
+        if tex is not None and x1 > x0 and y1 > y0:
+            self._images.append((tex, x0, y0, x1, y1))
+
+    def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT"):
+        if not txt:
+            return
+        self._texts.append((
+            x, y0, y1, str(txt),
+            tuple(color or THEME["TEXT"]),
+            max(8, int(round(size))),
+            x1, align,
+        ))
+
+    def button(self, x0, y0, x1, y1, label, kind=None, active=False,
+               hover=False, color=None, text_color=None, size=11, **hit_data):
+        bg = color
+        if bg is None:
+            if active:
+                bg = THEME["ACCENT"]
+            elif hover:
+                bg = THEME["HOVER"]
+            else:
+                bg = THEME["BTN"]
+        out = THEME["TEXT_HI"] if active else (THEME["ACCENT"] if hover else THEME["BTN_OUT"])
+        self.rrect(x0, y0, x1, y1, bg, r=4.0 * self.u, outline=out)
+        tc = text_color or (THEME["TEXT_HI"] if (active or hover) else THEME["TEXT"])
+        self.text((x0 + x1) * 0.5, y0, y1, label, tc, size=size * self.u,
+                  x1=x1 - 4 * self.u, align="CENTER")
+        if kind:
+            self.hit(x0, y0, x1, y1, kind, **hit_data)
+
+    def flush(self):
+        gpu.state.blend_set("ALPHA")
+
+        if self._tri_pos:
+            shader = gpu.shader.from_builtin("SMOOTH_COLOR")
+            batch = batch_for_shader(
+                shader, "TRIS", {"pos": self._tri_pos, "color": self._tri_col}
+            )
+            shader.bind()
+            batch.draw(shader)
+            self._tri_pos.clear()
+            self._tri_col.clear()
+
+        if self._images:
+            img_shader = gpu.shader.from_builtin("IMAGE")
+            for tex, x0, y0, x1, y1 in self._images:
+                try:
+                    batch = batch_for_shader(
+                        img_shader, "TRI_FAN",
+                        {
+                            "pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
+                            "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
+                        },
+                    )
+                    img_shader.bind()
+                    img_shader.uniform_sampler("image", tex)
+                    batch.draw(img_shader)
+                except Exception:
+                    pass
+            self._images.clear()
+
+        if self._line_pos:
+            shader = gpu.shader.from_builtin("SMOOTH_COLOR")
+            batch = batch_for_shader(
+                shader, "LINES", {"pos": self._line_pos, "color": self._line_col}
+            )
+            shader.bind()
+            batch.draw(shader)
+            self._line_pos.clear()
+            self._line_col.clear()
+
+        for x, y0, y1, txt, col, size, x1, align in self._texts:
+            blf.size(0, size)
+            draw_txt = txt
+            if x1 is not None:
+                avail = (x1 - x) if align == "LEFT" else ((x1 - x) * 2.0 if align == "CENTER" else (x - x1))
+                if align == "CENTER" and x1 is not None:
+                    avail = max(8.0, (x1 - x) * 2.0)
+                draw_txt = _ellipsize(0, txt, avail)
+            if not draw_txt:
+                continue
+            tw, th = blf.dimensions(0, draw_txt)
+            if align == "CENTER":
+                tx = x - tw * 0.5
+            elif align == "RIGHT":
+                tx = x - tw
+            else:
+                tx = x
+            ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
+            blf.position(0, tx, ty, 0)
+            blf.color(0, *col)
+            blf.draw(0, draw_txt)
+        self._texts.clear()
+
+        gpu.state.blend_set("NONE")
+
+
+# ---------------------------------------------------------------------------
+# Texture & Video Decoding Pipeline (Bounded LRU)
+# ---------------------------------------------------------------------------
+
+def _make_gpu_texture_from_rgba(rgba_bytes, w, h):
+    buf = gpu.types.Buffer("UBYTE", w * h * 4, rgba_bytes)
+    return gpu.types.GPUTexture((w, h), format="RGBA8", data=buf)
+
+
+def _fit_dims(src_w, src_h, max_dim):
+    if src_w <= 0 or src_h <= 0:
+        return 1, 1
+    if max(src_w, src_h) <= max_dim:
+        return src_w, src_h
+    scale = max_dim / float(max(src_w, src_h))
+    return max(1, int(round(src_w * scale))), max(1, int(round(src_h * scale)))
+
+
+class VideoDecoder:
+    """Multi-backend video frame extractor (OpenCV -> FFmpeg -> Blender)."""
+
+    def __init__(self):
+        self._caps = OrderedDict()   # path -> (cap, frame_count, fps, w, h)
+        self._meta = OrderedDict()   # path -> (frame_count, fps, w, h)
+
+    @property
+    def backend_name(self):
+        if _cv2 is not None:
+            return "OpenCV"
+        if _FFMPEG_BIN is not None:
+            return "FFmpeg"
+        return "Blender"
+
+    def close_all(self):
+        for cap, *_ in self._caps.values():
+            try:
+                cap.release()
+            except Exception:
+                pass
+        self._caps.clear()
+        self._meta.clear()
+
+    def _get_cv2_cap(self, path):
+        if path in self._caps:
+            self._caps.move_to_end(path)
+            return self._caps[path]
+        cap = _cv2.VideoCapture(path)
+        if not cap or not cap.isOpened():
+            if cap:
+                cap.release()
+            return None
+        fc = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps = float(cap.get(_cv2.CAP_PROP_FPS) or 24.0)
+        if fps <= 0.0:
+            fps = 24.0
+        w = int(cap.get(_cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(_cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        entry = (cap, max(1, fc), fps, w, h)
+        self._caps[path] = entry
+        while len(self._caps) > MAX_CAP_HANDLES:
+            _, old = self._caps.popitem(last=False)
+            try:
+                old[0].release()
+            except Exception:
+                pass
+        return entry
+
+    def get_meta(self, path):
+        """Return (frame_count, fps, width, height)."""
+        if path in self._meta:
+            return self._meta[path]
+        if _cv2 is not None:
+            entry = self._get_cv2_cap(path)
+            if entry:
+                _, fc, fps, w, h = entry
+                self._meta[path] = (fc, fps, w, h)
+                return self._meta[path]
+        if _FFPROBE_BIN is not None:
+            try:
+                out = subprocess.check_output(
+                    [
+                        _FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+                        "-of", "json", path,
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                info = json.loads(out.decode("utf-8", "ignore"))
+                streams = info.get("streams") or []
+                if streams:
+                    st = streams[0]
+                    w = int(st.get("width") or 0)
+                    h = int(st.get("height") or 0)
+                    rfr = st.get("r_frame_rate", "24/1")
+                    num, den = (rfr.split("/") + ["1"])[:2]
+                    fps = float(num) / max(1.0, float(den))
+                    nb = st.get("nb_frames")
+                    if nb and str(nb).isdigit():
+                        fc = int(nb)
+                    else:
+                        dur = float(st.get("duration") or 1.0)
+                        fc = max(1, int(round(dur * fps)))
+                    self._meta[path] = (max(1, fc), fps, w, h)
+                    return self._meta[path]
+            except Exception:
+                pass
+        return (1, 24.0, 0, 0)
+
+    def decode_frame(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM):
+        """Decode frame at normalized [0..1] position. Returns (tex, src_w, src_h, img_db_or_None)."""
+        norm_pos = _clamp01(norm_pos)
+
+        # 1. OpenCV
+        if _cv2 is not None and _np is not None:
+            entry = self._get_cv2_cap(path)
+            if entry:
+                cap, fc, _fps, src_w, src_h = entry
+                target_idx = min(max(0, int(round(norm_pos * max(0, fc - 1)))), max(0, fc - 1))
+                cap.set(_cv2.CAP_PROP_POS_FRAMES, target_idx)
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    fh, fw = frame.shape[:2]
+                    src_w = src_w or fw
+                    src_h = src_h or fh
+                    tw, th = _fit_dims(fw, fh, max_dim)
+                    if (tw, th) != (fw, fh):
+                        frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
+                    rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
+                    rgba = _np.ascontiguousarray(rgba[::-1])
+                    tex = _make_gpu_texture_from_rgba(rgba.tobytes(), tw, th)
+                    return (tex, src_w, src_h, None)
+
+        # 2. FFmpeg pipe
+        if _FFMPEG_BIN is not None:
+            fc, fps, src_w, src_h = self.get_meta(path)
+            if src_w > 0 and src_h > 0:
+                dur = max(0.0, (fc - 1) / max(1.0, fps))
+                ts = norm_pos * dur
+                tw, th = _fit_dims(src_w, src_h, max_dim)
+                try:
+                    raw = subprocess.check_output(
+                        [
+                            _FFMPEG_BIN, "-ss", f"{ts:.3f}", "-i", path,
+                            "-frames:v", "1", "-vf", f"scale={tw}:{th},vflip",
+                            "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+                        ],
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                    )
+                    if len(raw) == tw * th * 4:
+                        tex = _make_gpu_texture_from_rgba(raw, tw, th)
+                        return (tex, src_w, src_h, None)
+                except Exception:
+                    pass
+
+        # 3. Native Blender fallback (poster frame)
+        return _load_blender_image_tex(path)
+
+
+def _load_blender_image_tex(path):
+    """Load an image or movie poster via bpy.data.images and keep datablock alive with tex."""
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+        img.name = f"{TEMP_IMG_PREFIX}{os.path.basename(path)}"
+        w, h = int(img.size[0]), int(img.size[1])
+        tex = gpu.texture.from_image(img)
+        return (tex, w, h, img)
+    except Exception:
+        return None
+
+
+def _load_image_tex(path, max_dim=THUMB_DECODE_DIM):
+    """Fast image decode (cv2 resize if available, else native Blender)."""
+    if _cv2 is not None and _np is not None:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in {".exr", ".hdr", ".cin", ".dpx"}:
+            try:
+                data = _np.fromfile(path, dtype=_np.uint8)
+                frame = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                if frame is not None:
+                    fh, fw = frame.shape[:2]
+                    tw, th = _fit_dims(fw, fh, max_dim)
+                    if (tw, th) != (fw, fh):
+                        frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
+                    if frame.ndim == 2:
+                        rgba = _cv2.cvtColor(frame, _cv2.COLOR_GRAY2RGBA)
+                    elif frame.shape[2] == 4:
+                        rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGRA2RGBA)
+                    else:
+                        rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
+                    rgba = _np.ascontiguousarray(rgba[::-1])
+                    tex = _make_gpu_texture_from_rgba(rgba.tobytes(), tw, th)
+                    return (tex, fw, fh, None)
+            except Exception:
+                pass
+    return _load_blender_image_tex(path)
+
+
+class TextureLRUCache:
+    """Bounded OrderedDict LRU cache managing GPUTexture + temporary bpy.data.images lifetime."""
+
+    def __init__(self, max_items):
+        self.max_items = max_items
+        self._items = OrderedDict()  # key -> (tex, w, h, img_db_or_None)
+
+    def get(self, key):
+        val = self._items.get(key)
+        if val is not None:
+            self._items.move_to_end(key)
+        return val
+
+    def put(self, key, val):
+        if key in self._items:
+            old = self._items.pop(key)
+            if old and old[3] is not None and old[3] is not val[3]:
+                _safe_remove_image(old[3])
+        self._items[key] = val
+        while len(self._items) > self.max_items:
+            _, evicted = self._items.popitem(last=False)
+            if evicted and evicted[3] is not None:
+                _safe_remove_image(evicted[3])
+
+    def clear(self):
+        for val in self._items.values():
+            if val and val[3] is not None:
+                _safe_remove_image(val[3])
+        self._items.clear()
+
+
+def _safe_remove_image(img):
+    try:
+        if img is not None and img.name in bpy.data.images:
+            bpy.data.images.remove(img)
+    except Exception:
+        pass
+
+
+def _cleanup_all_temp_images():
+    try:
+        for img in list(bpy.data.images):
+            if img.name.startswith(TEMP_IMG_PREFIX):
+                bpy.data.images.remove(img)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Browser State & Sidecar Persistence
+# ---------------------------------------------------------------------------
+
+class BrowserState:
+    def __init__(self):
+        self.folder = ""
+        self.all_items = []       # list of dicts: name, path, is_video, size, mtime
+        self.filtered_items = []  # filtered & sorted subset of all_items
+        self.ratings = {}         # filename -> int (0..5)
+        self.undo_stack = []      # list of (filename, old_rating, new_rating)
+        self.sort_mode = "NAME"   # NAME, DATE, RATING
+        self.scroll_y = 0.0
+        self.max_scroll = 0.0
+        self.selected_path = ""
+        self.show_preview = True
+        self.splitter_ratio = 0.62
+
+        # Hover & interaction
+        self.mouse_x = -1.0
+        self.mouse_y = -1.0
+        self.hover_path = ""
+        self.hover_star = 0       # 1..5 when hovering a star on a card
+        self.hover_star_path = ""
+        self.hover_scrub_t = 0.1
+        self.hover_scrub_slot = -1
+        self.hover_kind = ""
+        self.last_scrub_decode_t = 0.0
+
+        # Preview state
+        self.preview_key = None
+        self.preview_entry = None  # (tex, w, h, img)
+        self.preview_norm_t = 0.1
+        self.preview_playing = False
+        self.preview_last_tick = 0.0
+        self.preview_frame = 0
+        self.preview_total_frames = 1
+        self.preview_fps = 24.0
+
+        # Caches & progressive loading
+        self.decoder = VideoDecoder()
+        self.thumb_cache = TextureLRUCache(MAX_THUMB_TEX)
+        self.scrub_cache = TextureLRUCache(MAX_SCRUB_TEX)
+        self.pending_thumbs = OrderedDict()  # path -> is_video
+        self.failed_paths = set()
+        self._loader_timer_active = False
+        self._play_timer_active = False
+
+    def get_rating(self, filename):
+        return int(self.ratings.get(filename, 1))
+
+    def load_sidecar(self, folder):
+        self.ratings = {}
+        sidecar_path = os.path.join(folder, SIDECAR_NAME)
+        if os.path.isfile(sidecar_path):
+            try:
+                with open(sidecar_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                raw = data.get("ratings", {}) if isinstance(data, dict) else {}
+                for k, v in raw.items():
+                    if isinstance(v, int):
+                        self.ratings[k] = max(0, min(5, v))
+            except Exception as e:
+                print(f"[MediaBrowser] Failed to read sidecar: {e}")
+
+    def save_sidecar(self):
+        if not self.folder or not os.path.isdir(self.folder):
+            return
+        sidecar_path = os.path.join(self.folder, SIDECAR_NAME)
+        payload = {"version": 1, "ratings": self.ratings}
+        try:
+            with open(sidecar_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, sort_keys=True)
+        except Exception as e:
+            print(f"[MediaBrowser] Failed to save sidecar: {e}")
+
+    def scan_folder(self, folder):
+        folder = bpy.path.abspath(folder or "").strip()
+        if folder:
+            folder = os.path.normpath(folder)
+        self.folder = folder
+        self.all_items.clear()
+        self.filtered_items.clear()
+        self.pending_thumbs.clear()
+        self.failed_paths.clear()
+        self.undo_stack.clear()
+        self.scroll_y = 0.0
+        self.thumb_cache.clear()
+        self.scrub_cache.clear()
+        self.decoder.close_all()
+        self.clear_preview()
+
+        if not folder or not os.path.isdir(folder):
+            return
+
+        self.load_sidecar(folder)
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext in IMAGE_EXTS:
+                        is_vid = False
+                    elif ext in VIDEO_EXTS:
+                        is_vid = True
+                    else:
+                        continue
+                    try:
+                        st = entry.stat()
+                        size = st.st_size
+                        mtime = st.st_mtime
+                    except Exception:
+                        size, mtime = 0, 0.0
+                    self.all_items.append({
+                        "name": name,
+                        "path": entry.path,
+                        "is_video": is_vid,
+                        "size": size,
+                        "mtime": mtime,
+                    })
+        except Exception as e:
+            print(f"[MediaBrowser] Scan error: {e}")
+
+        self.rebuild_filtered()
+        if self.filtered_items and not self.selected_path:
+            self.select_item(self.filtered_items[0])
+
+    def rebuild_filtered(self, wm=None):
+        if wm is None:
+            try:
+                wm = bpy.context.window_manager
+            except Exception:
+                wm = None
+        min_r = getattr(wm, "dumb_mb_min_rating", 1) if wm else 1
+        media_f = getattr(wm, "dumb_mb_media_type", "ALL") if wm else "ALL"
+        search = (getattr(wm, "dumb_mb_search", "") if wm else "").strip().lower()
+
+        res = []
+        for item in self.all_items:
+            if media_f == "IMAGE" and item["is_video"]:
+                continue
+            if media_f == "VIDEO" and not item["is_video"]:
+                continue
+            if search and search not in item["name"].lower():
+                continue
+            if self.get_rating(item["name"]) < min_r:
+                continue
+            res.append(item)
+
+        if self.sort_mode == "DATE":
+            res.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+        elif self.sort_mode == "RATING":
+            res.sort(key=lambda x: (-self.get_rating(x["name"]), x["name"].lower()))
+        else:
+            res.sort(key=lambda x: x["name"].lower())
+
+        self.filtered_items = res
+
+    def set_rating(self, filename, new_rating, record_undo=True, wm=None):
+        new_rating = max(0, min(5, int(new_rating)))
+        old_rating = self.get_rating(filename)
+        if old_rating == new_rating and filename in self.ratings:
+            return
+
+        # Track index before filtering in case item disappears
+        old_idx = next(
+            (i for i, it in enumerate(self.filtered_items) if it["name"] == filename),
+            -1,
+        )
+        was_selected = any(
+            it["name"] == filename and it["path"] == self.selected_path
+            for it in self.filtered_items
+        )
+
+        self.ratings[filename] = new_rating
+        self.save_sidecar()
+        if record_undo:
+            self.undo_stack.append((filename, old_rating, new_rating))
+            if len(self.undo_stack) > 50:
+                self.undo_stack.pop(0)
+
+        self.rebuild_filtered(wm=wm)
+
+        if was_selected:
+            still_here = any(it["path"] == self.selected_path for it in self.filtered_items)
+            if not still_here:
+                if self.filtered_items:
+                    next_idx = min(max(0, old_idx), len(self.filtered_items) - 1)
+                    self.select_item(self.filtered_items[next_idx])
+                else:
+                    self.clear_preview()
+
+    def undo_rating(self, wm=None):
+        if not self.undo_stack:
+            return False
+        filename, old_rating, _ = self.undo_stack.pop()
+        self.set_rating(filename, old_rating, record_undo=False, wm=wm)
+        return True
+
+    def clear_preview(self):
+        self.preview_playing = False
+        self.selected_path = ""
+        if self.preview_entry and self.preview_entry[3] is not None:
+            _safe_remove_image(self.preview_entry[3])
+        self.preview_entry = None
+        self.preview_key = None
+
+    def select_item(self, item):
+        if not item:
+            self.clear_preview()
+            return
+        path = item["path"]
+        if path != self.selected_path:
+            self.preview_playing = False
+            self.selected_path = path
+            self.preview_norm_t = 0.1
+            self.preview_frame = 0
+            if item["is_video"]:
+                fc, fps, _, _ = self.decoder.get_meta(path)
+                self.preview_total_frames = max(1, fc)
+                self.preview_fps = fps
+                self.preview_frame = int(round(self.preview_norm_t * max(0, fc - 1)))
+            else:
+                self.preview_total_frames = 1
+                self.preview_fps = 24.0
+        self.load_preview_texture(item)
+
+    def load_preview_texture(self, item):
+        path = item["path"]
+        if item["is_video"]:
+            key = (path, round(self.preview_norm_t, 3))
+            if self.preview_key == key and self.preview_entry is not None:
+                return
+            entry = self.decoder.decode_frame(path, self.preview_norm_t, max_dim=PREVIEW_MAX_DIM)
+        else:
+            key = (path, 0)
+            if self.preview_key == key and self.preview_entry is not None:
+                return
+            entry = _load_image_tex(path, max_dim=PREVIEW_MAX_DIM)
+
+        if self.preview_entry and self.preview_entry[3] is not None:
+            if not entry or entry[3] is not self.preview_entry[3]:
+                _safe_remove_image(self.preview_entry[3])
+        self.preview_entry = entry
+        self.preview_key = key
+
+
+STATE = BrowserState()
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Progressive / Playback Timers
+# ---------------------------------------------------------------------------
+
+def is_ours(ctx):
+    if ctx is None:
+        return False
+    sp = getattr(ctx, "space_data", None)
+    return sp is not None and sp.type == "NODE_EDITOR" and getattr(sp, "tree_type", "") == TREE_ID
+
+
+def _tag_redraw_all():
+    try:
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "NODE_EDITOR":
+                    for sp in area.spaces:
+                        if sp.type == "NODE_EDITOR" and sp.tree_type == TREE_ID:
+                            area.tag_redraw()
+                            break
+    except Exception:
+        pass
+
+
+def _ensure_loader_timer():
+    if STATE._loader_timer_active:
+        return
+    STATE._loader_timer_active = True
+    bpy.app.timers.register(_loader_tick, first_interval=0.02)
+
+
+def _loader_tick():
+    if not STATE.pending_thumbs:
+        STATE._loader_timer_active = False
+        return None
+    count = 0
+    while STATE.pending_thumbs and count < PROGRESSIVE_BATCH:
+        path, is_vid = STATE.pending_thumbs.popitem(last=False)
+        if STATE.thumb_cache.get(path) is not None or path in STATE.failed_paths:
+            continue
+        if is_vid:
+            entry = STATE.decoder.decode_frame(path, 0.1, max_dim=THUMB_DECODE_DIM)
+        else:
+            entry = _load_image_tex(path, max_dim=THUMB_DECODE_DIM)
+        if entry is not None:
+            STATE.thumb_cache.put(path, entry)
+        else:
+            STATE.failed_paths.add(path)
+        count += 1
+    _tag_redraw_all()
+    if STATE.pending_thumbs:
+        return 0.02
+    STATE._loader_timer_active = False
+    return None
+
+
+def _ensure_playback_timer():
+    if STATE._play_timer_active:
+        return
+    STATE._play_timer_active = True
+    STATE.preview_last_tick = time.monotonic()
+    bpy.app.timers.register(_playback_tick, first_interval=0.033)
+
+
+def _playback_tick():
+    if not STATE.preview_playing or not STATE.selected_path:
+        STATE._play_timer_active = False
+        return None
+    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+    if not item or not item["is_video"]:
+        STATE.preview_playing = False
+        STATE._play_timer_active = False
+        return None
+
+    now = time.monotonic()
+    dt = max(0.0, min(0.2, now - STATE.preview_last_tick))
+    STATE.preview_last_tick = now
+
+    fc = max(1, STATE.preview_total_frames)
+    fps = max(1.0, STATE.preview_fps)
+    dur = max(0.1, fc / fps)
+    STATE.preview_norm_t = (STATE.preview_norm_t + dt / dur) % 1.0
+    STATE.preview_frame = int(round(STATE.preview_norm_t * max(0, fc - 1)))
+    STATE.load_preview_texture(item)
+    _tag_redraw_all()
+    return 1.0 / min(30.0, fps)
+
+
+def _format_bytes(num):
+    if num < 1024:
+        return f"{num} B"
+    for unit in ("KB", "MB", "GB"):
+        num /= 1024.0
+        if num < 1024.0:
+            return f"{num:.1f} {unit}"
+    return f"{num:.1f} TB"
+
+
+# ---------------------------------------------------------------------------
+# Property Callbacks & Header
+# ---------------------------------------------------------------------------
+
+def _on_folder_change(self, context):
+    STATE.scan_folder(self.dumb_mb_folder)
+    _tag_redraw_all()
+
+
+def _on_filter_change(self, context):
+    STATE.rebuild_filtered(wm=self)
+    STATE.scroll_y = 0.0
+    _tag_redraw_all()
+
+
+def _on_redraw(self, context):
+    _tag_redraw_all()
+
+
+def _draw_header(self, context):
+    if not is_ours(context):
+        return
+    wm = context.window_manager
+    layout = self.layout
+    layout.separator_spacer()
+
+    row = layout.row(align=True)
+    row.prop(wm, "dumb_mb_folder", text="")
+    row.operator("dumb_mb.refresh", text="", icon="FILE_REFRESH")
+
+    layout.separator(factor=0.6)
+    row = layout.row(align=True)
+    row.prop(wm, "dumb_mb_media_type", expand=True)
+
+    layout.separator(factor=0.6)
+    row = layout.row(align=True)
+    row.ui_units_x = 9.0
+    row.prop(wm, "dumb_mb_search", text="", icon="VIEWZOOM")
+
+    layout.separator(factor=0.6)
+    row = layout.row(align=True)
+    row.ui_units_x = 6.0
+    row.prop(wm, "dumb_mb_thumb_size", text="Size", slider=True)
+
+
+# ---------------------------------------------------------------------------
+# Main Draw Callback
+# ---------------------------------------------------------------------------
+
+_DRAW_HANDLE = None
+
+
+def _draw_stars(ui, cx_start, cy, star_r, step, rating, hover_star, path):
+    for s in range(1, 6):
+        sx = cx_start + (s - 1) * step
+        if hover_star > 0:
+            filled = s <= hover_star
+            col = (1.0, 0.88, 0.35, 1.0) if filled else THEME["STAR_OFF"]
+        else:
+            filled = s <= rating
+            col = THEME["STAR_ON"] if filled else THEME["STAR_OFF"]
+        ui.star(sx, cy, star_r, col)
+        half = step * 0.5
+        ui.hit(sx - half, cy - star_r * 1.4, sx + half, cy + star_r * 1.4,
+               "mb_star", path=path, stars=s)
+
+
+def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
+    u = ui.u
+    items = STATE.filtered_items
+    if not items:
+        msg = "Select a folder in the header to browse images and videos"
+        if STATE.folder and os.path.isdir(STATE.folder):
+            msg = "No media matches the current filter"
+        elif STATE.folder:
+            msg = f"Folder not found: {STATE.folder}"
+        ui.text((gx0 + gx1) * 0.5, gy0, gy1, msg, THEME["TEXT_DIM"], size=13 * u, align="CENTER")
+        STATE.max_scroll = 0.0
+        return
+
+    pad = 10.0 * u
+    gap = 10.0 * u
+    avail_w = max(80.0, gx1 - gx0 - pad * 2.0)
+    target_w = float(getattr(wm, "dumb_mb_thumb_size", 190)) * u
+    cols = max(1, int((avail_w + gap) // (target_w + gap)))
+    card_w = (avail_w - gap * (cols - 1)) / cols
+    thumb_h = card_w * 0.68
+    footer_h = 44.0 * u
+    card_h = thumb_h + footer_h
+
+    rows = (len(items) + cols - 1) // cols
+    total_h = pad * 2.0 + rows * card_h + max(0, rows - 1) * gap
+    vis_h = max(1.0, gy1 - gy0)
+    STATE.max_scroll = max(0.0, total_h - vis_h)
+    STATE.scroll_y = max(0.0, min(STATE.scroll_y, STATE.max_scroll))
+
+    need_queue = False
+    for idx, item in enumerate(items):
+        r = idx // cols
+        c = idx % cols
+        cx0 = gx0 + pad + c * (card_w + gap)
+        cx1 = cx0 + card_w
+        cy1 = gy1 - pad + STATE.scroll_y - r * (card_h + gap)
+        cy0 = cy1 - card_h
+
+        if cy1 < gy0 or cy0 > gy1:
+            continue
+
+        path = item["path"]
+        name = item["name"]
+        is_sel = path == STATE.selected_path
+        is_hov = path == STATE.hover_path
+        rating = STATE.get_rating(name)
+
+        card_bg = THEME["SEL"] if is_sel else (THEME["HOVER"] if is_hov else THEME["BG_ROW"])
+        card_out = THEME["ACCENT"] if is_sel else (THEME["TEXT_DIM"] if is_hov else THEME["LINE"])
+        ui.rrect(cx0, cy0, cx1, cy1, card_bg, r=5.0 * u, outline=card_out)
+
+        # Register card hit first; stars will register on top
+        ui.hit(cx0, cy0, cx1, cy1, "mb_card", path=path, idx=idx)
+
+        # Thumbnail box
+        tx0 = cx0 + 4.0 * u
+        tx1 = cx1 - 4.0 * u
+        ty1 = cy1 - 4.0 * u
+        ty0 = cy1 - 4.0 * u - thumb_h
+        ui.rrect(tx0, ty0, tx1, ty1, THEME["BG_DARK"], r=3.0 * u)
+
+        tex_entry = None
+        if item["is_video"] and is_hov and STATE.hover_scrub_slot >= 0:
+            tex_entry = STATE.scrub_cache.get((path, STATE.hover_scrub_slot))
+        if tex_entry is None:
+            tex_entry = STATE.thumb_cache.get(path)
+            if tex_entry is None and path not in STATE.failed_paths:
+                STATE.pending_thumbs[path] = item["is_video"]
+                need_queue = True
+
+        if tex_entry is not None:
+            tex, tw, th, _ = tex_entry
+            bw = tx1 - tx0
+            bh = ty1 - ty0
+            if tw > 0 and th > 0:
+                scale = min(bw / tw, bh / th)
+                dw, dh = tw * scale, th * scale
+            else:
+                dw, dh = bw, bh
+            ix0 = tx0 + (bw - dw) * 0.5
+            iy0 = ty0 + (bh - dh) * 0.5
+            ui.image(tex, ix0, iy0, ix0 + dw, iy0 + dh)
+        else:
+            lbl = "Loading..." if path not in STATE.failed_paths else "No Preview"
+            ui.text((tx0 + tx1) * 0.5, ty0, ty1, lbl, THEME["TEXT_DIM"], size=10 * u, align="CENTER")
+
+        # Video badge & hover scrub bar
+        if item["is_video"]:
+            bx1 = tx1 - 4.0 * u
+            bx0 = bx1 - 28.0 * u
+            by1 = ty1 - 4.0 * u
+            by0 = by1 - 15.0 * u
+            ui.rrect(bx0, by0, bx1, by1, THEME["VIDEO_BADGE"], r=3.0 * u)
+            ui.text((bx0 + bx1) * 0.5, by0, by1, "VID", THEME["TEXT_HI"], size=9 * u, align="CENTER")
+
+            if is_hov:
+                bar_y0 = ty0 + 2.0 * u
+                bar_y1 = bar_y0 + 4.0 * u
+                ui.rect(tx0 + 2.0 * u, bar_y0, tx1 - 2.0 * u, bar_y1, (0.0, 0.0, 0.0, 0.65))
+                px = tx0 + 2.0 * u + STATE.hover_scrub_t * max(1.0, (tx1 - tx0 - 4.0 * u))
+                ui.rect(tx0 + 2.0 * u, bar_y0, px, bar_y1, THEME["ACCENT"])
+                ui.rect(px - 1.5 * u, bar_y0 - 2.0 * u, px + 1.5 * u, bar_y1 + 2.0 * u, THEME["TEXT_HI"])
+
+        # Filename
+        ui.text(cx0 + 6.0 * u, cy0 + 22.0 * u, cy0 + 39.0 * u, name,
+                THEME["TEXT_HI"] if (is_sel or is_hov) else THEME["TEXT"],
+                size=11 * u, x1=cx1 - 6.0 * u, align="LEFT")
+
+        # 5-star row
+        star_r = 5.5 * u
+        step = 15.0 * u
+        hov_s = STATE.hover_star if STATE.hover_star_path == path else 0
+        _draw_stars(ui, cx0 + 13.0 * u, cy0 + 12.0 * u, star_r, step, rating, hov_s, path)
+
+        # Right-side rating badge
+        r_txt = f"{rating}★" if rating > 0 else "0★"
+        r_col = THEME["STAR_ON"] if rating > 0 else THEME["DANGER"]
+        ui.text(cx1 - 6.0 * u, cy0 + 4.0 * u, cy0 + 20.0 * u, r_txt, r_col, size=10 * u, align="RIGHT")
+
+    if need_queue:
+        _ensure_loader_timer()
+
+
+def _draw_preview_pane(ui, px0, py0, px1, py1):
+    u = ui.u
+    ui.rect(px0, py0, px1, py1, THEME["BG_DARK"])
+    ui.hit(px0, py0, px1, py1, "mb_preview_bg")
+
+    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+    if not item:
+        ui.text((px0 + px1) * 0.5, py0, py1,
+                "Left-click a thumbnail to preview\nRight-click to No-Star (hide)",
+                THEME["TEXT_DIM"], size=12 * u, align="CENTER")
+        return
+
+    pad = 12.0 * u
+    ix0 = px0 + pad
+    ix1 = px1 - pad
+    meta_h = 112.0 * u if item["is_video"] else 82.0 * u
+    iy0 = py0 + pad + meta_h
+    iy1 = py1 - pad
+
+    ui.rrect(ix0, iy0, ix1, iy1, (0.07, 0.07, 0.07, 1.0), r=4.0 * u, outline=THEME["LINE"])
+
+    entry = STATE.preview_entry
+    src_w, src_h = 0, 0
+    if entry is not None:
+        tex, src_w, src_h, _ = entry
+        bw = max(1.0, ix1 - ix0 - 8.0 * u)
+        bh = max(1.0, iy1 - iy0 - 8.0 * u)
+        if src_w > 0 and src_h > 0:
+            scale = min(bw / src_w, bh / src_h)
+            dw, dh = src_w * scale, src_h * scale
+        else:
+            dw, dh = bw, bh
+        dx0 = ix0 + 4.0 * u + (bw - dw) * 0.5
+        dy0 = iy0 + 4.0 * u + (bh - dh) * 0.5
+        ui.image(tex, dx0, dy0, dx0 + dw, dy0 + dh)
+
+    # Video scrub bar + Play/Pause
+    cur_y = iy0 - 8.0 * u
+    if item["is_video"]:
+        bar_h = 22.0 * u
+        by1 = cur_y
+        by0 = by1 - bar_h
+        play_w = 52.0 * u
+        ui.button(
+            ix0, by0, ix0 + play_w, by1,
+            "Pause" if STATE.preview_playing else "Play",
+            kind="mb_play_toggle",
+            active=STATE.preview_playing,
+            hover=STATE.hover_kind == "mb_play_toggle",
+            size=10,
+        )
+
+        sx0 = ix0 + play_w + 8.0 * u
+        sx1 = ix1 - 76.0 * u
+        if sx1 > sx0 + 20.0 * u:
+            ui.rrect(sx0, by0 + 5.0 * u, sx1, by1 - 5.0 * u, THEME["FIELD"], r=3.0 * u, outline=THEME["LINE"])
+            fill_x = sx0 + STATE.preview_norm_t * (sx1 - sx0)
+            ui.rrect(sx0, by0 + 5.0 * u, fill_x, by1 - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
+            ui.rect(fill_x - 2.0 * u, by0 + 2.0 * u, fill_x + 2.0 * u, by1 - 2.0 * u, THEME["TEXT_HI"])
+            ui.hit(sx0, by0, sx1, by1, "mb_preview_scrub", x0=sx0, x1=sx1)
+
+        fr_txt = f"{STATE.preview_frame + 1}/{STATE.preview_total_frames}"
+        ui.text(ix1, by0, by1, fr_txt, THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
+        cur_y = by0 - 8.0 * u
+
+    # Metadata line
+    dims = f"{src_w}x{src_h}" if src_w > 0 else "Unknown"
+    info_txt = f"{item['name']}   |   {dims}   |   {_format_bytes(item['size'])}"
+    ui.text(ix0, cur_y - 18.0 * u, cur_y, info_txt, THEME["TEXT_HI"], size=12 * u, x1=ix1, align="LEFT")
+    cur_y -= 24.0 * u
+
+    # Rating row
+    rating = STATE.get_rating(item["name"])
+    hov_s = STATE.hover_star if STATE.hover_star_path == item["path"] else 0
+    _draw_stars(ui, ix0 + 10.0 * u, cur_y - 11.0 * u, 8.0 * u, 22.0 * u, rating, hov_s, item["path"])
+
+    # Action buttons
+    bx = ix0 + 125.0 * u
+    bw_no = 76.0 * u
+    ui.button(
+        bx, cur_y - 22.0 * u, bx + bw_no, cur_y,
+        "No Star (0)", kind="mb_nostar",
+        color=THEME["DANGER"] if STATE.hover_kind == "mb_nostar" else THEME["BTN"],
+        hover=STATE.hover_kind == "mb_nostar",
+        path=item["path"], size=10,
+    )
+    bx += bw_no + 6.0 * u
+
+    bw_open = 104.0 * u
+    if bx + bw_open < ix1:
+        ui.button(
+            bx, cur_y - 22.0 * u, bx + bw_open, cur_y,
+            "Image Editor", kind="mb_open_img_ed",
+            hover=STATE.hover_kind == "mb_open_img_ed",
+            path=item["path"], size=10,
+        )
+        bx += bw_open + 6.0 * u
+
+    bw_rev = 74.0 * u
+    if bx + bw_rev < ix1:
+        ui.button(
+            bx, cur_y - 22.0 * u, bx + bw_rev, cur_y,
+            "Explorer", kind="mb_reveal",
+            hover=STATE.hover_kind == "mb_reveal",
+            path=item["path"], size=10,
+        )
+
+
+def _draw_callback():
+    ctx = bpy.context
+    if ctx.region is None or ctx.region.type != "WINDOW" or not is_ours(ctx):
+        return
+
+    wm = ctx.window_manager
+    ui = UI(ctx.region)
+    u = ui.u
+    W, H = ui.w, ui.h
+
+    top_h = 34.0 * u
+    foot_h = 22.0 * u
+    body_y0 = foot_h
+    body_y1 = max(body_y0 + 1.0, H - top_h)
+
+    ui.rect(0, 0, W, H, THEME["BG"])
+
+    # Compute split between grid and preview
+    if STATE.show_preview and W > 460.0 * u:
+        split_x = max(240.0 * u, min(W - 240.0 * u, W * STATE.splitter_ratio))
+        _draw_grid(ui, wm, 0.0, body_y0, split_x - 3.0 * u, body_y1)
+        _draw_preview_pane(ui, split_x + 3.0 * u, body_y0, W, body_y1)
+        ui.rect(split_x - 2.0 * u, body_y0, split_x + 2.0 * u, body_y1, THEME["LINE"])
+        ui.hit(split_x - 5.0 * u, body_y0, split_x + 5.0 * u, body_y1, "mb_splitter")
+    else:
+        _draw_grid(ui, wm, 0.0, body_y0, W, body_y1)
+
+    # Z-order flush before painting pinned top toolbar & bottom footer
+    ui.flush()
+
+    # Top Toolbar
+    ty0, ty1 = H - top_h, H
+    ui.rect(0, ty0, W, ty1, THEME["BG_DARK"])
+    ui.line(((0, ty0), (W, ty0)), THEME["LINE"])
+    ui.hit(0, ty0, W, ty1, "block")
+
+    min_r = getattr(wm, "dumb_mb_min_rating", 1)
+    tx = 10.0 * u
+    ui.text(tx, ty0, ty1, "Filter:", THEME["TEXT_DIM"], size=11 * u)
+    tx += 42.0 * u
+
+    pills = [(0, "All"), (1, "1★+"), (2, "2★+"), (3, "3★+"), (4, "4★+"), (5, "5★")]
+    for val, lbl in pills:
+        pw = 38.0 * u if val in (0, 5) else 42.0 * u
+        ui.button(
+            tx, ty0 + 5.0 * u, tx + pw, ty1 - 5.0 * u,
+            lbl, kind="mb_filter_star",
+            active=(min_r == val),
+            hover=(STATE.hover_kind == f"mb_filter_star:{val}"),
+            stars=val, size=10,
+        )
+        tx += pw + 4.0 * u
+
+    tx += 8.0 * u
+    sort_w = 78.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + sort_w, ty1 - 5.0 * u,
+        f"Sort: {STATE.sort_mode.title()}", kind="mb_sort_cycle",
+        hover=(STATE.hover_kind == "mb_sort_cycle"), size=10,
+    )
+    tx += sort_w + 6.0 * u
+
+    if STATE.undo_stack:
+        uw = 58.0 * u
+        ui.button(
+            tx, ty0 + 5.0 * u, tx + uw, ty1 - 5.0 * u,
+            "Undo", kind="mb_undo",
+            hover=(STATE.hover_kind == "mb_undo"), size=10,
+        )
+        tx += uw + 6.0 * u
+
+    # Right-side toolbar controls
+    rx = W - 10.0 * u
+    prev_w = 68.0 * u
+    ui.button(
+        rx - prev_w, ty0 + 5.0 * u, rx, ty1 - 5.0 * u,
+        "Preview", kind="mb_toggle_preview",
+        active=STATE.show_preview,
+        hover=(STATE.hover_kind == "mb_toggle_preview"), size=10,
+    )
+    rx -= prev_w + 10.0 * u
+
+    cnt_txt = f"{len(STATE.filtered_items)} / {len(STATE.all_items)} items"
+    ui.text(rx, ty0, ty1, cnt_txt, THEME["TEXT_DIM"], size=11 * u, align="RIGHT")
+
+    # Bottom Footer
+    ui.rect(0, 0, W, foot_h, THEME["BG_DARK"])
+    ui.line(((0, foot_h), (W, foot_h)), THEME["LINE"])
+    ui.hit(0, 0, W, foot_h, "block")
+
+    tips = "LMB: Preview / Rate   |   RMB: No-Star (Hide)   |   0-5: Rate   |   Space: Play/Pause   |   Ctrl+Z: Undo"
+    ui.text(10.0 * u, 0, foot_h, tips, THEME["TEXT_DIM"], size=10 * u, x1=W - 180.0 * u)
+
+    backend = STATE.decoder.backend_name
+    if backend == "Blender":
+        bw = 104.0 * u
+        ui.button(
+            W - bw - 8.0 * u, 2.0 * u, W - 8.0 * u, foot_h - 2.0 * u,
+            "Install OpenCV", kind="mb_install_cv2",
+            hover=(STATE.hover_kind == "mb_install_cv2"), size=9,
+        )
+        ui.text(W - bw - 16.0 * u, 0, foot_h, f"Video: {backend}", THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
+    else:
+        ui.text(W - 10.0 * u, 0, foot_h, f"Video: {backend}", THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
+
+    ui.flush()
+
+
+# ---------------------------------------------------------------------------
+# Operators (Mouse, Wheel, Keyboard, Actions)
+# ---------------------------------------------------------------------------
+
+class DUMB_MB_OT_hover(bpy.types.Operator):
+    bl_idname = "dumb_mb.hover"
+    bl_label = "Media Browser Hover"
+    bl_options = {"INTERNAL"}
+
+    def invoke(self, context, event):
+        if not is_ours(context) or not context.region or context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+        mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+        if mx < 0 or my < 0 or mx > context.region.width or my > context.region.height:
+            return {"PASS_THROUGH"}
+
+        STATE.mouse_x = mx
+        STATE.mouse_y = my
+        hit = find_hit(context.region, mx, my)
+
+        old_hov_path = STATE.hover_path
+        old_star = STATE.hover_star
+        old_star_path = STATE.hover_star_path
+        old_slot = STATE.hover_scrub_slot
+        old_kind = STATE.hover_kind
+
+        STATE.hover_path = ""
+        STATE.hover_star = 0
+        STATE.hover_star_path = ""
+        STATE.hover_kind = ""
+
+        if hit:
+            kind, data, rect = hit
+            if kind == "mb_filter_star":
+                STATE.hover_kind = f"mb_filter_star:{data['stars']}"
+            else:
+                STATE.hover_kind = kind
+
+            if kind == "mb_star":
+                STATE.hover_path = data["path"]
+                STATE.hover_star = data["stars"]
+                STATE.hover_star_path = data["path"]
+            elif kind == "mb_card":
+                path = data["path"]
+                STATE.hover_path = path
+                item = next((it for it in STATE.filtered_items if it["path"] == path), None)
+                if item and item["is_video"]:
+                    x0, _, x1, _ = rect
+                    t = _clamp01((mx - x0) / max(1.0, x1 - x0))
+                    slot = min(SCRUB_SLOTS - 1, int(t * SCRUB_SLOTS))
+                    STATE.hover_scrub_t = t
+                    STATE.hover_scrub_slot = slot
+                    if STATE.scrub_cache.get((path, slot)) is None:
+                        now = time.monotonic()
+                        if now - STATE.last_scrub_decode_t >= SCRUB_THROTTLE_SEC:
+                            STATE.last_scrub_decode_t = now
+                            entry = STATE.decoder.decode_frame(path, t, max_dim=THUMB_DECODE_DIM)
+                            if entry is not None:
+                                STATE.scrub_cache.put((path, slot), entry)
+                else:
+                    STATE.hover_scrub_slot = -1
+        else:
+            STATE.hover_scrub_slot = -1
+
+        if (
+            STATE.hover_path != old_hov_path
+            or STATE.hover_star != old_star
+            or STATE.hover_star_path != old_star_path
+            or STATE.hover_scrub_slot != old_slot
+            or STATE.hover_kind != old_kind
+        ):
+            context.region.tag_redraw()
+
+        return {"PASS_THROUGH"}
+
+
+class DUMB_MB_OT_click(bpy.types.Operator):
+    bl_idname = "dumb_mb.click"
+    bl_label = "Media Browser Click"
+    bl_options = {"INTERNAL"}
+
+    _mode = ""
+    _scrub_x0 = 0.0
+    _scrub_x1 = 1.0
+
+    def invoke(self, context, event):
+        if not is_ours(context) or not context.region or context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+        mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+        if mx < 0 or my < 0 or mx > context.region.width or my > context.region.height:
+            return {"PASS_THROUGH"}
+
+        hit = find_hit(context.region, mx, my)
+        if not hit:
+            return {"PASS_THROUGH"}
+
+        kind, data, _ = hit
+        if kind == "block":
+            return {"RUNNING_MODAL"} if False else {"FINISHED"}
+
+        wm = context.window_manager
+
+        # Right-click on card or star -> No Star (0), immediately disappears
+        if event.type == "RIGHTMOUSE":
+            if kind in ("mb_card", "mb_star"):
+                path = data["path"]
+                item = next((it for it in STATE.filtered_items if it["path"] == path), None)
+                if item:
+                    STATE.set_rating(item["name"], 0, wm=wm)
+                    context.region.tag_redraw()
+                    return {"FINISHED"}
+            return {"PASS_THROUGH"}
+
+        # Left-click actions
+        if event.type == "LEFTMOUSE":
+            if kind == "mb_card":
+                item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
+                if item:
+                    STATE.select_item(item)
+                    context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_star":
+                item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
+                if item:
+                    STATE.set_rating(item["name"], data["stars"], wm=wm)
+                    context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_nostar":
+                item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
+                if item:
+                    STATE.set_rating(item["name"], 0, wm=wm)
+                    context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_filter_star":
+                wm.dumb_mb_min_rating = int(data["stars"])
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_sort_cycle":
+                order = ["NAME", "DATE", "RATING"]
+                nxt = order[(order.index(STATE.sort_mode) + 1) % len(order)]
+                STATE.sort_mode = nxt
+                STATE.rebuild_filtered(wm=wm)
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_undo":
+                STATE.undo_rating(wm=wm)
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_toggle_preview":
+                STATE.show_preview = not STATE.show_preview
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_play_toggle":
+                STATE.preview_playing = not STATE.preview_playing
+                if STATE.preview_playing:
+                    _ensure_playback_timer()
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_open_img_ed":
+                try:
+                    img = bpy.data.images.load(data["path"], check_existing=True)
+                    for area in context.screen.areas:
+                        if area.type == "IMAGE_EDITOR":
+                            area.spaces[0].image = img
+                            break
+                except Exception as e:
+                    self.report({"WARNING"}, f"Could not open image: {e}")
+                return {"FINISHED"}
+
+            if kind == "mb_reveal":
+                try:
+                    if sys.platform == "win32":
+                        subprocess.Popen(["explorer", "/select,", os.path.normpath(data["path"])])
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", "-R", data["path"]])
+                    else:
+                        subprocess.Popen(["xdg-open", os.path.dirname(data["path"])])
+                except Exception:
+                    pass
+                return {"FINISHED"}
+
+            if kind == "mb_install_cv2":
+                bpy.ops.dumb_mb.install_opencv("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_splitter":
+                self._mode = "SPLITTER"
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+            if kind == "mb_preview_scrub":
+                self._mode = "SCRUB"
+                self._scrub_x0 = float(data["x0"])
+                self._scrub_x1 = float(data["x1"])
+                STATE.preview_playing = False
+                self._update_scrub(mx)
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+        return {"PASS_THROUGH"}
+
+    def _update_scrub(self, mx):
+        t = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+        STATE.preview_norm_t = t
+        STATE.preview_frame = int(round(t * max(0, STATE.preview_total_frames - 1)))
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        if item:
+            STATE.load_preview_texture(item)
+
+    def modal(self, context, event):
+        if event.type == "MOUSEMOVE":
+            mx = float(event.mouse_region_x)
+            if self._mode == "SPLITTER" and context.region:
+                STATE.splitter_ratio = max(0.25, min(0.85, mx / max(1.0, context.region.width)))
+                context.region.tag_redraw()
+            elif self._mode == "SCRUB":
+                self._update_scrub(mx)
+                if context.region:
+                    context.region.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            return {"FINISHED"}
+        if event.type in {"RIGHTMOUSE", "ESC"}:
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
+
+
+class DUMB_MB_OT_wheel(bpy.types.Operator):
+    bl_idname = "dumb_mb.wheel"
+    bl_label = "Media Browser Wheel"
+    bl_options = {"INTERNAL"}
+
+    direction: bpy.props.IntProperty(default=1)
+
+    def invoke(self, context, event):
+        if not is_ours(context) or not context.region or context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+        mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+        if mx < 0 or my < 0 or mx > context.region.width or my > context.region.height:
+            return {"PASS_THROUGH"}
+
+        wm = context.window_manager
+        if event.ctrl:
+            step = 15 if self.direction > 0 else -15
+            wm.dumb_mb_thumb_size = max(110, min(360, wm.dumb_mb_thumb_size + step))
+            context.region.tag_redraw()
+            return {"FINISHED"}
+
+        scroll_step = 48.0 * getattr(context.preferences.system, "ui_scale", 1.0)
+        delta = -scroll_step if self.direction > 0 else scroll_step
+        STATE.scroll_y = max(0.0, min(STATE.max_scroll, STATE.scroll_y + delta))
+        context.region.tag_redraw()
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_key(bpy.types.Operator):
+    bl_idname = "dumb_mb.key"
+    bl_label = "Media Browser Shortcut"
+    bl_options = {"INTERNAL"}
+
+    action: bpy.props.StringProperty()
+
+    def invoke(self, context, event):
+        if not is_ours(context) or not context.region or context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+
+        wm = context.window_manager
+        act = self.action
+
+        if act == "UNDO":
+            if STATE.undo_rating(wm=wm):
+                context.region.tag_redraw()
+            return {"FINISHED"}
+
+        if act == "PLAY":
+            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+            if item and item["is_video"]:
+                STATE.preview_playing = not STATE.preview_playing
+                if STATE.preview_playing:
+                    _ensure_playback_timer()
+                context.region.tag_redraw()
+            return {"FINISHED"}
+
+        if act.startswith("RATE_"):
+            stars = int(act.split("_")[1])
+            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+            if item:
+                STATE.set_rating(item["name"], stars, wm=wm)
+                context.region.tag_redraw()
+            return {"FINISHED"}
+
+        if act in {"LEFT", "RIGHT", "UP", "DOWN"}:
+            items = STATE.filtered_items
+            if not items:
+                return {"FINISHED"}
+            idx = next((i for i, it in enumerate(items) if it["path"] == STATE.selected_path), 0)
+            if act == "LEFT":
+                idx = max(0, idx - 1)
+            elif act == "RIGHT":
+                idx = min(len(items) - 1, idx + 1)
+            else:
+                u = getattr(context.preferences.system, "ui_scale", 1.0)
+                grid_w = context.region.width * (STATE.splitter_ratio if STATE.show_preview else 1.0)
+                avail_w = max(80.0, grid_w - 20.0 * u)
+                cols = max(1, int((avail_w + 10.0 * u) // (wm.dumb_mb_thumb_size * u + 10.0 * u)))
+                idx = max(0, min(len(items) - 1, idx + (-cols if act == "UP" else cols)))
+            STATE.select_item(items[idx])
+            context.region.tag_redraw()
+            return {"FINISHED"}
+
+        return {"PASS_THROUGH"}
+
+
+class DUMB_MB_OT_refresh(bpy.types.Operator):
+    bl_idname = "dumb_mb.refresh"
+    bl_label = "Refresh Media Folder"
+
+    def execute(self, context):
+        STATE.scan_folder(context.window_manager.dumb_mb_folder)
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_install_opencv(bpy.types.Operator):
+    bl_idname = "dumb_mb.install_opencv"
+    bl_label = "Install OpenCV for Video Scrubbing"
+    bl_description = "Install opencv-python into Blender's user site-packages for fast video scrubbing"
+
+    def execute(self, context):
+        global _cv2, _np
+        try:
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "--user", "opencv-python"]
+            )
+            _cv2, _np = _try_import_cv2()
+            if _cv2 is not None:
+                STATE.thumb_cache.clear()
+                STATE.scrub_cache.clear()
+                _tag_redraw_all()
+                self.report({"INFO"}, "OpenCV installed! Video scrubbing enabled.")
+                return {"FINISHED"}
+            self.report({"WARNING"}, "Installed OpenCV, please restart Blender.")
+            return {"FINISHED"}
+        except Exception as e:
+            self.report({"ERROR"}, f"Failed to install OpenCV: {e}")
+            return {"CANCELLED"}
+
+
+class DUMB_MediaBrowserTree(bpy.types.NodeTree):
+    bl_idname = TREE_ID
+    bl_label = "Media Rating Browser"
+    bl_icon = "IMAGE_DATA"
+
+
+# ---------------------------------------------------------------------------
+# Registration & Cleanup
+# ---------------------------------------------------------------------------
+
+_CLASSES = (
+    DUMB_MediaBrowserTree,
+    DUMB_MB_OT_hover,
+    DUMB_MB_OT_click,
+    DUMB_MB_OT_wheel,
+    DUMB_MB_OT_key,
+    DUMB_MB_OT_refresh,
+    DUMB_MB_OT_install_opencv,
+)
+
+_KEYMAP_ITEMS = []
+
+
+@persistent
+def _on_load_pre(_dummy):
+    STATE.thumb_cache.clear()
+    STATE.scrub_cache.clear()
+    STATE.clear_preview()
+    _cleanup_all_temp_images()
+
+
+def _register_keymaps():
+    wm = bpy.context.window_manager
+    kc = wm.keyconfigs.addon
+    if not kc:
+        return
+    km = kc.keymaps.new(name="Node Editor", space_type="NODE_EDITOR")
+
+    def _add(idname, key, value, ctrl=False, **props):
+        kmi = km.keymap_items.new(idname, key, value, ctrl=ctrl)
+        for k, v in props.items():
+            setattr(kmi.properties, k, v)
+        _KEYMAP_ITEMS.append((km, kmi))
+
+    _add("dumb_mb.hover", "MOUSEMOVE", "ANY")
+    _add("dumb_mb.click", "LEFTMOUSE", "PRESS")
+    _add("dumb_mb.click", "RIGHTMOUSE", "PRESS")
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", direction=-1)
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", ctrl=True, direction=-1)
+
+    for digit in range(6):
+        _add("dumb_mb.key", str(digit), "PRESS", action=f"RATE_{digit}")
+        _add("dumb_mb.key", f"NUMPAD_{digit}", "PRESS", action=f"RATE_{digit}")
+
+    _add("dumb_mb.key", "LEFT_ARROW", "PRESS", action="LEFT")
+    _add("dumb_mb.key", "RIGHT_ARROW", "PRESS", action="RIGHT")
+    _add("dumb_mb.key", "UP_ARROW", "PRESS", action="UP")
+    _add("dumb_mb.key", "DOWN_ARROW", "PRESS", action="DOWN")
+    _add("dumb_mb.key", "SPACE", "PRESS", action="PLAY")
+    _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
+
+
+def register():
+    global _DRAW_HANDLE
+
+    prev_unreg = bpy.app.driver_namespace.get("_dumb_mb_unregister")
+    if callable(prev_unreg):
+        try:
+            prev_unreg()
+        except Exception:
+            pass
+
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+
+    wm_t = bpy.types.WindowManager
+    wm_t.dumb_mb_folder = bpy.props.StringProperty(
+        name="Folder", subtype="DIR_PATH", default="", update=_on_folder_change
+    )
+    wm_t.dumb_mb_min_rating = bpy.props.IntProperty(
+        name="Min Stars", min=0, max=5, default=1, update=_on_filter_change
+    )
+    wm_t.dumb_mb_media_type = bpy.props.EnumProperty(
+        name="Type",
+        items=[("ALL", "All", ""), ("IMAGE", "Images", ""), ("VIDEO", "Videos", "")],
+        default="ALL",
+        update=_on_filter_change,
+    )
+    wm_t.dumb_mb_thumb_size = bpy.props.IntProperty(
+        name="Size", min=110, max=360, default=190, subtype="PIXEL", update=_on_redraw
+    )
+    wm_t.dumb_mb_search = bpy.props.StringProperty(
+        name="Search", default="", update=_on_filter_change
+    )
+
+    bpy.types.NODE_HT_header.append(_draw_header)
+    _DRAW_HANDLE = bpy.types.SpaceNodeEditor.draw_handler_add(
+        _draw_callback, (), "WINDOW", "POST_PIXEL"
+    )
+    _register_keymaps()
+    if _on_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_on_load_pre)
+
+    bpy.app.driver_namespace["_dumb_mb_unregister"] = unregister
+
+
+def unregister():
+    global _DRAW_HANDLE
+
+    STATE.preview_playing = False
+    STATE.pending_thumbs.clear()
+    STATE.thumb_cache.clear()
+    STATE.scrub_cache.clear()
+    STATE.clear_preview()
+    STATE.decoder.close_all()
+    _cleanup_all_temp_images()
+
+    for timer_fn in (_loader_tick, _playback_tick):
+        try:
+            if bpy.app.timers.is_registered(timer_fn):
+                bpy.app.timers.unregister(timer_fn)
+        except Exception:
+            pass
+
+    for km, kmi in _KEYMAP_ITEMS:
+        try:
+            km.keymap_items.remove(kmi)
+        except Exception:
+            pass
+    _KEYMAP_ITEMS.clear()
+
+    if _DRAW_HANDLE is not None:
+        try:
+            bpy.types.SpaceNodeEditor.draw_handler_remove(_DRAW_HANDLE, "WINDOW")
+        except Exception:
+            pass
+        _DRAW_HANDLE = None
+
+    try:
+        bpy.types.NODE_HT_header.remove(_draw_header)
+    except Exception:
+        pass
+
+    if _on_load_pre in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_on_load_pre)
+
+    wm_t = bpy.types.WindowManager
+    for prop in (
+        "dumb_mb_folder", "dumb_mb_min_rating", "dumb_mb_media_type",
+        "dumb_mb_thumb_size", "dumb_mb_search",
+    ):
+        if hasattr(wm_t, prop):
+            try:
+                delattr(wm_t, prop)
+            except Exception:
+                pass
+
+    for cls in reversed(_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+
+    bpy.app.driver_namespace.pop("_dumb_mb_unregister", None)
+
+
+register()

@@ -264,8 +264,12 @@ class ComfyUIDeadlinePlugin(DeadlinePlugin):
 
         extra_args_str = self.GetConfigEntryWithDefault("ExtraArgs", "").strip()
         job_extra_args = self.GetPluginInfoEntryWithDefault("ExtraArgs", "").strip()
-        combined_extra = f"{extra_args_str} {job_extra_args}".strip()
-        extra_args = _split_extra_args(combined_extra)
+        if job_extra_args:
+            self.LogWarning(
+                "Job-level ExtraArgs is disabled for security reasons and will be ignored. "
+                "Configure ExtraArgs in the ComfyUI plugin configuration instead."
+            )
+        extra_args = _split_extra_args(extra_args_str)
 
         seed_targets_raw = self.GetPluginInfoEntryWithDefault("SeedTargetsJson", "").strip()
         seed_targets = None

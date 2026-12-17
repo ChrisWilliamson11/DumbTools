@@ -385,6 +385,172 @@ def build_patched_api_workflow(
     return api_prompt
 
 
+def _set_ui_node_widget(node, input_name, value):
+    """Update a UI node's widget value in both widgets_values_named and widgets_values."""
+    widgets_named = node.get("widgets_values_named")
+    widgets_vals = node.get("widgets_values")
+    if isinstance(widgets_named, dict):
+        keys = list(widgets_named.keys())
+        widgets_named[input_name] = value
+        if isinstance(widgets_vals, list) and input_name in keys:
+            idx = keys.index(input_name)
+            if 0 <= idx < len(widgets_vals):
+                widgets_vals[idx] = value
+        return
+    if isinstance(widgets_vals, dict):
+        widgets_vals[input_name] = value
+        return
+    if isinstance(widgets_vals, list):
+        ordered = COMMON_WIDGET_ORDER.get(node.get("type", ""))
+        if ordered and input_name in ordered:
+            idx = ordered.index(input_name)
+            if 0 <= idx < len(widgets_vals):
+                widgets_vals[idx] = value
+
+
+def build_patched_ui_workflow(
+    wf_data,
+    preset,
+    prompt_text,
+    source_image_filename,
+    ref_image_filenames,
+    filename_prefix,
+    extra_param_values=None,
+):
+    """Patch a ComfyUI UI-format workflow (nodes/links) for opening directly in the ComfyUI GUI."""
+    if not isinstance(wf_data, dict) or "nodes" not in wf_data:
+        return build_patched_api_workflow(
+            wf_data=wf_data,
+            preset=preset,
+            prompt_text=prompt_text,
+            source_image_filename=source_image_filename,
+            ref_image_filenames=ref_image_filenames,
+            filename_prefix=filename_prefix,
+            extra_param_values=extra_param_values,
+        )
+
+    ui_wf = copy.deepcopy(wf_data)
+    nodes_list = ui_wf.setdefault("nodes", [])
+    links_list = ui_wf.setdefault("links", [])
+    nodes_by_id = {str(n.get("id")): n for n in nodes_list if isinstance(n, dict) and "id" in n}
+
+    # 1. Prompt
+    prompt_spec = preset.get("prompt")
+    if prompt_spec and prompt_text is not None:
+        nid = str(prompt_spec["node_id"])
+        if nid not in nodes_by_id:
+            raise ValueError(f"Prompt node ID '{nid}' not found in workflow.")
+        _set_ui_node_widget(nodes_by_id[nid], prompt_spec["input_name"], prompt_text)
+
+    # 2. Source image (<Picture 1>)
+    source_spec = preset.get("source_image")
+    if source_spec and source_image_filename:
+        nid = str(source_spec["node_id"])
+        if nid not in nodes_by_id:
+            raise ValueError(f"Source image node ID '{nid}' not found in workflow.")
+        _set_ui_node_widget(nodes_by_id[nid], source_spec["input_name"], source_image_filename)
+
+    # 3. Optional additional reference images (<Picture 2>, <Picture 3>, ...)
+    ref_cfg = preset.get("reference_images") or {}
+    targets = ref_cfg.get("targets") or []
+    max_count = int(ref_cfg.get("max_count", len(ref_image_filenames)))
+    if ref_image_filenames:
+        if not targets:
+            raise ValueError("This workflow preset does not support additional reference images.")
+        if len(ref_image_filenames) > max_count:
+            raise ValueError(f"At most {max_count} reference images are supported by this preset.")
+
+        max_nid = max((int(n.get("id", 0)) for n in nodes_list if isinstance(n, dict)), default=0)
+        max_lid = max((int(l[0]) for l in links_list if isinstance(l, (list, tuple)) and l), default=0)
+        max_order = max((int(n.get("order", 0)) for n in nodes_list if isinstance(n, dict)), default=0)
+
+        next_nid = max(int(ui_wf.get("last_node_id", 0)), max_nid) + 1
+        next_lid = max(int(ui_wf.get("last_link_id", 0)), max_lid) + 1
+        next_order = max_order + 1
+
+        src_pos = [50, 680]
+        if source_spec and str(source_spec.get("node_id")) in nodes_by_id:
+            raw_pos = nodes_by_id[str(source_spec["node_id"])].get("pos")
+            if isinstance(raw_pos, (list, tuple)) and len(raw_pos) >= 2:
+                src_pos = [raw_pos[0], raw_pos[1]]
+
+        for idx, ref_name in enumerate(ref_image_filenames):
+            new_nid = next_nid
+            next_nid += 1
+            order_val = next_order
+            next_order += 1
+            token = format_image_token(preset, idx + 2)
+
+            new_node = {
+                "id": new_nid,
+                "type": "LoadImage",
+                "pos": [src_pos[0], src_pos[1] + 450 * (idx + 1)],
+                "size": [430, 410],
+                "flags": {},
+                "order": order_val,
+                "mode": 0,
+                "inputs": [],
+                "outputs": [
+                    {"name": "IMAGE", "type": "IMAGE", "links": []},
+                    {"name": "MASK", "type": "MASK", "links": None},
+                ],
+                "title": f"Load Image ({token})",
+                "properties": {"Node name for S&R": "LoadImage"},
+                "widgets_values": [ref_name, "image"],
+                "widgets_values_named": {"image": ref_name, "upload": "image"},
+            }
+
+            for target in targets:
+                t_nid = str(target["node_id"])
+                if t_nid not in nodes_by_id:
+                    raise ValueError(f"Reference target node ID '{t_nid}' not found in workflow.")
+                t_node = nodes_by_id[t_nid]
+                t_inputs = t_node.setdefault("inputs", [])
+                slot_name = f"{target['input_prefix']}{int(target.get('start_index', 2)) + idx}"
+
+                link_id = next_lid
+                next_lid += 1
+
+                target_slot_idx = None
+                for i, inp in enumerate(t_inputs):
+                    if isinstance(inp, dict) and inp.get("name") == slot_name:
+                        inp["link"] = link_id
+                        target_slot_idx = i
+                        break
+                if target_slot_idx is None:
+                    t_inputs.append({"name": slot_name, "shape": 7, "type": "IMAGE", "link": link_id})
+                    target_slot_idx = len(t_inputs) - 1
+
+                new_node["outputs"][0]["links"].append(link_id)
+                links_list.append([link_id, new_nid, 0, int(t_node["id"]), target_slot_idx, "IMAGE"])
+
+            nodes_list.append(new_node)
+            nodes_by_id[str(new_nid)] = new_node
+
+        ui_wf["last_node_id"] = next_nid - 1
+        ui_wf["last_link_id"] = next_lid - 1
+
+    # 4. Extra preset parameters (e.g., megapixels, enable_pe)
+    if extra_param_values:
+        for param in preset.get("extra_params", []):
+            key = param.get("key")
+            if key not in extra_param_values:
+                continue
+            nid = str(param["node_id"])
+            if nid in nodes_by_id:
+                _set_ui_node_widget(nodes_by_id[nid], param["input_name"], extra_param_values[key])
+
+    # 5. Output filename prefix
+    out_spec = preset.get("output")
+    if out_spec and filename_prefix:
+        nid = str(out_spec["node_id"])
+        if nid not in nodes_by_id:
+            raise ValueError(f"Output node ID '{nid}' not found in workflow.")
+        _set_ui_node_widget(nodes_by_id[nid], out_spec["input_name"], filename_prefix)
+
+    return ui_wf
+
+
 def format_image_token(preset, index_1based):
     """Return the prompt token for the Nth image (e.g. '<Picture 1>', '<Picture 2>')."""
     ref_cfg = (preset or {}).get("reference_images") or {}
@@ -998,6 +1164,60 @@ if bpy is not None:
     def _get_prompt_text(settings):
         return settings.prompt
 
+    def _resolve_export_image_name(mode, filepath, blender_image, fallback_name):
+        if mode == "FILE":
+            if filepath:
+                abs_path = bpy.path.abspath(filepath)
+                return os.path.basename(abs_path) or fallback_name
+            return fallback_name
+        if mode == "BLENDER_IMAGE" and blender_image is not None:
+            if blender_image.filepath:
+                return os.path.basename(bpy.path.abspath(blender_image.filepath)) or fallback_name
+            return _sanitize_filename(os.path.splitext(blender_image.name)[0]) + ".png"
+        if mode == "RENDER_RESULT":
+            return "render_result.png"
+        return fallback_name
+
+    def _prepare_patched_ui_workflow(context):
+        settings = context.scene.comfy2deadline
+        preset, wf_data = _get_active_preset_and_workflow(settings)
+        prompt_text = _get_prompt_text(settings)
+
+        source_filename = None
+        if preset.get("source_image"):
+            source_filename = _resolve_export_image_name(
+                settings.source_mode,
+                settings.source_image_path,
+                settings.source_blender_image,
+                "source_image.png",
+            )
+
+        ref_filenames = [
+            _resolve_export_image_name(
+                ref_item.source_mode,
+                ref_item.filepath,
+                ref_item.blender_image,
+                f"reference_{idx + 2}.png",
+            )
+            for idx, ref_item in enumerate(settings.ref_images)
+        ]
+
+        extra_values = {
+            "megapixels": float(settings.megapixels),
+            "enable_pe": bool(settings.enable_pe),
+        }
+        prefix = (settings.filename_prefix or "comfy_edit").strip()
+
+        return build_patched_ui_workflow(
+            wf_data=wf_data,
+            preset=preset,
+            prompt_text=prompt_text,
+            source_image_filename=source_filename,
+            ref_image_filenames=ref_filenames,
+            filename_prefix=prefix,
+            extra_param_values=extra_values,
+        )
+
     def _prepare_patched_workflow_and_images(context, temp_dir):
         settings = context.scene.comfy2deadline
         preset, wf_data = _get_active_preset_and_workflow(settings)
@@ -1346,19 +1566,18 @@ if bpy is not None:
 
     class COMFY2DEADLINE_OT_export_workflow(bpy.types.Operator, ImportHelper):
         bl_idname = "comfy2deadline.export_workflow"
-        bl_label = "Export Patched API JSON"
-        bl_description = "Save the edited ComfyUI API workflow JSON to disk for inspection or manual testing"
+        bl_label = "Export ComfyUI Workflow JSON"
+        bl_description = "Save the edited ComfyUI UI workflow JSON to disk for opening directly in ComfyUI"
 
         filename_ext = ".json"
         filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
 
         def execute(self, context):
             try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    _, api_wf, _ = _prepare_patched_workflow_and_images(context, tmp_dir)
-                    with open(self.filepath, "w", encoding="utf-8") as f:
-                        json.dump(api_wf, f, indent=2)
-                self.report({"INFO"}, f"Exported patched API workflow to {self.filepath}")
+                ui_wf = _prepare_patched_ui_workflow(context)
+                with open(self.filepath, "w", encoding="utf-8") as f:
+                    json.dump(ui_wf, f, indent=2)
+                self.report({"INFO"}, f"Exported ComfyUI workflow to {self.filepath}")
                 return {"FINISHED"}
             except Exception as exc:
                 self.report({"ERROR"}, f"Export failed: {exc}")

@@ -64,7 +64,8 @@ def find_free_port(start_port, max_attempts=50):
         if candidate > 65535:
             break
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
                 sock.bind(("127.0.0.1", candidate))
                 return candidate
@@ -105,7 +106,6 @@ def _infer_widget_names_from_object_info(node_type, object_info):
         if not isinstance(sec_dict, dict):
             continue
         for key, spec in sec_dict.items():
-            # Widget inputs typically have list/tuple specs with options or primitive types
             names.append(key)
     return names
 
@@ -115,7 +115,6 @@ def convert_ui_workflow_to_api(workflow_data, object_info_fetcher=None):
     if not isinstance(workflow_data, dict):
         raise ValueError("Workflow JSON must be a dictionary.")
 
-    # Already API format if it doesn't have the UI 'nodes' list and has class_type entries
     if "nodes" not in workflow_data:
         api_copy = copy.deepcopy(workflow_data)
         removed_ids = {
@@ -166,7 +165,6 @@ def convert_ui_workflow_to_api(workflow_data, object_info_fetcher=None):
 
         inputs = {}
 
-        # 1. Populate widget values
         widgets_named = node.get("widgets_values_named")
         if isinstance(widgets_named, dict) and widgets_named:
             for key, val in widgets_named.items():
@@ -191,7 +189,6 @@ def convert_ui_workflow_to_api(workflow_data, object_info_fetcher=None):
                             continue
                         inputs[key] = _wrap_widget_value(copy.deepcopy(val))
 
-        # 2. Populate linked inputs (connections override widget values of the same name)
         for inp in node.get("inputs", []):
             inp_name = inp.get("name")
             link_id = inp.get("link")
@@ -238,7 +235,6 @@ def apply_task_overrides(
     patched = copy.deepcopy(api_prompt)
     frame_suffix = f"_{int(frame_num):04d}"
 
-    # 1. Seed overrides
     if seed_targets:
         for target in seed_targets:
             if not isinstance(target, (list, tuple)) or len(target) < 2:
@@ -260,7 +256,7 @@ def apply_task_overrides(
                 if key in inputs and not isinstance(inputs[key], list):
                     inputs[key] = _compute_seed(seed_mode, base_seed, frame_num)
 
-    # 2. Output filename_prefix override so parallel render nodes never collide
+
     target_out_ids = set(str(x) for x in output_node_ids) if output_node_ids else None
     for nid, node in patched.items():
         if not isinstance(node, dict):
@@ -554,7 +550,6 @@ def run_task(config):
 
         base_api_prompt = convert_ui_workflow_to_api(raw_workflow, object_info_fetcher=_fetch_object_info)
 
-        # If reusing an external server, upload local/job-staged input images so ComfyUI can see them
         if existing_url and input_dir and os.path.isdir(input_dir):
             upload_sub = f"deadline_{uuid.uuid4().hex[:8]}"
             uploaded_cache = {}
@@ -642,7 +637,6 @@ def run_task(config):
                 else:
                     sub = item.get("subfolder", "").strip("/\\")
                     expected = os.path.join(output_dir, sub, item["filename"]) if sub else os.path.join(output_dir, item["filename"])
-                    # Wait briefly for network share flush
                     for _ in range(10):
                         if os.path.isfile(expected):
                             break

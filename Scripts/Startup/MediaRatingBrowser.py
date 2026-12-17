@@ -1448,6 +1448,14 @@ def _draw_callback():
 
     min_r = getattr(wm, "dumb_mb_min_rating", 1)
     tx = 10.0 * u
+    choose_w = 108.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + choose_w, ty1 - 5.0 * u,
+        "CHOOSE FOLDER", kind="mb_choose_folder",
+        hover=(STATE.hover_kind == "mb_choose_folder"), size=10,
+    )
+    tx += choose_w + 12.0 * u
+
     ui.text(tx, ty0, ty1, "Filter:", THEME["TEXT_DIM"], size=11 * u)
     tx += 42.0 * u
 
@@ -1714,6 +1722,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     pass
                 return {"FINISHED"}
 
+            if kind == "mb_choose_folder":
+                bpy.ops.dumb_mb.choose_folder("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_install_cv2":
                 bpy.ops.dumb_mb.install_opencv("INVOKE_DEFAULT")
                 return {"FINISHED"}
@@ -1862,6 +1874,24 @@ class DUMB_MB_OT_key(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
 
+class DUMB_MB_OT_choose_folder(bpy.types.Operator):
+    bl_idname = "dumb_mb.choose_folder"
+    bl_label = "Choose Folder"
+    bl_description = "Select a folder of images and videos to review"
+
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+
+    def invoke(self, context, event):
+        self.directory = context.window_manager.dumb_mb_folder
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        if self.directory:
+            context.window_manager.dumb_mb_folder = self.directory
+        return {"FINISHED"}
+
+
 class DUMB_MB_OT_refresh(bpy.types.Operator):
     bl_idname = "dumb_mb.refresh"
     bl_label = "Refresh Media Folder"
@@ -1913,6 +1943,7 @@ _CLASSES = (
     DUMB_MB_OT_click,
     DUMB_MB_OT_wheel,
     DUMB_MB_OT_key,
+    DUMB_MB_OT_choose_folder,
     DUMB_MB_OT_refresh,
     DUMB_MB_OT_install_opencv,
 )

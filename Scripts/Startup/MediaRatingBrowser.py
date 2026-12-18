@@ -93,6 +93,8 @@ THEME = {
     "ACCENT": [0.28, 0.48, 0.78, 1.0],
     "STAR_ON": [0.98, 0.76, 0.18, 1.0],
     "STAR_OFF": [0.36, 0.36, 0.38, 0.85],
+    "SEL_YELLOW": [1.0, 0.84, 0.20, 1.0],
+    "SEL_YELLOW_HI": [1.0, 0.93, 0.52, 1.0],
     "DANGER": [0.72, 0.24, 0.24, 1.0],
     "VIDEO_BADGE": [0.16, 0.45, 0.72, 0.92],
     "SEQ_BADGE": [0.46, 0.28, 0.72, 0.92],
@@ -313,9 +315,9 @@ class UI:
         if outline:
             self.line(pts, outline, closed=True)
 
-    def image(self, tex, x0, y0, x1, y1):
+    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0)):
         if tex is not None and x1 > x0 and y1 > y0:
-            self._images.append((tex, x0, y0, x1, y1))
+            self._images.append((tex, x0, y0, x1, y1, uv))
 
     def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT"):
         if not txt:
@@ -360,13 +362,14 @@ class UI:
 
         if self._images:
             img_shader = gpu.shader.from_builtin("IMAGE")
-            for tex, x0, y0, x1, y1 in self._images:
+            for tex, x0, y0, x1, y1, uv in self._images:
+                u0, v0, u1, v1 = uv
                 try:
                     batch = batch_for_shader(
                         img_shader, "TRI_FAN",
                         {
                             "pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
-                            "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
+                            "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
                         },
                     )
                     img_shader.bind()
@@ -796,6 +799,13 @@ class BrowserState:
         self.preview_total_frames = 1
         self.preview_fps = 24.0
 
+        # Compare mode state
+        self.compare_mode = False
+        self.compare_split = 0.5
+        self.compare_entry = None
+        self.compare_key = None
+        self.dragging_compare = False
+
         # Caches & progressive loading
         self.decoder = VideoDecoder()
         self.thumb_cache = TextureLRUCache(MAX_THUMB_TEX)
@@ -1038,6 +1048,7 @@ class BrowserState:
 
     def clear_preview(self):
         self.preview_playing = False
+        self.compare_mode = False
         self.selected_path = ""
         self.selected_paths.clear()
         self.anchor_path = ""
@@ -1045,6 +1056,58 @@ class BrowserState:
             _safe_remove_image(self.preview_entry[3])
         self.preview_entry = None
         self.preview_key = None
+        if self.compare_entry and self.compare_entry[3] is not None:
+            _safe_remove_image(self.compare_entry[3])
+        self.compare_entry = None
+        self.compare_key = None
+
+    def get_compare_pair(self):
+        if not self.compare_mode:
+            return None
+        sel = self.get_selected_items()
+        if len(sel) == 2:
+            return (sel[0], sel[1])
+        return None
+
+    def _item_timeline_meta(self, item):
+        if item["is_video"]:
+            fc, fps, _, _ = self.decoder.get_meta(item["path"])
+            return max(1, fc), max(1.0, fps)
+        if item.get("is_sequence"):
+            return max(1, len(item.get("frames", ()))), 24.0
+        return 1, 24.0
+
+    def toggle_compare(self):
+        if self.compare_mode:
+            self.compare_mode = False
+            if self.compare_entry and self.compare_entry[3] is not None:
+                _safe_remove_image(self.compare_entry[3])
+            self.compare_entry = None
+            self.compare_key = None
+            item = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
+            if item:
+                fc, fps = self._item_timeline_meta(item)
+                self.preview_total_frames = fc
+                self.preview_fps = fps
+                self.preview_frame = min(self.preview_frame, max(0, fc - 1))
+                self.preview_norm_t = (self.preview_frame / (fc - 1)) if fc > 1 else 0.0
+                self.load_preview_texture(item)
+            return True
+
+        sel = self.get_selected_items()
+        if len(sel) != 2:
+            return False
+        self.compare_mode = True
+        self.compare_split = 0.5
+        self.preview_playing = False
+        self.preview_frame = 0
+        self.preview_norm_t = 0.0
+        fc_a, fps_a = self._item_timeline_meta(sel[0])
+        fc_b, fps_b = self._item_timeline_meta(sel[1])
+        self.preview_total_frames = max(fc_a, fc_b)
+        self.preview_fps = fps_a if fc_a >= fc_b else fps_b
+        self.load_preview_texture(sel[0])
+        return True
 
     def get_selected_items(self):
         if self.selected_paths:
@@ -1093,6 +1156,13 @@ class BrowserState:
             self.selected_paths = {path}
             self.anchor_path = path
 
+        if len(self.selected_paths) != 2 and self.compare_mode:
+            self.compare_mode = False
+            if self.compare_entry and self.compare_entry[3] is not None:
+                _safe_remove_image(self.compare_entry[3])
+            self.compare_entry = None
+            self.compare_key = None
+
         if path != self.selected_path:
             self.preview_playing = False
             self.selected_path = path
@@ -1113,30 +1183,64 @@ class BrowserState:
                 self.preview_fps = 24.0
         self.load_preview_texture(item)
 
-    def load_preview_texture(self, item):
+    def step_preview_frames(self, delta_frames):
+        pair = self.get_compare_pair()
+        item = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
+        playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+        if not playable:
+            return False
+        self.preview_playing = False
+        fc = max(1, self.preview_total_frames)
+        new_frame = max(0, min(fc - 1, self.preview_frame + int(delta_frames)))
+        self.preview_frame = new_frame
+        self.preview_norm_t = (new_frame / (fc - 1)) if fc > 1 else 0.0
+        self.load_preview_texture(item or (pair[0] if pair else None))
+        return True
+
+    def _resolve_entry_at_frame(self, item, frame_idx, cur_key, cur_entry):
         path = item["path"]
         if item["is_video"]:
-            key = (path, round(self.preview_norm_t, 3))
-            if self.preview_key == key and self.preview_entry is not None:
-                return
-            entry = self.decoder.decode_frame(path, self.preview_norm_t, max_dim=PREVIEW_MAX_DIM)
+            fc, _, _, _ = self.decoder.get_meta(path)
+            f = min(max(0, int(frame_idx)), max(0, fc - 1))
+            key = (path, f)
+            if cur_key == key and cur_entry is not None:
+                return cur_key, cur_entry
+            t = (f / (fc - 1)) if fc > 1 else 0.0
+            entry = self.decoder.decode_frame(path, t, max_dim=PREVIEW_MAX_DIM)
         elif item.get("is_sequence"):
-            frame_path = _sequence_frame_path(item, self.preview_norm_t)
-            key = (path, self.preview_frame)
-            if self.preview_key == key and self.preview_entry is not None:
-                return
-            entry = _load_image_tex(frame_path, max_dim=PREVIEW_MAX_DIM)
+            frames = item.get("frames") or (path,)
+            f = min(max(0, int(frame_idx)), max(0, len(frames) - 1))
+            key = (path, f)
+            if cur_key == key and cur_entry is not None:
+                return cur_key, cur_entry
+            entry = _load_image_tex(frames[f], max_dim=PREVIEW_MAX_DIM)
         else:
             key = (path, 0)
-            if self.preview_key == key and self.preview_entry is not None:
-                return
+            if cur_key == key and cur_entry is not None:
+                return cur_key, cur_entry
             entry = _load_image_tex(path, max_dim=PREVIEW_MAX_DIM)
 
-        if self.preview_entry and self.preview_entry[3] is not None:
-            if not entry or entry[3] is not self.preview_entry[3]:
-                _safe_remove_image(self.preview_entry[3])
-        self.preview_entry = entry
-        self.preview_key = key
+        if cur_entry and cur_entry[3] is not None:
+            if not entry or entry[3] is not cur_entry[3]:
+                _safe_remove_image(cur_entry[3])
+        return key, entry
+
+    def load_preview_texture(self, item):
+        pair = self.get_compare_pair()
+        if pair is not None:
+            self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
+                pair[0], self.preview_frame, self.preview_key, self.preview_entry
+            )
+            self.compare_key, self.compare_entry = self._resolve_entry_at_frame(
+                pair[1], self.preview_frame, self.compare_key, self.compare_entry
+            )
+            return
+
+        if not item:
+            return
+        self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
+            item, self.preview_frame, self.preview_key, self.preview_entry
+        )
 
 
 STATE = BrowserState()
@@ -1228,8 +1332,10 @@ def _playback_tick():
     if not STATE.preview_playing or not STATE.selected_path:
         STATE._play_timer_active = False
         return None
+    pair = STATE.get_compare_pair()
     item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-    if not item or not _item_is_playable(item):
+    playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+    if not playable:
         STATE.preview_playing = False
         STATE._play_timer_active = False
         return None
@@ -1377,12 +1483,29 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
         is_hov = path == STATE.hover_path
         rating = STATE.get_rating(name)
 
-        card_bg = THEME["SEL"] if is_sel else (THEME["HOVER"] if is_hov else THEME["BG_ROW"])
-        card_out = (
-            THEME["TEXT_HI"] if (is_active and len(STATE.selected_paths) > 1)
-            else (THEME["ACCENT"] if is_sel else (THEME["TEXT_DIM"] if is_hov else THEME["LINE"]))
-        )
+        if is_sel and is_hov:
+            card_bg = _shift_col(THEME["SEL"], 0.05)
+        elif is_sel:
+            card_bg = THEME["SEL"]
+        elif is_hov:
+            card_bg = THEME["HOVER"]
+        else:
+            card_bg = THEME["BG_ROW"]
+
+        if is_sel:
+            card_out = THEME["SEL_YELLOW_HI"] if is_hov else THEME["SEL_YELLOW"]
+        elif is_hov:
+            card_out = [0.85, 0.85, 0.90, 0.90]
+        else:
+            card_out = THEME["LINE"]
+
         ui.rrect(cx0, cy0, cx1, cy1, card_bg, r=5.0 * u, outline=card_out)
+        if is_sel or is_hov:
+            inner_out = (
+                [1.0, 0.96, 0.70, 0.95] if (is_sel and is_hov)
+                else (THEME["SEL_YELLOW"] if is_sel else [0.85, 0.85, 0.90, 0.65])
+            )
+            ui.box(cx0 + 1.0, cy0 + 1.0, cx1 - 1.0, cy1 - 1.0, inner_out)
 
         # Register card hit first; stars will register on top
         ui.hit(cx0, cy0, cx1, cy1, "mb_card", path=path, idx=idx)
@@ -1441,9 +1564,14 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
 
         # Filename
         disp_name = item.get("display_name", name)
+        if is_sel:
+            title_col = THEME["SEL_YELLOW_HI"] if is_hov else THEME["SEL_YELLOW"]
+        elif is_hov:
+            title_col = THEME["TEXT_HI"]
+        else:
+            title_col = THEME["TEXT"]
         ui.text(cx0 + 6.0 * u, cy0 + 22.0 * u, cy0 + 39.0 * u, disp_name,
-                THEME["TEXT_HI"] if (is_sel or is_hov) else THEME["TEXT"],
-                size=11 * u, x1=cx1 - 6.0 * u, align="LEFT")
+                title_col, size=11 * u, x1=cx1 - 6.0 * u, align="LEFT")
 
         # 5-star row
         star_r = 5.5 * u
@@ -1475,27 +1603,71 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     pad = 12.0 * u
     ix0 = px0 + pad
     ix1 = px1 - pad
-    playable = _item_is_playable(item)
+    pair = STATE.get_compare_pair()
+    sel_items = STATE.get_selected_items()
+    playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
     meta_h = 112.0 * u if playable else 82.0 * u
     iy0 = py0 + pad + meta_h
     iy1 = py1 - pad
 
     ui.rrect(ix0, iy0, ix1, iy1, (0.07, 0.07, 0.07, 1.0), r=4.0 * u, outline=THEME["LINE"])
+    if playable:
+        ui.hit(ix0, iy0, ix1, iy1, "mb_preview_image", img_w=max(1.0, ix1 - ix0))
 
-    entry = STATE.preview_entry
-    src_w, src_h = 0, 0
-    if entry is not None:
-        tex, src_w, src_h, _ = entry
+    def _fit_box(sw, sh):
         bw = max(1.0, ix1 - ix0 - 8.0 * u)
         bh = max(1.0, iy1 - iy0 - 8.0 * u)
-        if src_w > 0 and src_h > 0:
-            scale = min(bw / src_w, bh / src_h)
-            dw, dh = src_w * scale, src_h * scale
+        if sw > 0 and sh > 0:
+            scale = min(bw / sw, bh / sh)
+            dw, dh = sw * scale, sh * scale
         else:
             dw, dh = bw, bh
         dx0 = ix0 + 4.0 * u + (bw - dw) * 0.5
         dy0 = iy0 + 4.0 * u + (bh - dh) * 0.5
-        ui.image(tex, dx0, dy0, dx0 + dw, dy0 + dh)
+        return dx0, dy0, dx0 + dw, dy0 + dh, dw
+
+    entry = STATE.preview_entry
+    src_w, src_h = 0, 0
+    if pair is not None:
+        wipe_x = ix0 + STATE.compare_split * (ix1 - ix0)
+        if entry is not None:
+            tex_a, src_w, src_h, _ = entry
+            ax0, ay0, ax1, ay1, aw = _fit_box(src_w, src_h)
+            clip_x1 = min(ax1, wipe_x)
+            if clip_x1 > ax0:
+                u1 = _clamp01((clip_x1 - ax0) / max(1.0, aw))
+                ui.image(tex_a, ax0, ay0, clip_x1, ay1, uv=(0.0, 0.0, u1, 1.0))
+
+        entry_b = STATE.compare_entry
+        if entry_b is not None:
+            tex_b, bw_s, bh_s, _ = entry_b
+            bx0, by0, bx1, by1, bw_d = _fit_box(bw_s, bh_s)
+            clip_x0 = max(bx0, wipe_x)
+            if bx1 > clip_x0:
+                u0 = _clamp01((clip_x0 - bx0) / max(1.0, bw_d))
+                ui.image(tex_b, clip_x0, by0, bx1, by1, uv=(u0, 0.0, 1.0, 1.0))
+
+        # A / B labels
+        lbl_a = f"A: {pair[0].get('display_name', pair[0]['name'])}"
+        lbl_b = f"B: {pair[1].get('display_name', pair[1]['name'])}"
+        ui.rrect(ix0 + 6.0 * u, iy1 - 24.0 * u, min(wipe_x - 4.0 * u, ix0 + 180.0 * u), iy1 - 6.0 * u, (0.0, 0.0, 0.0, 0.65), r=3.0 * u)
+        if wipe_x - ix0 > 32.0 * u:
+            ui.text(ix0 + 10.0 * u, iy1 - 24.0 * u, iy1 - 6.0 * u, lbl_a, THEME["TEXT_HI"], size=10 * u, x1=min(wipe_x - 8.0 * u, ix0 + 176.0 * u))
+        ui.rrect(max(wipe_x + 4.0 * u, ix1 - 180.0 * u), iy1 - 24.0 * u, ix1 - 6.0 * u, iy1 - 6.0 * u, (0.0, 0.0, 0.0, 0.65), r=3.0 * u)
+        if ix1 - wipe_x > 32.0 * u:
+            ui.text(ix1 - 10.0 * u, iy1 - 24.0 * u, iy1 - 6.0 * u, lbl_b, THEME["TEXT_HI"], size=10 * u, x1=max(wipe_x + 8.0 * u, ix1 - 176.0 * u), align="RIGHT")
+
+        # Wipe divider & handle (registered after mb_preview_image so it wins hits)
+        wipe_active = STATE.dragging_compare or (STATE.hover_kind == "mb_compare_wipe")
+        w_col = THEME["SEL_YELLOW"] if wipe_active else THEME["TEXT_HI"]
+        ui.rect(wipe_x - 1.0 * u, iy0, wipe_x + 1.0 * u, iy1, w_col)
+        mid_y = (iy0 + iy1) * 0.5
+        ui.rrect(wipe_x - 4.0 * u, mid_y - 16.0 * u, wipe_x + 4.0 * u, mid_y + 16.0 * u, w_col, r=3.0 * u)
+        ui.hit(wipe_x - 8.0 * u, iy0, wipe_x + 8.0 * u, iy1, "mb_compare_wipe", bar_x0=ix0, bar_x1=ix1)
+    elif entry is not None:
+        tex, src_w, src_h, _ = entry
+        dx0, dy0, dx1, dy1, _ = _fit_box(src_w, src_h)
+        ui.image(tex, dx0, dy0, dx1, dy1)
 
     # Video / Sequence scrub bar + Play/Pause
     cur_y = iy0 - 8.0 * u
@@ -1568,6 +1740,18 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             hover=STATE.hover_kind == "mb_reveal",
             path=item["path"], size=10,
         )
+        bx += bw_rev + 6.0 * u
+
+    if len(sel_items) == 2 or STATE.compare_mode:
+        bw_cmp = 68.0 * u
+        if bx + bw_cmp <= ix1:
+            ui.button(
+                bx, cur_y - 22.0 * u, bx + bw_cmp, cur_y,
+                "Compare", kind="mb_toggle_compare",
+                active=STATE.compare_mode,
+                hover=STATE.hover_kind == "mb_toggle_compare",
+                size=10,
+            )
 
 
 def _draw_callback():
@@ -1825,12 +2009,13 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
         else:
             STATE.hover_scrub_slot = -1
 
-        if STATE.hover_kind == "mb_splitter" and old_kind != "mb_splitter":
+        resize_kinds = ("mb_splitter", "mb_compare_wipe")
+        if STATE.hover_kind in resize_kinds and old_kind not in resize_kinds:
             try:
                 context.window.cursor_set("MOVE_X")
             except Exception:
                 pass
-        elif old_kind == "mb_splitter" and STATE.hover_kind != "mb_splitter" and not STATE.dragging_splitter:
+        elif old_kind in resize_kinds and STATE.hover_kind not in resize_kinds and not STATE.dragging_splitter and not STATE.dragging_compare:
             try:
                 context.window.cursor_set("DEFAULT")
             except Exception:
@@ -2021,6 +2206,39 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
+            if kind == "mb_toggle_compare":
+                STATE.toggle_compare()
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_compare_wipe":
+                self._mode = "COMPARE_WIPE"
+                self._scrub_x0 = float(data["bar_x0"])
+                self._scrub_x1 = float(data["bar_x1"])
+                STATE.dragging_compare = True
+                STATE.compare_split = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+                try:
+                    context.window.cursor_modal_set("MOVE_X")
+                except Exception:
+                    pass
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+            if kind == "mb_preview_image":
+                self._mode = "IMG_SCRUB"
+                self._drag_start_x = mx
+                self._drag_start_t = STATE.preview_norm_t
+                self._drag_w = max(1.0, float(data["img_w"]))
+                STATE.preview_playing = False
+                try:
+                    context.window.cursor_modal_set("MOVE_X")
+                except Exception:
+                    pass
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
         return {"PASS_THROUGH"}
 
     def _update_scrub(self, mx):
@@ -2041,10 +2259,27 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 self._update_scrub(mx)
                 if context.region:
                     context.region.tag_redraw()
+            elif self._mode == "COMPARE_WIPE":
+                STATE.compare_split = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+                if context.region:
+                    context.region.tag_redraw()
+            elif self._mode == "IMG_SCRUB":
+                scale = 0.2 if event.shift else 1.0
+                t = _clamp01(self._drag_start_t + ((mx - self._drag_start_x) / self._drag_w) * scale)
+                STATE.preview_norm_t = t
+                STATE.preview_frame = int(round(t * max(0, STATE.preview_total_frames - 1)))
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item:
+                    STATE.load_preview_texture(item)
+                if context.region:
+                    context.region.tag_redraw()
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
-            if self._mode == "SPLITTER":
-                STATE.dragging_splitter = False
+            if self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
+                if self._mode == "SPLITTER":
+                    STATE.dragging_splitter = False
+                elif self._mode == "COMPARE_WIPE":
+                    STATE.dragging_compare = False
                 try:
                     context.window.cursor_modal_restore()
                 except Exception:
@@ -2053,8 +2288,11 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.region.tag_redraw()
             return {"FINISHED"}
         if event.type in {"RIGHTMOUSE", "ESC"}:
-            if self._mode == "SPLITTER":
-                STATE.dragging_splitter = False
+            if self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
+                if self._mode == "SPLITTER":
+                    STATE.dragging_splitter = False
+                elif self._mode == "COMPARE_WIPE":
+                    STATE.dragging_compare = False
                 try:
                     context.window.cursor_modal_restore()
                 except Exception:
@@ -2100,24 +2338,45 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
     action: bpy.props.StringProperty()
 
+    @classmethod
+    def poll(cls, context):
+        return is_ours(context)
+
     def invoke(self, context, event):
-        if not is_ours(context) or not context.region or context.region.type != "WINDOW":
+        if not is_ours(context):
             return {"PASS_THROUGH"}
 
         wm = context.window_manager
         act = self.action
 
-        if act == "UNDO":
-            if STATE.undo_rating(wm=wm):
-                context.region.tag_redraw()
-            return {"FINISHED"}
-
         if act == "PLAY":
+            pair = STATE.get_compare_pair()
             item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-            if item and _item_is_playable(item):
+            playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+            if playable:
                 STATE.preview_playing = not STATE.preview_playing
                 if STATE.preview_playing:
                     _ensure_playback_timer()
+                _tag_redraw_all()
+            return {"FINISHED"}
+
+        if act in {"LEFT", "RIGHT", "UP", "DOWN"}:
+            pair = STATE.get_compare_pair()
+            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+            playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+            if playable:
+                fps = max(1.0, STATE.preview_fps)
+                jump_10s = max(1, int(round(fps * 10.0)))
+                delta = {"LEFT": -1, "RIGHT": 1, "UP": jump_10s, "DOWN": -jump_10s}[act]
+                STATE.step_preview_frames(delta)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+        if not context.region or context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+
+        if act == "UNDO":
+            if STATE.undo_rating(wm=wm):
                 context.region.tag_redraw()
             return {"FINISHED"}
 
@@ -2680,12 +2939,14 @@ def _register_keymaps():
     if not kc:
         return
     km = kc.keymaps.new(name="Node Editor", space_type="NODE_EDITOR")
+    km_frames = kc.keymaps.new(name="Frames", space_type="EMPTY")
 
-    def _add(idname, key, value, ctrl=False, shift=False, **props):
-        kmi = km.keymap_items.new(idname, key, value, ctrl=ctrl, shift=shift)
+    def _add(idname, key, value, ctrl=False, shift=False, head=False, keymap=None, **props):
+        target_km = keymap or km
+        kmi = target_km.keymap_items.new(idname, key, value, ctrl=ctrl, shift=shift, head=head)
         for k, v in props.items():
             setattr(kmi.properties, k, v)
-        _KEYMAP_ITEMS.append((km, kmi))
+        _KEYMAP_ITEMS.append((target_km, kmi))
 
     _add("dumb_mb.hover", "MOUSEMOVE", "ANY")
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS")
@@ -2703,11 +2964,16 @@ def _register_keymaps():
         _add("dumb_mb.key", key_name, "PRESS", action=f"RATE_{digit}")
         _add("dumb_mb.key", f"NUMPAD_{digit}", "PRESS", action=f"RATE_{digit}")
 
-    _add("dumb_mb.key", "LEFT_ARROW", "PRESS", action="LEFT")
-    _add("dumb_mb.key", "RIGHT_ARROW", "PRESS", action="RIGHT")
-    _add("dumb_mb.key", "UP_ARROW", "PRESS", action="UP")
-    _add("dumb_mb.key", "DOWN_ARROW", "PRESS", action="DOWN")
-    _add("dumb_mb.key", "SPACE", "PRESS", action="PLAY")
+    for arrow, act_name in (
+        ("LEFT_ARROW", "LEFT"),
+        ("RIGHT_ARROW", "RIGHT"),
+        ("UP_ARROW", "UP"),
+        ("DOWN_ARROW", "DOWN"),
+    ):
+        _add("dumb_mb.key", arrow, "PRESS", head=True, action=act_name)
+        _add("dumb_mb.key", arrow, "PRESS", head=True, keymap=km_frames, action=act_name)
+    _add("dumb_mb.key", "SPACE", "PRESS", head=True, action="PLAY")
+    _add("dumb_mb.key", "SPACE", "PRESS", head=True, keymap=km_frames, action="PLAY")
     _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
 
 

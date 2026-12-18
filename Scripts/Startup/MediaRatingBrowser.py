@@ -10,6 +10,7 @@ import shutil
 import site
 import subprocess
 import sys
+import tempfile
 import time
 
 import blf
@@ -39,10 +40,17 @@ _SEQ_RE = re.compile(r"^(.*?)([._-]?)(\d+)\.(\w+)$")
 
 MAX_THUMB_TEX = 150
 MAX_SCRUB_TEX = 120
+MAX_PREVIEW_TEX = 64
+MAX_RAM_CACHE_BYTES = 128 * 1024 * 1024
 MAX_CAP_HANDLES = 4
 SCRUB_SLOTS = 20
 THUMB_DECODE_DIM = 360
+COMPARE_PREVIEW_DIM = 960
 PREVIEW_MAX_DIM = 1440
+PREFETCH_RADIUS = 120
+PREFETCH_CHUNK = 4
+PLAY_CACHE_JPEG_QUALITY = 82
+LOCAL_PLAY_CACHE_DIR = os.path.join(tempfile.gettempdir(), "dumb_mb_play_cache")
 PROGRESSIVE_BATCH = 5
 SCRUB_THROTTLE_SEC = 0.03
 
@@ -446,6 +454,7 @@ class VideoDecoder:
 
     def __init__(self):
         self._caps = OrderedDict()   # path -> (cap, frame_count, fps, w, h)
+        self._cap_pos = {}           # path -> next expected frame index
         self._meta = OrderedDict()   # path -> (frame_count, fps, w, h)
 
     @property
@@ -463,6 +472,7 @@ class VideoDecoder:
             except Exception:
                 pass
         self._caps.clear()
+        self._cap_pos.clear()
         self._meta.clear()
 
     def _get_cv2_cap(self, path):
@@ -483,7 +493,8 @@ class VideoDecoder:
         entry = (cap, max(1, fc), fps, w, h)
         self._caps[path] = entry
         while len(self._caps) > MAX_CAP_HANDLES:
-            _, old = self._caps.popitem(last=False)
+            old_path, old = self._caps.popitem(last=False)
+            self._cap_pos.pop(old_path, None)
             try:
                 old[0].release()
             except Exception:
@@ -532,31 +543,49 @@ class VideoDecoder:
                 pass
         return (1, 24.0, 0, 0)
 
-    def decode_frame(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
-        """Decode frame at normalized [0..1] position. Returns (tex, src_w, src_h, img_db_or_None)."""
+    def decode_frame_bgr(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM, frame_idx=None):
+        """Decode video frame via OpenCV into a resized BGR numpy array: (bgr, src_w, src_h) or None."""
+        if _cv2 is None or _np is None:
+            return None
+        norm_pos = _clamp01(norm_pos)
+        entry = self._get_cv2_cap(path)
+        if not entry:
+            return None
+        cap, fc, _fps, src_w, src_h = entry
+        if frame_idx is not None:
+            target_idx = min(max(0, int(frame_idx)), max(0, fc - 1))
+        else:
+            target_idx = min(max(0, int(round(norm_pos * max(0, fc - 1)))), max(0, fc - 1))
+        if self._cap_pos.get(path) != target_idx:
+            cap.set(_cv2.CAP_PROP_POS_FRAMES, target_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            self._cap_pos.pop(path, None)
+            return None
+        self._cap_pos[path] = target_idx + 1
+        fh, fw = frame.shape[:2]
+        src_w = src_w or fw
+        src_h = src_h or fh
+        tw, th = _fit_dims(fw, fh, max_dim)
+        if (tw, th) != (fw, fh):
+            frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
+        return (frame, src_w, src_h)
+
+    def decode_frame(self, path, norm_pos=0.1, max_dim=THUMB_DECODE_DIM, save_cache_path=None, frame_idx=None):
+        """Decode frame at normalized [0..1] position (or exact frame_idx). Returns (tex, src_w, src_h, img_db_or_None)."""
         norm_pos = _clamp01(norm_pos)
 
         # 1. OpenCV
-        if _cv2 is not None and _np is not None:
-            entry = self._get_cv2_cap(path)
-            if entry:
-                cap, fc, _fps, src_w, src_h = entry
-                target_idx = min(max(0, int(round(norm_pos * max(0, fc - 1)))), max(0, fc - 1))
-                cap.set(_cv2.CAP_PROP_POS_FRAMES, target_idx)
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    fh, fw = frame.shape[:2]
-                    src_w = src_w or fw
-                    src_h = src_h or fh
-                    tw, th = _fit_dims(fw, fh, max_dim)
-                    if (tw, th) != (fw, fh):
-                        frame = _cv2.resize(frame, (tw, th), interpolation=_cv2.INTER_AREA)
-                    if save_cache_path:
-                        _save_bgr_to_disk_cache(frame, save_cache_path)
-                    rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
-                    rgba = _np.ascontiguousarray(rgba[::-1])
-                    tex = _make_gpu_texture_from_rgba(rgba, tw, th)
-                    return (tex, src_w, src_h, None)
+        res = self.decode_frame_bgr(path, norm_pos, max_dim=max_dim, frame_idx=frame_idx)
+        if res is not None:
+            frame, src_w, src_h = res
+            fh, fw = frame.shape[:2]
+            if save_cache_path:
+                _save_bgr_to_disk_cache(frame, save_cache_path)
+            rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
+            rgba = _np.ascontiguousarray(rgba[::-1])
+            tex = _make_gpu_texture_from_rgba(rgba, fw, fh)
+            return (tex, src_w, src_h, None)
 
         # 2. FFmpeg pipe
         if _FFMPEG_BIN is not None:
@@ -601,6 +630,19 @@ def _thumb_cache_path(folder, item, suffix="poster", ext=".jpg"):
 def _find_disk_cache(folder, item, suffix="poster"):
     for ext in (".jpg", ".png"):
         p = _thumb_cache_path(folder, item, suffix=suffix, ext=ext)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _play_disk_cache_path(item, frame_idx, max_dim, ext=".jpg"):
+    key = _thumb_cache_key(item)
+    return os.path.join(LOCAL_PLAY_CACHE_DIR, f"{key}_{int(max_dim)}", f"f{int(frame_idx):05d}{ext}")
+
+
+def _find_play_disk_cache(item, frame_idx, max_dim):
+    for ext in (".jpg", ".png"):
+        p = _play_disk_cache_path(item, frame_idx, max_dim, ext=ext)
         if os.path.isfile(p):
             return p
     return None
@@ -708,6 +750,73 @@ def _load_image_tex(path, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
     return _load_blender_image_tex(path)
 
 
+def _encode_bgr_jpeg(frame, quality=PLAY_CACHE_JPEG_QUALITY):
+    if _cv2 is None or frame is None:
+        return None
+    try:
+        if frame.ndim == 2:
+            bgr = _cv2.cvtColor(frame, _cv2.COLOR_GRAY2BGR)
+        elif frame.shape[2] == 4:
+            bgr = _cv2.cvtColor(frame, _cv2.COLOR_BGRA2BGR)
+        else:
+            bgr = frame
+        ok, buf = _cv2.imencode(".jpg", bgr, [_cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+        return buf.tobytes() if ok else None
+    except Exception:
+        return None
+
+
+def _decode_jpeg_bytes_to_tex(jpeg_bytes, src_w=0, src_h=0):
+    if _cv2 is None or _np is None or not jpeg_bytes:
+        return None
+    try:
+        arr = _np.frombuffer(jpeg_bytes, dtype=_np.uint8)
+        frame = _cv2.imdecode(arr, _cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        fh, fw = frame.shape[:2]
+        rgba = _cv2.cvtColor(frame, _cv2.COLOR_BGR2RGBA)
+        rgba = _np.ascontiguousarray(rgba[::-1])
+        tex = _make_gpu_texture_from_rgba(rgba, fw, fh)
+        return (tex, src_w or fw, src_h or fh, None)
+    except Exception:
+        return None
+
+
+class ByteBudgetLRUCache:
+    """Bounded byte-budget LRU cache for compressed JPEG frame bytes in RAM."""
+
+    def __init__(self, max_bytes):
+        self.max_bytes = max(1, int(max_bytes))
+        self.total_bytes = 0
+        self._items = OrderedDict()  # key -> (jpeg_bytes, src_w, src_h)
+
+    def __contains__(self, key):
+        return key in self._items
+
+    def get(self, key):
+        val = self._items.get(key)
+        if val is not None:
+            self._items.move_to_end(key)
+        return val
+
+    def put(self, key, jpeg_bytes, src_w=0, src_h=0):
+        if not jpeg_bytes:
+            return
+        if key in self._items:
+            old = self._items.pop(key)
+            self.total_bytes -= len(old[0])
+        self._items[key] = (jpeg_bytes, int(src_w), int(src_h))
+        self.total_bytes += len(jpeg_bytes)
+        while self.total_bytes > self.max_bytes and self._items:
+            _, evicted = self._items.popitem(last=False)
+            self.total_bytes -= len(evicted[0])
+
+    def clear(self):
+        self._items.clear()
+        self.total_bytes = 0
+
+
 class TextureLRUCache:
     """Bounded OrderedDict LRU cache managing GPUTexture + temporary bpy.data.images lifetime."""
 
@@ -810,10 +919,13 @@ class BrowserState:
         self.decoder = VideoDecoder()
         self.thumb_cache = TextureLRUCache(MAX_THUMB_TEX)
         self.scrub_cache = TextureLRUCache(MAX_SCRUB_TEX)
+        self.preview_cache = TextureLRUCache(MAX_PREVIEW_TEX)
+        self.ram_jpeg_cache = ByteBudgetLRUCache(MAX_RAM_CACHE_BYTES)
         self.pending_thumbs = OrderedDict()  # path -> is_video
         self.failed_paths = set()
         self._loader_timer_active = False
         self._play_timer_active = False
+        self._prefetch_timer_active = False
 
     def get_rating(self, filename):
         return int(self.ratings.get(filename, 1))
@@ -857,6 +969,8 @@ class BrowserState:
         self.scroll_y = 0.0
         self.thumb_cache.clear()
         self.scrub_cache.clear()
+        self.preview_cache.clear()
+        self.ram_jpeg_cache.clear()
         self.decoder.close_all()
         self.clear_preview()
 
@@ -1052,12 +1166,8 @@ class BrowserState:
         self.selected_path = ""
         self.selected_paths.clear()
         self.anchor_path = ""
-        if self.preview_entry and self.preview_entry[3] is not None:
-            _safe_remove_image(self.preview_entry[3])
         self.preview_entry = None
         self.preview_key = None
-        if self.compare_entry and self.compare_entry[3] is not None:
-            _safe_remove_image(self.compare_entry[3])
         self.compare_entry = None
         self.compare_key = None
 
@@ -1080,8 +1190,6 @@ class BrowserState:
     def toggle_compare(self):
         if self.compare_mode:
             self.compare_mode = False
-            if self.compare_entry and self.compare_entry[3] is not None:
-                _safe_remove_image(self.compare_entry[3])
             self.compare_entry = None
             self.compare_key = None
             item = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
@@ -1092,6 +1200,8 @@ class BrowserState:
                 self.preview_frame = min(self.preview_frame, max(0, fc - 1))
                 self.preview_norm_t = (self.preview_frame / (fc - 1)) if fc > 1 else 0.0
                 self.load_preview_texture(item)
+                if _item_is_playable(item):
+                    _ensure_prefetch_timer()
             return True
 
         sel = self.get_selected_items()
@@ -1107,6 +1217,7 @@ class BrowserState:
         self.preview_total_frames = max(fc_a, fc_b)
         self.preview_fps = fps_a if fc_a >= fc_b else fps_b
         self.load_preview_texture(sel[0])
+        _ensure_prefetch_timer()
         return True
 
     def get_selected_items(self):
@@ -1158,8 +1269,6 @@ class BrowserState:
 
         if len(self.selected_paths) != 2 and self.compare_mode:
             self.compare_mode = False
-            if self.compare_entry and self.compare_entry[3] is not None:
-                _safe_remove_image(self.compare_entry[3])
             self.compare_entry = None
             self.compare_key = None
 
@@ -1182,6 +1291,8 @@ class BrowserState:
                 self.preview_total_frames = 1
                 self.preview_fps = 24.0
         self.load_preview_texture(item)
+        if _item_is_playable(item):
+            _ensure_prefetch_timer()
 
     def step_preview_frames(self, delta_frames):
         pair = self.get_compare_pair()
@@ -1195,51 +1306,157 @@ class BrowserState:
         self.preview_frame = new_frame
         self.preview_norm_t = (new_frame / (fc - 1)) if fc > 1 else 0.0
         self.load_preview_texture(item or (pair[0] if pair else None))
+        _ensure_prefetch_timer()
         return True
 
-    def _resolve_entry_at_frame(self, item, frame_idx, cur_key, cur_entry):
+    def _item_clamped_frame(self, item, frame_idx):
+        if item["is_video"]:
+            fc, _, _, _ = self.decoder.get_meta(item["path"])
+            return min(max(0, int(frame_idx)), max(0, fc - 1))
+        if item.get("is_sequence"):
+            frames = item.get("frames") or (item["path"],)
+            return min(max(0, int(frame_idx)), max(0, len(frames) - 1))
+        return 0
+
+    def _cache_frame_compressed(self, item, frame_idx, max_dim=PREVIEW_MAX_DIM):
+        """Cache a playable frame as compressed JPEG in RAM + local SSD without touching VRAM."""
+        if not _item_is_playable(item):
+            return False
         path = item["path"]
+        f = self._item_clamped_frame(item, frame_idx)
+        key = (path, f, max_dim)
+        if key in self.ram_jpeg_cache or key in self.preview_cache._items:
+            return True
+
+        # Tier 2: Local SSD disk cache -> read raw JPEG bytes directly into RAM
+        disk_hit = _find_play_disk_cache(item, f, max_dim)
+        if disk_hit is not None and disk_hit.lower().endswith(".jpg") and _cv2 is not None:
+            try:
+                with open(disk_hit, "rb") as fp:
+                    self.ram_jpeg_cache.put(key, fp.read(), 0, 0)
+                return True
+            except Exception:
+                pass
+
+        # Tier 3: Decode from source -> compress to JPEG in RAM + save to local SSD
+        save_p = _play_disk_cache_path(item, f, max_dim, ".jpg")
+        if _cv2 is not None and _np is not None:
+            bgr = None
+            src_w, src_h = 0, 0
+            if item["is_video"]:
+                fc, _, _, _ = self.decoder.get_meta(path)
+                t = (f / (fc - 1)) if fc > 1 else 0.0
+                res = self.decoder.decode_frame_bgr(path, t, max_dim=max_dim, frame_idx=f)
+                if res is not None:
+                    bgr, src_w, src_h = res
+            else:
+                frames = item.get("frames") or (path,)
+                try:
+                    data = _np.fromfile(frames[f], dtype=_np.uint8)
+                    frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                    if frm is not None:
+                        src_h, src_w = frm.shape[:2]
+                        tw, th = _fit_dims(src_w, src_h, max_dim)
+                        if (tw, th) != (src_w, src_h):
+                            frm = _cv2.resize(frm, (tw, th), interpolation=_cv2.INTER_AREA)
+                        bgr = frm
+                except Exception:
+                    pass
+            if bgr is not None:
+                jpg = _encode_bgr_jpeg(bgr)
+                if jpg is not None:
+                    self.ram_jpeg_cache.put(key, jpg, src_w, src_h)
+                    _atomic_write_bytes(save_p, jpg)
+                    return True
+
+        return False
+
+    def _resolve_entry_at_frame(self, item, frame_idx, cur_key, cur_entry, max_dim=PREVIEW_MAX_DIM):
+        path = item["path"]
+        f = self._item_clamped_frame(item, frame_idx)
+        key = (path, f, max_dim)
+        if cur_key == key and cur_entry is not None:
+            return cur_key, cur_entry
+
+        # Tier 0: Hot GPU/VRAM LRU
+        hit = self.preview_cache.get(key)
+        if hit is not None:
+            return key, hit
+
+        # Tier 1: Compressed JPEG RAM LRU -> fast decode to GPU texture
+        ram_hit = self.ram_jpeg_cache.get(key)
+        if ram_hit is not None:
+            entry = _decode_jpeg_bytes_to_tex(ram_hit[0], ram_hit[1], ram_hit[2])
+            if entry is not None:
+                self.preview_cache.put(key, entry)
+                return key, entry
+
+        # Tier 2: Local SSD disk cache (for playable video/sequence frames)
+        is_play = _item_is_playable(item)
+        if is_play:
+            disk_hit = _find_play_disk_cache(item, f, max_dim)
+            if disk_hit is not None:
+                if disk_hit.lower().endswith(".jpg") and _cv2 is not None:
+                    try:
+                        with open(disk_hit, "rb") as fp:
+                            jpg = fp.read()
+                        self.ram_jpeg_cache.put(key, jpg, 0, 0)
+                        entry = _decode_jpeg_bytes_to_tex(jpg)
+                        if entry is not None:
+                            self.preview_cache.put(key, entry)
+                            return key, entry
+                    except Exception:
+                        pass
+                entry = _load_image_tex(disk_hit, max_dim=max_dim)
+                if entry is not None:
+                    self.preview_cache.put(key, entry)
+                    return key, entry
+
+        # Tier 3: Decode from source (store compressed JPEG in RAM + local SSD for playable items)
+        save_p = _play_disk_cache_path(item, f, max_dim, ".jpg") if is_play else None
+        if is_play and _cv2 is not None and _np is not None:
+            if self._cache_frame_compressed(item, f, max_dim=max_dim):
+                ram_hit = self.ram_jpeg_cache.get(key)
+                if ram_hit is not None:
+                    entry = _decode_jpeg_bytes_to_tex(ram_hit[0], ram_hit[1], ram_hit[2])
+                    if entry is not None:
+                        self.preview_cache.put(key, entry)
+                        return key, entry
+
         if item["is_video"]:
             fc, _, _, _ = self.decoder.get_meta(path)
-            f = min(max(0, int(frame_idx)), max(0, fc - 1))
-            key = (path, f)
-            if cur_key == key and cur_entry is not None:
-                return cur_key, cur_entry
             t = (f / (fc - 1)) if fc > 1 else 0.0
-            entry = self.decoder.decode_frame(path, t, max_dim=PREVIEW_MAX_DIM)
+            entry = self.decoder.decode_frame(
+                path, t, max_dim=max_dim, save_cache_path=save_p, frame_idx=f
+            )
         elif item.get("is_sequence"):
             frames = item.get("frames") or (path,)
-            f = min(max(0, int(frame_idx)), max(0, len(frames) - 1))
-            key = (path, f)
-            if cur_key == key and cur_entry is not None:
-                return cur_key, cur_entry
-            entry = _load_image_tex(frames[f], max_dim=PREVIEW_MAX_DIM)
+            entry = _load_image_tex(frames[f], max_dim=max_dim, save_cache_path=save_p)
         else:
-            key = (path, 0)
-            if cur_key == key and cur_entry is not None:
-                return cur_key, cur_entry
-            entry = _load_image_tex(path, max_dim=PREVIEW_MAX_DIM)
+            entry = _load_image_tex(path, max_dim=max_dim)
 
-        if cur_entry and cur_entry[3] is not None:
-            if not entry or entry[3] is not cur_entry[3]:
-                _safe_remove_image(cur_entry[3])
+        if entry is not None:
+            self.preview_cache.put(key, entry)
         return key, entry
 
     def load_preview_texture(self, item):
         pair = self.get_compare_pair()
         if pair is not None:
             self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
-                pair[0], self.preview_frame, self.preview_key, self.preview_entry
+                pair[0], self.preview_frame, self.preview_key, self.preview_entry,
+                max_dim=COMPARE_PREVIEW_DIM,
             )
             self.compare_key, self.compare_entry = self._resolve_entry_at_frame(
-                pair[1], self.preview_frame, self.compare_key, self.compare_entry
+                pair[1], self.preview_frame, self.compare_key, self.compare_entry,
+                max_dim=COMPARE_PREVIEW_DIM,
             )
             return
 
         if not item:
             return
         self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
-            item, self.preview_frame, self.preview_key, self.preview_entry
+            item, self.preview_frame, self.preview_key, self.preview_entry,
+            max_dim=PREVIEW_MAX_DIM,
         )
 
 
@@ -1352,6 +1569,68 @@ def _playback_tick():
     STATE.load_preview_texture(item)
     _tag_redraw_all()
     return 1.0 / min(30.0, fps)
+
+
+def _iter_prefetch_frames(center, total_frames, radius=PREFETCH_RADIUS, chunk=PREFETCH_CHUNK):
+    """Yield frame indices radiating outward in both directions in ascending sequential chunks."""
+    if total_frames <= 1:
+        return
+    center = max(0, min(total_frames - 1, int(center)))
+    for start in range(1, radius + 1, chunk):
+        # Forward chunk
+        f0 = center + start
+        if f0 < total_frames:
+            f1 = min(total_frames - 1, f0 + chunk - 1)
+            for f in range(f0, f1 + 1):
+                yield f
+        # Backward chunk (ascending order so OpenCV reads sequentially)
+        b1 = center - start
+        if b1 >= 0:
+            b0 = max(0, b1 - chunk + 1)
+            for f in range(b0, b1 + 1):
+                yield f
+
+
+def _ensure_prefetch_timer():
+    if STATE._prefetch_timer_active:
+        return
+    STATE._prefetch_timer_active = True
+    bpy.app.timers.register(_prefetch_tick, first_interval=0.08)
+
+
+def _prefetch_tick():
+    if (
+        STATE.preview_playing
+        or STATE.pending_thumbs
+        or STATE.dragging_splitter
+        or STATE.dragging_compare
+    ):
+        return 0.15
+
+    pair = STATE.get_compare_pair()
+    if pair is not None:
+        targets = [it for it in pair if _item_is_playable(it)]
+        max_dim = COMPARE_PREVIEW_DIM
+    else:
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        targets = [item] if (item and _item_is_playable(item)) else []
+        max_dim = PREVIEW_MAX_DIM
+
+    if not targets or STATE.preview_total_frames <= 1:
+        STATE._prefetch_timer_active = False
+        return None
+
+    for f_idx in _iter_prefetch_frames(STATE.preview_frame, STATE.preview_total_frames):
+        for tgt in targets:
+            f_clamped = STATE._item_clamped_frame(tgt, f_idx)
+            key = (tgt["path"], f_clamped, max_dim)
+            if key not in STATE.ram_jpeg_cache and key not in STATE.preview_cache._items:
+                STATE._cache_frame_compressed(tgt, f_clamped, max_dim=max_dim)
+                _tag_redraw_all()
+                return 0.03
+
+    STATE._prefetch_timer_active = False
+    return None
 
 
 def _format_bytes(num):
@@ -1689,6 +1968,29 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         sx1 = ix1 - 76.0 * u
         if sx1 > sx0 + 20.0 * u:
             ui.rrect(sx0, by0 + 5.0 * u, sx1, by1 - 5.0 * u, THEME["FIELD"], r=3.0 * u, outline=THEME["LINE"])
+            # Live cache bar along bottom of scrub track (RAM JPEG or GPU cache)
+            fc_tot = max(1, STATE.preview_total_frames)
+            cache_dim = COMPARE_PREVIEW_DIM if pair is not None else PREVIEW_MAX_DIM
+            play_targets = (
+                [it for it in pair if _item_is_playable(it)] if pair is not None else [item]
+            )
+            step_f = max(1, fc_tot // 96)
+            bar_w = sx1 - sx0
+            for f_i in range(0, fc_tot, step_f):
+                cached_cnt = 0
+                for tgt in play_targets:
+                    fc_t = STATE._item_clamped_frame(tgt, f_i)
+                    k_t = (tgt["path"], fc_t, cache_dim)
+                    if k_t in STATE.ram_jpeg_cache or k_t in STATE.preview_cache._items:
+                        cached_cnt += 1
+                if cached_cnt > 0:
+                    cx_a = sx0 + (f_i / max(1, fc_tot)) * bar_w
+                    cx_b = min(sx1, sx0 + (min(fc_tot, f_i + step_f) / max(1, fc_tot)) * bar_w + 1.0)
+                    c_col = (
+                        (0.28, 0.80, 0.40, 0.90) if cached_cnt == len(play_targets)
+                        else (0.24, 0.55, 0.65, 0.70)
+                    )
+                    ui.rect(cx_a, by0 + 5.0 * u, cx_b, by0 + 8.0 * u, c_col)
             fill_x = sx0 + STATE.preview_norm_t * (sx1 - sx0)
             ui.rrect(sx0, by0 + 5.0 * u, fill_x, by1 - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
             ui.rect(fill_x - 2.0 * u, by0 + 2.0 * u, fill_x + 2.0 * u, by1 - 2.0 * u, THEME["TEXT_HI"])
@@ -2286,6 +2588,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     pass
                 if context.region:
                     context.region.tag_redraw()
+            if self._mode in ("SCRUB", "IMG_SCRUB"):
+                _ensure_prefetch_timer()
             return {"FINISHED"}
         if event.type in {"RIGHTMOUSE", "ESC"}:
             if self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
@@ -2357,6 +2661,8 @@ class DUMB_MB_OT_key(bpy.types.Operator):
                 STATE.preview_playing = not STATE.preview_playing
                 if STATE.preview_playing:
                     _ensure_playback_timer()
+                else:
+                    _ensure_prefetch_timer()
                 _tag_redraw_all()
             return {"FINISHED"}
 
@@ -2929,6 +3235,8 @@ _KEYMAP_ITEMS = []
 def _on_load_pre(_dummy):
     STATE.thumb_cache.clear()
     STATE.scrub_cache.clear()
+    STATE.preview_cache.clear()
+    STATE.ram_jpeg_cache.clear()
     STATE.clear_preview()
     _cleanup_all_temp_images()
 
@@ -3039,11 +3347,13 @@ def unregister():
     STATE.pending_thumbs.clear()
     STATE.thumb_cache.clear()
     STATE.scrub_cache.clear()
+    STATE.preview_cache.clear()
+    STATE.ram_jpeg_cache.clear()
     STATE.clear_preview()
     STATE.decoder.close_all()
     _cleanup_all_temp_images()
 
-    for timer_fn in (_loader_tick, _playback_tick):
+    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick):
         try:
             if bpy.app.timers.is_registered(timer_fn):
                 bpy.app.timers.unregister(timer_fn)

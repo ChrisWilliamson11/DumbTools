@@ -30,6 +30,7 @@ IMAGE_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga",
     ".tif", ".tiff", ".exr", ".hdr", ".psd", ".jp2", ".cin", ".dpx",
 }
+HDR_EXTS = {".exr", ".hdr"}
 VIDEO_EXTS = {
     ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v",
     ".mpg", ".mpeg", ".wmv", ".flv", ".gif",
@@ -693,7 +694,9 @@ class VideoDecoder:
 
 
 def _thumb_cache_key(item):
-    raw = f"{item['name']}|{item['size']}|{int(item['mtime'])}".encode("utf-8")
+    ext = os.path.splitext(item["name"])[1].lower()
+    tm_tag = "|tm1" if ext in HDR_EXTS else ""
+    raw = f"{item['name']}|{item['size']}|{int(item['mtime'])}{tm_tag}".encode("utf-8")
     return hashlib.md5(raw).hexdigest()[:12]
 
 
@@ -793,10 +796,67 @@ def _load_blender_image_tex(path):
         return None
 
 
+def _tonemap_linear_rgba(rgba_f32):
+    """Fast ACES filmic tonemap + sRGB OETF on a (H, W, 4) float32 linear RGBA array."""
+    out = rgba_f32.copy()
+    rgb = _np.maximum(out[..., :3], 0.0)
+    mapped = (rgb * (2.51 * rgb + 0.03)) / (rgb * (2.43 * rgb + 0.59) + 0.14)
+    mapped = _np.clip(mapped, 0.0, 1.0)
+    srgb = _np.where(
+        mapped <= 0.0031308,
+        mapped * 12.92,
+        1.055 * _np.power(_np.maximum(mapped, 0.0), 1.0 / 2.4) - 0.055,
+    )
+    out[..., :3] = _np.clip(srgb, 0.0, 1.0)
+    out[..., 3] = _np.clip(out[..., 3], 0.0, 1.0)
+    return _np.ascontiguousarray(out, dtype=_np.float32)
+
+
+def _read_hdr_tonemapped_rgba(path, max_dim=THUMB_DECODE_DIM):
+    """Load an EXR/HDR via Blender, downscale, and tonemap to (mapped_rgba_f32, src_w, src_h) or None."""
+    if _np is None:
+        return None
+    img = None
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+        img.name = f"{TEMP_IMG_PREFIX}{os.path.basename(path)}"
+        src_w, src_h = int(img.size[0]), int(img.size[1])
+        if src_w <= 0 or src_h <= 0:
+            return None
+        tw, th = _fit_dims(src_w, src_h, max_dim)
+        if (tw, th) != (src_w, src_h):
+            img.scale(tw, th)
+        arr = _np.empty(tw * th * 4, dtype=_np.float32)
+        img.pixels.foreach_get(arr)
+        mapped = _tonemap_linear_rgba(arr.reshape((th, tw, 4)))
+        return mapped, src_w, src_h
+    except Exception:
+        return None
+    finally:
+        if img is not None:
+            _safe_remove_image(img)
+
+
+def _load_hdr_tonemapped(path, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
+    res = _read_hdr_tonemapped_rgba(path, max_dim=max_dim)
+    if res is None:
+        return _load_blender_image_tex(path)
+    mapped, src_w, src_h = res
+    th, tw = mapped.shape[:2]
+    if save_cache_path and _cv2 is not None:
+        bgr_u8 = (_np.clip(mapped[::-1, :, 2::-1], 0.0, 1.0) * 255.0).astype(_np.uint8)
+        _save_bgr_to_disk_cache(bgr_u8, save_cache_path)
+    buf = gpu.types.Buffer("FLOAT", tw * th * 4, _np.ascontiguousarray(mapped.ravel()))
+    tex = gpu.types.GPUTexture((tw, th), format="RGBA8", data=buf)
+    return (tex, src_w, src_h, None)
+
+
 def _load_image_tex(path, max_dim=THUMB_DECODE_DIM, save_cache_path=None):
-    """Fast image decode (cv2 resize if available, else native Blender)."""
+    """Fast image decode (cv2 resize if available, HDR tonemap for EXR/HDR, else native Blender)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in HDR_EXTS and _np is not None:
+        return _load_hdr_tonemapped(path, max_dim=max_dim, save_cache_path=save_cache_path)
     if _cv2 is not None and _np is not None:
-        ext = os.path.splitext(path)[1].lower()
         if ext not in {".exr", ".hdr", ".cin", ".dpx"}:
             try:
                 data = _np.fromfile(path, dtype=_np.uint8)
@@ -1652,17 +1712,25 @@ class BrowserState:
                     bgr, src_w, src_h = res
             else:
                 frames = item.get("frames") or (path,)
-                try:
-                    data = _np.fromfile(frames[f], dtype=_np.uint8)
-                    frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
-                    if frm is not None:
-                        src_h, src_w = frm.shape[:2]
-                        tw, th = _fit_dims(src_w, src_h, max_dim)
-                        if (tw, th) != (src_w, src_h):
-                            frm = _cv2.resize(frm, (tw, th), interpolation=_cv2.INTER_AREA)
-                        bgr = frm
-                except Exception:
-                    pass
+                f_path = frames[f]
+                f_ext = os.path.splitext(f_path)[1].lower()
+                if f_ext in HDR_EXTS:
+                    res = _read_hdr_tonemapped_rgba(f_path, max_dim=max_dim)
+                    if res is not None:
+                        mapped, src_w, src_h = res
+                        bgr = (_np.clip(mapped[::-1, :, 2::-1], 0.0, 1.0) * 255.0).astype(_np.uint8)
+                else:
+                    try:
+                        data = _np.fromfile(f_path, dtype=_np.uint8)
+                        frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                        if frm is not None:
+                            src_h, src_w = frm.shape[:2]
+                            tw, th = _fit_dims(src_w, src_h, max_dim)
+                            if (tw, th) != (src_w, src_h):
+                                frm = _cv2.resize(frm, (tw, th), interpolation=_cv2.INTER_AREA)
+                            bgr = frm
+                    except Exception:
+                        pass
             if bgr is not None:
                 jpg = _encode_bgr_jpeg(bgr)
                 if jpg is not None:

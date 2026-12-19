@@ -1,6 +1,7 @@
 # Tooltip: Custom Media Rating Browser editor for reviewing, scrubbing, and star-rating images and videos
 
 from collections import OrderedDict
+import gzip
 import hashlib
 import json
 import math
@@ -34,13 +35,34 @@ VIDEO_EXTS = {
     ".mpg", ".mpeg", ".wmv", ".flv", ".gif",
 }
 SIDECAR_NAME = ".media_ratings.json"
+ANNOT_SIDECAR = ".media_annotations.json.gz"
 THUMB_CACHE_DIR = ".media_thumbs"
 TEMP_IMG_PREFIX = ".__mb_"
 _SEQ_RE = re.compile(r"^(.*?)([._-]?)(\d+)\.(\w+)$")
 
+ANNOT_COLORS = [
+    ("Red", [0.96, 0.24, 0.24, 0.95]),
+    ("Yellow", [0.98, 0.82, 0.18, 0.95]),
+    ("Green", [0.24, 0.86, 0.38, 0.95]),
+    ("Cyan", [0.20, 0.80, 0.98, 0.95]),
+    ("White", [0.98, 0.98, 0.98, 0.95]),
+]
+
+
+def _frame_to_timecode(frame_idx, fps=24.0):
+    fps_i = max(1, int(round(fps or 24.0)))
+    f = max(0, int(frame_idx))
+    ff = f % fps_i
+    total_sec = f // fps_i
+    ss = total_sec % 60
+    mm = (total_sec // 60) % 60
+    hh = total_sec // 3600
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
 MAX_THUMB_TEX = 150
 MAX_SCRUB_TEX = 120
 MAX_PREVIEW_TEX = 64
+MAX_RECENT_FOLDERS = 15
 MAX_RAM_CACHE_BYTES = 128 * 1024 * 1024
 MAX_CAP_HANDLES = 4
 SCRUB_SLOTS = 20
@@ -305,6 +327,58 @@ class UI:
             ang = (2.0 * math.pi * i) / segs
             pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
         self.poly(pts, color)
+
+    def ribbon(self, pts, width, color):
+        """Draw a thick polyline using triangle quads + round joints (works on GL & Vulkan)."""
+        if not pts:
+            return
+        hw = max(0.75, width * 0.5)
+        if len(pts) == 1:
+            self.circle(pts[0][0], pts[0][1], hw, color, segs=10)
+            return
+        c = tuple(color)
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            dx, dy = x1 - x0, y1 - y0
+            ln = math.hypot(dx, dy)
+            if ln < 1e-4:
+                continue
+            nx = (-dy / ln) * hw
+            ny = (dx / ln) * hw
+            a = (x0 + nx, y0 + ny)
+            b = (x0 - nx, y0 - ny)
+            d = (x1 - nx, y1 - ny)
+            e = (x1 + nx, y1 + ny)
+            self._tri_pos.extend((a, b, d, a, d, e))
+            self._tri_col.extend((c, c, c, c, c, c))
+        for p in pts:
+            self.circle(p[0], p[1], hw, color, segs=8)
+
+    def arrow(self, p0, p1, width, color):
+        self.ribbon((p0, p1), width, color)
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        ln = math.hypot(dx, dy)
+        if ln < 1e-4:
+            return
+        ux, uy = dx / ln, dy / ln
+        px, py = -uy, ux
+        head_len = max(10.0, width * 3.8)
+        head_w = max(5.5, width * 2.1)
+        tip = p1
+        base_x, base_y = p1[0] - ux * head_len, p1[1] - uy * head_len
+        left = (base_x + px * head_w, base_y + py * head_w)
+        right = (base_x - px * head_w, base_y - py * head_w)
+        self.tri(tip, left, right, color)
+
+    def thick_box(self, x0, y0, x1, y1, width, color):
+        xa, xb = min(x0, x1), max(x0, x1)
+        ya, yb = min(y0, y1), max(y0, y1)
+        t = max(1.0, width)
+        self.rect(xa, ya, xb, ya + t, color)
+        self.rect(xa, yb - t, xb, yb, color)
+        self.rect(xa, ya, xa + t, yb, color)
+        self.rect(xb - t, ya, xb, yb, color)
 
     def star(self, cx, cy, r_outer, color, outline=None):
         """Draw a 5-point star centered at (cx, cy)."""
@@ -927,6 +1001,23 @@ class BrowserState:
         self._play_timer_active = False
         self._prefetch_timer_active = False
 
+        # Vector & text annotations
+        self.annotations = {}
+        self.annot_tool = "SCRUB"  # SCRUB, PEN, ARROW, RECT, TEXT
+        self.annot_color_idx = 0
+        self.annot_width = 3.0
+        self.active_stroke = None
+        self.selected_text_id = ""
+        self.editing_text_id = ""
+        self.edit_cursor = 0
+        self._last_text_click = (0.0, "")
+        self._text_seq = 0
+
+        # Recent & Starred folders
+        self.recent_folders = []
+        self.starred_folders = []
+        self.load_folder_prefs()
+
     def get_rating(self, filename):
         return int(self.ratings.get(filename, 1))
 
@@ -955,6 +1046,214 @@ class BrowserState:
         except Exception as e:
             print(f"[MediaBrowser] Failed to save sidecar: {e}")
 
+    def _folder_prefs_path(self):
+        try:
+            cfg = bpy.utils.user_resource("CONFIG")
+            if cfg:
+                return os.path.join(cfg, "dumb_media_browser_folders.json")
+        except Exception:
+            pass
+        return os.path.join(os.path.expanduser("~"), ".dumb_media_browser_folders.json")
+
+    def _norm_folder_key(self, folder):
+        return os.path.normcase(os.path.normpath(folder or ""))
+
+    def load_folder_prefs(self):
+        self.recent_folders = []
+        self.starred_folders = []
+        p = self._folder_prefs_path()
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.recent_folders = [str(x) for x in data.get("recent", []) if x][:MAX_RECENT_FOLDERS]
+                    self.starred_folders = [str(x) for x in data.get("starred", []) if x]
+            except Exception as e:
+                print(f"[MediaBrowser] Failed to read folder prefs: {e}")
+
+    def save_folder_prefs(self):
+        p = self._folder_prefs_path()
+        payload = {"version": 1, "recent": self.recent_folders, "starred": self.starred_folders}
+        try:
+            raw = json.dumps(payload, indent=2).encode("utf-8")
+            _atomic_write_bytes(p, raw)
+        except Exception as e:
+            print(f"[MediaBrowser] Failed to save folder prefs: {e}")
+
+    def add_recent_folder(self, folder):
+        if not folder or not os.path.isdir(folder):
+            return
+        norm = os.path.normpath(folder)
+        key = self._norm_folder_key(norm)
+        self.recent_folders = [p for p in self.recent_folders if self._norm_folder_key(p) != key]
+        self.recent_folders.insert(0, norm)
+        self.recent_folders = self.recent_folders[:MAX_RECENT_FOLDERS]
+        self.save_folder_prefs()
+
+    def is_folder_starred(self, folder):
+        if not folder:
+            return False
+        key = self._norm_folder_key(folder)
+        return any(self._norm_folder_key(p) == key for p in self.starred_folders)
+
+    def toggle_star_folder(self, folder):
+        if not folder:
+            return False
+        norm = os.path.normpath(folder)
+        key = self._norm_folder_key(norm)
+        if self.is_folder_starred(norm):
+            self.starred_folders = [p for p in self.starred_folders if self._norm_folder_key(p) != key]
+            self.save_folder_prefs()
+            return False
+        self.starred_folders.append(norm)
+        self.save_folder_prefs()
+        return True
+
+    def unstar_folder(self, folder):
+        if not folder:
+            return
+        key = self._norm_folder_key(folder)
+        self.starred_folders = [p for p in self.starred_folders if self._norm_folder_key(p) != key]
+        self.save_folder_prefs()
+
+    def clear_recent_folders(self):
+        self.recent_folders = []
+        self.save_folder_prefs()
+
+    def load_annotations(self, folder):
+        self.annotations = {}
+        annot_path = os.path.join(folder, ANNOT_SIDECAR)
+        if os.path.isfile(annot_path):
+            try:
+                with gzip.open(annot_path, "rb") as f:
+                    data = json.loads(f.read().decode("utf-8"))
+                media = data.get("media", {}) if isinstance(data, dict) else {}
+                if isinstance(media, dict):
+                    self.annotations = media
+            except Exception as e:
+                print(f"[MediaBrowser] Failed to read annotations: {e}")
+
+    def save_annotations(self):
+        if not self.folder or not os.path.isdir(self.folder):
+            return
+        # Prune empty frame entries and empty media entries
+        for mkey in list(self.annotations.keys()):
+            mdata = self.annotations[mkey]
+            frames = mdata.get("frames", {}) if isinstance(mdata, dict) else {}
+            for fkey in list(frames.keys()):
+                fdata = frames[fkey]
+                if not fdata.get("strokes") and not fdata.get("texts"):
+                    frames.pop(fkey, None)
+            if not frames:
+                self.annotations.pop(mkey, None)
+
+        annot_path = os.path.join(self.folder, ANNOT_SIDECAR)
+        if not self.annotations:
+            try:
+                if os.path.isfile(annot_path):
+                    os.remove(annot_path)
+            except Exception:
+                pass
+            return
+        payload = {"version": 1, "media": self.annotations}
+        try:
+            raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            _atomic_write_bytes(annot_path, gzip.compress(raw))
+        except Exception as e:
+            print(f"[MediaBrowser] Failed to save annotations: {e}")
+
+    def get_frame_annot(self, filename, frame_idx, create=False, fps=24.0):
+        fkey = str(int(frame_idx))
+        mdata = self.annotations.get(filename)
+        if mdata is None:
+            if not create:
+                return None
+            mdata = {"fps": float(fps or 24.0), "frames": {}}
+            self.annotations[filename] = mdata
+        frames = mdata.setdefault("frames", {})
+        fdata = frames.get(fkey)
+        if fdata is None and create:
+            use_fps = float(fps or mdata.get("fps") or 24.0)
+            fdata = {
+                "frame": int(frame_idx),
+                "timecode": _frame_to_timecode(frame_idx, use_fps),
+                "strokes": [],
+                "texts": [],
+            }
+            frames[fkey] = fdata
+        return fdata
+
+    def get_annotated_frames(self, filename):
+        mdata = self.annotations.get(filename)
+        if not mdata:
+            return []
+        res = []
+        for fkey, fdata in mdata.get("frames", {}).items():
+            if fdata.get("strokes") or fdata.get("texts"):
+                try:
+                    res.append(int(fkey))
+                except Exception:
+                    pass
+        res.sort()
+        return res
+
+    def add_stroke(self, filename, frame_idx, fps, stroke_dict):
+        fdata = self.get_frame_annot(filename, frame_idx, create=True, fps=fps)
+        fdata["strokes"].append(stroke_dict)
+        self.save_annotations()
+
+    def add_text(self, filename, frame_idx, fps, u, v, text=""):
+        self._text_seq += 1
+        tid = f"t_{int(time.time() * 1000)}_{self._text_seq}"
+        col = list(ANNOT_COLORS[self.annot_color_idx % len(ANNOT_COLORS)][1])
+        obj = {"id": tid, "u": _clamp01(u), "v": _clamp01(v), "text": text, "color": col, "size": 14}
+        fdata = self.get_frame_annot(filename, frame_idx, create=True, fps=fps)
+        fdata["texts"].append(obj)
+        return obj
+
+    def delete_text(self, filename, frame_idx, tid):
+        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        if not fdata:
+            return False
+        before = len(fdata.get("texts", []))
+        fdata["texts"] = [t for t in fdata.get("texts", []) if t.get("id") != tid]
+        if len(fdata["texts"]) != before:
+            if self.selected_text_id == tid:
+                self.selected_text_id = ""
+            if self.editing_text_id == tid:
+                self.editing_text_id = ""
+            self.save_annotations()
+            return True
+        return False
+
+    def clear_frame_annot(self, filename, frame_idx):
+        mdata = self.annotations.get(filename)
+        if not mdata:
+            return False
+        if mdata.get("frames", {}).pop(str(int(frame_idx)), None) is not None:
+            self.selected_text_id = ""
+            self.editing_text_id = ""
+            self.save_annotations()
+            return True
+        return False
+
+    def undo_frame_annot(self, filename, frame_idx):
+        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        if not fdata:
+            return False
+        if fdata.get("texts"):
+            removed = fdata["texts"].pop()
+            if self.selected_text_id == removed.get("id"):
+                self.selected_text_id = ""
+            self.save_annotations()
+            return True
+        if fdata.get("strokes"):
+            fdata["strokes"].pop()
+            self.save_annotations()
+            return True
+        return False
+
     def scan_folder(self, folder):
         folder = bpy.path.abspath(folder or "").strip()
         if folder:
@@ -977,7 +1276,9 @@ class BrowserState:
         if not folder or not os.path.isdir(folder):
             return
 
+        self.add_recent_folder(folder)
         self.load_sidecar(folder)
+        self.load_annotations(folder)
         raw_images = []
         raw_videos = []
         try:
@@ -1671,7 +1972,15 @@ def _draw_header(self, context):
 
     row = layout.row(align=True)
     row.prop(wm, "dumb_mb_folder", text="")
+    cur_dir = STATE.folder or bpy.path.abspath(wm.dumb_mb_folder or "").strip()
+    is_st = STATE.is_folder_starred(cur_dir)
+    row.operator("dumb_mb.toggle_star_folder", text="", icon="SOLO_ON" if is_st else "SOLO_OFF")
     row.operator("dumb_mb.refresh", text="", icon="FILE_REFRESH")
+
+    layout.separator(factor=0.4)
+    row = layout.row(align=True)
+    row.menu("DUMB_MB_MT_starred_folders", text="Starred", icon="SOLO_ON")
+    row.menu("DUMB_MB_MT_recent_folders", text="Recent", icon="RECOVER_LAST")
 
     layout.separator(factor=0.6)
     row = layout.row(align=True)
@@ -1858,9 +2167,11 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
         hov_s = STATE.hover_star if STATE.hover_star_path == path else 0
         _draw_stars(ui, cx0 + 13.0 * u, cy0 + 12.0 * u, star_r, step, rating, hov_s, path)
 
-        # Right-side rating badge
+        # Right-side rating badge (+ annotation dot if any)
         r_txt = f"{rating}★" if rating > 0 else "0★"
         r_col = THEME["STAR_ON"] if rating > 0 else THEME["DANGER"]
+        if STATE.get_annotated_frames(name):
+            ui.circle(cx1 - 27.0 * u, cy0 + 12.0 * u, 3.0 * u, THEME["SEL_YELLOW"], segs=8)
         ui.text(cx1 - 6.0 * u, cy0 + 4.0 * u, cy0 + 20.0 * u, r_txt, r_col, size=10 * u, align="RIGHT")
 
     if need_queue:
@@ -1884,13 +2195,69 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     ix1 = px1 - pad
     pair = STATE.get_compare_pair()
     sel_items = STATE.get_selected_items()
+    annot_enabled = (pair is None)
     playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
     meta_h = 112.0 * u if playable else 82.0 * u
+    annot_bar_h = (24.0 * u + 4.0 * u) if annot_enabled else 0.0
     iy0 = py0 + pad + meta_h
-    iy1 = py1 - pad
+    iy1 = py1 - pad - annot_bar_h
 
-    ui.rrect(ix0, iy0, ix1, iy1, (0.07, 0.07, 0.07, 1.0), r=4.0 * u, outline=THEME["LINE"])
-    if playable:
+    if annot_enabled:
+        ay1 = py1 - pad
+        ay0 = ay1 - 24.0 * u
+        ax = ix0
+        for tool_id, tool_lbl, tw in (
+            ("SCRUB", "Scrub", 44.0 * u),
+            ("PEN", "Pen", 36.0 * u),
+            ("ARROW", "Arrow", 44.0 * u),
+            ("RECT", "Box", 36.0 * u),
+            ("TEXT", "Text", 38.0 * u),
+        ):
+            if ax + tw > ix1:
+                break
+            ui.button(
+                ax, ay0, ax + tw, ay1,
+                tool_lbl, kind="mb_annot_tool",
+                active=(STATE.annot_tool == tool_id),
+                hover=(STATE.hover_kind == f"mb_annot_tool:{tool_id}"),
+                tool=tool_id, size=10,
+            )
+            ax += tw + 3.0 * u
+
+        ax += 6.0 * u
+        sw_sz = 16.0 * u
+        for c_idx, (_cname, c_rgba) in enumerate(ANNOT_COLORS):
+            if ax + sw_sz > ix1 - 92.0 * u:
+                break
+            sy0 = ay0 + 4.0 * u
+            sy1 = sy0 + sw_sz
+            sw_out = THEME["TEXT_HI"] if STATE.annot_color_idx == c_idx else THEME["LINE"]
+            ui.rrect(ax, sy0, ax + sw_sz, sy1, c_rgba, r=3.0 * u, outline=sw_out)
+            ui.hit(ax, sy0, ax + sw_sz, sy1, "mb_annot_color", idx=c_idx)
+            ax += sw_sz + 3.0 * u
+
+        # Right-aligned Undo / Clear on annotation bar
+        arx = ix1
+        clr_w = 42.0 * u
+        if arx - clr_w > ax:
+            ui.button(
+                arx - clr_w, ay0, arx, ay1,
+                "Clear", kind="mb_annot_clear",
+                hover=(STATE.hover_kind == "mb_annot_clear"), size=9,
+            )
+            arx -= clr_w + 4.0 * u
+        und_w = 42.0 * u
+        if arx - und_w > ax:
+            ui.button(
+                arx - und_w, ay0, arx, ay1,
+                "Undo", kind="mb_annot_undo",
+                hover=(STATE.hover_kind == "mb_annot_undo"), size=9,
+            )
+
+    active_col = ANNOT_COLORS[STATE.annot_color_idx % len(ANNOT_COLORS)][1]
+    box_outline = active_col if (annot_enabled and STATE.annot_tool != "SCRUB") else THEME["LINE"]
+    ui.rrect(ix0, iy0, ix1, iy1, (0.07, 0.07, 0.07, 1.0), r=4.0 * u, outline=box_outline)
+    if playable and (not annot_enabled or STATE.annot_tool == "SCRUB"):
         ui.hit(ix0, iy0, ix1, iy1, "mb_preview_image", img_w=max(1.0, ix1 - ix0))
 
     def _fit_box(sw, sh):
@@ -1948,6 +2315,57 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         dx0, dy0, dx1, dy1, _ = _fit_box(src_w, src_h)
         ui.image(tex, dx0, dy0, dx1, dy1)
 
+        if annot_enabled:
+            dw = max(1.0, dx1 - dx0)
+            dh = max(1.0, dy1 - dy0)
+            if STATE.annot_tool != "SCRUB":
+                ui.hit(dx0, dy0, dx1, dy1, "mb_annot_canvas", img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+
+            fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+            strokes = list(fdata.get("strokes", [])) if fdata else []
+            if STATE.active_stroke is not None:
+                strokes.append(STATE.active_stroke)
+
+            for st in strokes:
+                stype = st.get("type", "PEN")
+                scol = st.get("color", active_col)
+                sw = float(st.get("width", 3.0)) * u
+                spts = [(dx0 + p[0] * dw, dy0 + p[1] * dh) for p in st.get("pts", ())]
+                if stype == "PEN" and spts:
+                    ui.ribbon(spts, sw, scol)
+                elif stype == "ARROW" and len(spts) >= 2:
+                    ui.arrow(spts[0], spts[-1], sw, scol)
+                elif stype == "RECT" and len(spts) >= 2:
+                    ui.thick_box(spts[0][0], spts[0][1], spts[-1][0], spts[-1][1], sw, scol)
+
+            texts = fdata.get("texts", []) if fdata else []
+            for tobj in texts:
+                tid = tobj.get("id", "")
+                tx_px = dx0 + float(tobj.get("u", 0.5)) * dw
+                ty_px = dy0 + float(tobj.get("v", 0.5)) * dh
+                tstr = tobj.get("text", "")
+                is_edit = (tid == STATE.editing_text_id)
+                is_tsel = (tid == STATE.selected_text_id) or is_edit
+                if is_edit:
+                    cur_i = max(0, min(len(tstr), STATE.edit_cursor))
+                    disp_str = tstr[:cur_i] + "|" + tstr[cur_i:]
+                else:
+                    disp_str = tstr if tstr else "Type..."
+                tsize = max(10, int(round(float(tobj.get("size", 14)) * u)))
+                blf.size(0, tsize)
+                tw_px, th_px = blf.dimensions(0, disp_str)
+                tw_px = max(tw_px, 28.0 * u)
+                th_px = max(th_px, 14.0 * u)
+                bx0 = tx_px - 6.0 * u
+                by0 = ty_px - th_px * 0.5 - 4.0 * u
+                bx1 = tx_px + tw_px + 6.0 * u
+                by1 = ty_px + th_px * 0.5 + 4.0 * u
+                tcol = tobj.get("color", active_col)
+                tout = THEME["SEL_YELLOW"] if is_tsel else tcol
+                ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
+                ui.text(tx_px, by0, by1, disp_str, tcol, size=tsize, align="LEFT")
+                ui.hit(bx0, by0, bx1, by1, "mb_annot_text", tid=tid, img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+
     # Video / Sequence scrub bar + Play/Pause
     cur_y = iy0 - 8.0 * u
     if playable:
@@ -1995,6 +2413,16 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             ui.rrect(sx0, by0 + 5.0 * u, fill_x, by1 - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
             ui.rect(fill_x - 2.0 * u, by0 + 2.0 * u, fill_x + 2.0 * u, by1 - 2.0 * u, THEME["TEXT_HI"])
             ui.hit(sx0, by0, sx1, by1, "mb_preview_scrub", bar_x0=sx0, bar_x1=sx1)
+
+            # Annotation timeline markers (drawn & hit-tested on top of scrub bar)
+            if annot_enabled:
+                for mf in STATE.get_annotated_frames(item["name"]):
+                    mx_m = sx0 + (mf / max(1, fc_tot - 1)) * bar_w if fc_tot > 1 else (sx0 + sx1) * 0.5
+                    cy_m = by1 + 2.0 * u
+                    r_m = 4.5 * u
+                    pts_m = ((mx_m, cy_m + r_m), (mx_m + r_m, cy_m), (mx_m, cy_m - r_m), (mx_m - r_m, cy_m))
+                    ui.poly(pts_m, THEME["SEL_YELLOW"])
+                    ui.hit(mx_m - 6.0 * u, by0, mx_m + 6.0 * u, cy_m + r_m + 2.0 * u, "mb_annot_marker", frame=mf)
 
         fr_txt = f"{STATE.preview_frame + 1}/{STATE.preview_total_frames}"
         ui.text(ix1, by0, by1, fr_txt, THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
@@ -2105,7 +2533,19 @@ def _draw_callback():
         "CHOOSE FOLDER", kind="mb_choose_folder",
         hover=(STATE.hover_kind == "mb_choose_folder"), size=10,
     )
-    tx += choose_w + 12.0 * u
+    tx += choose_w + 4.0 * u
+
+    star_f_w = 26.0 * u
+    is_f_st = STATE.is_folder_starred(STATE.folder)
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + star_f_w, ty1 - 5.0 * u,
+        "★" if is_f_st else "☆", kind="mb_star_folder",
+        active=is_f_st,
+        hover=(STATE.hover_kind == "mb_star_folder"),
+        text_color=THEME["SEL_YELLOW"] if is_f_st else THEME["TEXT_DIM"],
+        size=12,
+    )
+    tx += star_f_w + 10.0 * u
 
     ui.text(tx, ty0, ty1, "Filter:", THEME["TEXT_DIM"], size=11 * u)
     tx += 42.0 * u
@@ -2272,6 +2712,8 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
             kind, data, rect = hit
             if kind == "mb_filter_star":
                 STATE.hover_kind = f"mb_filter_star:{data['stars']}"
+            elif kind == "mb_annot_tool":
+                STATE.hover_kind = f"mb_annot_tool:{data['tool']}"
             else:
                 STATE.hover_kind = kind
 
@@ -2483,6 +2925,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 bpy.ops.dumb_mb.choose_folder("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
+            if kind == "mb_star_folder":
+                bpy.ops.dumb_mb.toggle_star_folder("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_install_cv2":
                 bpy.ops.dumb_mb.install_opencv("INVOKE_DEFAULT")
                 return {"FINISHED"}
@@ -2541,6 +2987,109 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
+            if kind == "mb_annot_tool":
+                STATE.annot_tool = data["tool"]
+                STATE.editing_text_id = ""
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_color":
+                STATE.annot_color_idx = int(data["idx"])
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_undo":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item and STATE.undo_frame_annot(item["name"], STATE.preview_frame):
+                    context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_clear":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item and STATE.clear_frame_annot(item["name"], STATE.preview_frame):
+                    context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_marker":
+                STATE.preview_playing = False
+                fc = max(1, STATE.preview_total_frames)
+                mf = max(0, min(fc - 1, int(data["frame"])))
+                STATE.preview_frame = mf
+                STATE.preview_norm_t = (mf / (fc - 1)) if fc > 1 else 0.0
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item:
+                    STATE.load_preview_texture(item)
+                _ensure_prefetch_timer()
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_text":
+                tid = data["tid"]
+                STATE.selected_text_id = tid
+                now = time.monotonic()
+                is_dbl = (STATE._last_text_click[1] == tid) and (now - STATE._last_text_click[0] < 0.35)
+                STATE._last_text_click = (now, tid)
+                if is_dbl or STATE.annot_tool == "TEXT":
+                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                    tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == tid), None)
+                    if tobj is not None:
+                        STATE.editing_text_id = tid
+                        STATE.edit_cursor = len(tobj.get("text", ""))
+                        context.region.tag_redraw()
+                        bpy.ops.dumb_mb.type_text("INVOKE_DEFAULT")
+                    return {"FINISHED"}
+                self._mode = "DRAG_TEXT"
+                self._drag_tid = tid
+                self._img_x0 = float(data["img_x0"])
+                self._img_y0 = float(data["img_y0"])
+                self._img_w = max(1.0, float(data["img_w"]))
+                self._img_h = max(1.0, float(data["img_h"]))
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == tid), None)
+                self._text_off_u = float(tobj["u"]) - (mx - self._img_x0) / self._img_w if tobj else 0.0
+                self._text_off_v = float(tobj["v"]) - (my - self._img_y0) / self._img_h if tobj else 0.0
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+            if kind == "mb_annot_canvas":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if not item:
+                    return {"FINISHED"}
+                STATE.preview_playing = False
+                ix0_c = float(data["img_x0"])
+                iy0_c = float(data["img_y0"])
+                iw_c = max(1.0, float(data["img_w"]))
+                ih_c = max(1.0, float(data["img_h"]))
+                u_pt = _clamp01((mx - ix0_c) / iw_c)
+                v_pt = _clamp01((my - iy0_c) / ih_c)
+                if STATE.annot_tool == "TEXT":
+                    tobj = STATE.add_text(item["name"], STATE.preview_frame, STATE.preview_fps, u_pt, v_pt, text="")
+                    STATE.selected_text_id = tobj["id"]
+                    STATE.editing_text_id = tobj["id"]
+                    STATE.edit_cursor = 0
+                    context.region.tag_redraw()
+                    bpy.ops.dumb_mb.type_text("INVOKE_DEFAULT")
+                    return {"FINISHED"}
+                if STATE.annot_tool in ("PEN", "ARROW", "RECT"):
+                    col = list(ANNOT_COLORS[STATE.annot_color_idx % len(ANNOT_COLORS)][1])
+                    STATE.active_stroke = {
+                        "type": STATE.annot_tool,
+                        "color": col,
+                        "width": STATE.annot_width,
+                        "pts": [[u_pt, v_pt]],
+                    }
+                    self._mode = "DRAW_STROKE"
+                    self._img_x0 = ix0_c
+                    self._img_y0 = iy0_c
+                    self._img_w = iw_c
+                    self._img_h = ih_c
+                    context.region.tag_redraw()
+                    context.window_manager.modal_handler_add(self)
+                    return {"RUNNING_MODAL"}
+
         return {"PASS_THROUGH"}
 
     def _update_scrub(self, mx):
@@ -2575,9 +3124,47 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     STATE.load_preview_texture(item)
                 if context.region:
                     context.region.tag_redraw()
+            elif self._mode == "DRAW_STROKE" and STATE.active_stroke is not None:
+                my = float(event.mouse_region_y)
+                u_pt = _clamp01((mx - self._img_x0) / self._img_w)
+                v_pt = _clamp01((my - self._img_y0) / self._img_h)
+                pts = STATE.active_stroke["pts"]
+                if STATE.annot_tool == "PEN":
+                    if not pts or math.hypot(u_pt - pts[-1][0], v_pt - pts[-1][1]) > 0.003:
+                        pts.append([u_pt, v_pt])
+                else:
+                    if len(pts) < 2:
+                        pts.append([u_pt, v_pt])
+                    else:
+                        pts[1] = [u_pt, v_pt]
+                if context.region:
+                    context.region.tag_redraw()
+            elif self._mode == "DRAG_TEXT":
+                my = float(event.mouse_region_y)
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == self._drag_tid), None)
+                if tobj is not None:
+                    tobj["u"] = max(0.02, min(0.98, (mx - self._img_x0) / self._img_w + self._text_off_u))
+                    tobj["v"] = max(0.02, min(0.98, (my - self._img_y0) / self._img_h + self._text_off_v))
+                if context.region:
+                    context.region.tag_redraw()
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
-            if self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
+            if self._mode == "DRAW_STROKE":
+                st = STATE.active_stroke
+                STATE.active_stroke = None
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if st is not None and item is not None:
+                    if st["type"] == "PEN" or len(st["pts"]) >= 2:
+                        STATE.add_stroke(item["name"], STATE.preview_frame, STATE.preview_fps, st)
+                if context.region:
+                    context.region.tag_redraw()
+            elif self._mode == "DRAG_TEXT":
+                STATE.save_annotations()
+                if context.region:
+                    context.region.tag_redraw()
+            elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
                 elif self._mode == "COMPARE_WIPE":
@@ -2592,7 +3179,11 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _ensure_prefetch_timer()
             return {"FINISHED"}
         if event.type in {"RIGHTMOUSE", "ESC"}:
-            if self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
+            if self._mode == "DRAW_STROKE":
+                STATE.active_stroke = None
+                if context.region:
+                    context.region.tag_redraw()
+            elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
                 elif self._mode == "COMPARE_WIPE":
@@ -2652,6 +3243,38 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         wm = context.window_manager
         act = self.action
+
+        if act in {"PREV_MARKER", "NEXT_MARKER"}:
+            if STATE.get_compare_pair() is not None:
+                return {"FINISHED"}
+            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+            if not item:
+                return {"FINISHED"}
+            markers = STATE.get_annotated_frames(item["name"])
+            if not markers:
+                return {"FINISHED"}
+            cur = STATE.preview_frame
+            if act == "NEXT_MARKER":
+                nxt = next((m for m in markers if m > cur), markers[0])
+            else:
+                nxt = next((m for m in reversed(markers) if m < cur), markers[-1])
+            STATE.preview_playing = False
+            fc = max(1, STATE.preview_total_frames)
+            nxt = max(0, min(fc - 1, nxt))
+            STATE.preview_frame = nxt
+            STATE.preview_norm_t = (nxt / (fc - 1)) if fc > 1 else 0.0
+            STATE.load_preview_texture(item)
+            _ensure_prefetch_timer()
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+        if act == "DEL_TEXT":
+            if STATE.selected_text_id and not STATE.editing_text_id:
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item and STATE.delete_text(item["name"], STATE.preview_frame, STATE.selected_text_id):
+                    _tag_redraw_all()
+                    return {"FINISHED"}
+            return {"PASS_THROUGH"}
 
         if act == "PLAY":
             pair = STATE.get_compare_pair()
@@ -2729,6 +3352,96 @@ class DUMB_MB_OT_key(bpy.types.Operator):
             return {"FINISHED"}
 
         return {"PASS_THROUGH"}
+
+
+class DUMB_MB_OT_type_text(bpy.types.Operator):
+    bl_idname = "dumb_mb.type_text"
+    bl_label = "Edit Annotation Text"
+    bl_options = {"INTERNAL"}
+
+    _orig_text = ""
+
+    def _get_target(self):
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        if not item or not STATE.editing_text_id:
+            return None, None
+        fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+        if not fdata:
+            return item, None
+        tobj = next((t for t in fdata.get("texts", []) if t.get("id") == STATE.editing_text_id), None)
+        return item, tobj
+
+    def invoke(self, context, event):
+        _item, tobj = self._get_target()
+        if tobj is None:
+            STATE.editing_text_id = ""
+            return {"CANCELLED"}
+        self._orig_text = tobj.get("text", "")
+        STATE.edit_cursor = len(self._orig_text)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        item, tobj = self._get_target()
+        if tobj is None:
+            STATE.editing_text_id = ""
+            return {"CANCELLED"}
+
+        if event.type in {"LEFTMOUSE", "RIGHTMOUSE"} and event.value == "PRESS":
+            if not tobj["text"].strip():
+                STATE.delete_text(item["name"], STATE.preview_frame, tobj["id"])
+            else:
+                STATE.save_annotations()
+            STATE.editing_text_id = ""
+            _tag_redraw_all()
+            return {"PASS_THROUGH"}
+
+        if event.value != "PRESS":
+            return {"RUNNING_MODAL"}
+
+        txt = tobj.get("text", "")
+        cur = max(0, min(len(txt), STATE.edit_cursor))
+
+        if event.type in {"RET", "NUMPAD_ENTER"}:
+            if not txt.strip():
+                STATE.delete_text(item["name"], STATE.preview_frame, tobj["id"])
+            else:
+                STATE.save_annotations()
+            STATE.editing_text_id = ""
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+        if event.type == "ESC":
+            if not self._orig_text.strip():
+                STATE.delete_text(item["name"], STATE.preview_frame, tobj["id"])
+            else:
+                tobj["text"] = self._orig_text
+                STATE.save_annotations()
+            STATE.editing_text_id = ""
+            _tag_redraw_all()
+            return {"CANCELLED"}
+
+        if event.type == "BACK_SPACE":
+            if cur > 0:
+                tobj["text"] = txt[:cur - 1] + txt[cur:]
+                STATE.edit_cursor = cur - 1
+        elif event.type == "DEL":
+            if cur < len(txt):
+                tobj["text"] = txt[:cur] + txt[cur + 1:]
+        elif event.type == "LEFT_ARROW":
+            STATE.edit_cursor = max(0, cur - 1)
+        elif event.type == "RIGHT_ARROW":
+            STATE.edit_cursor = min(len(txt), cur + 1)
+        elif event.type == "HOME":
+            STATE.edit_cursor = 0
+        elif event.type == "END":
+            STATE.edit_cursor = len(txt)
+        elif event.unicode and not event.ctrl and not event.alt and ord(event.unicode) >= 32:
+            tobj["text"] = txt[:cur] + event.unicode + txt[cur:]
+            STATE.edit_cursor = cur + len(event.unicode)
+
+        _tag_redraw_all()
+        return {"RUNNING_MODAL"}
 
 
 class DUMB_MB_OT_choose_folder(bpy.types.Operator):
@@ -3201,6 +3914,113 @@ class DUMB_MB_OT_install_opencv(bpy.types.Operator):
             return {"CANCELLED"}
 
 
+def _short_folder_label(path):
+    norm = os.path.normpath(path)
+    parent = os.path.basename(os.path.dirname(norm))
+    name = os.path.basename(norm) or norm
+    return f"{parent}/{name}" if parent else name
+
+
+class DUMB_MB_OT_open_folder(bpy.types.Operator):
+    bl_idname = "dumb_mb.open_folder"
+    bl_label = "Open Folder"
+    bl_description = "Browse this folder in the Media Rating Browser"
+
+    folder: bpy.props.StringProperty(subtype="DIR_PATH")
+
+    def execute(self, context):
+        if self.folder:
+            context.window_manager.dumb_mb_folder = self.folder
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_toggle_star_folder(bpy.types.Operator):
+    bl_idname = "dumb_mb.toggle_star_folder"
+    bl_label = "Star / Unstar Folder"
+    bl_description = "Bookmark or remove a folder from Starred Folders"
+
+    folder: bpy.props.StringProperty(default="")
+    unstar_only: bpy.props.BoolProperty(default=False)
+
+    def execute(self, context):
+        target = self.folder or STATE.folder or bpy.path.abspath(context.window_manager.dumb_mb_folder or "").strip()
+        if not target:
+            self.report({"WARNING"}, "No folder selected")
+            return {"CANCELLED"}
+        if self.unstar_only:
+            STATE.unstar_folder(target)
+            self.report({"INFO"}, f"Unstarred: {os.path.basename(os.path.normpath(target))}")
+        else:
+            starred = STATE.toggle_star_folder(target)
+            msg = "Starred" if starred else "Unstarred"
+            self.report({"INFO"}, f"{msg}: {os.path.basename(os.path.normpath(target))}")
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_clear_recent(bpy.types.Operator):
+    bl_idname = "dumb_mb.clear_recent"
+    bl_label = "Clear Recent Folders"
+    bl_description = "Clear the recent folders list"
+
+    def execute(self, context):
+        STATE.clear_recent_folders()
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+class DUMB_MB_MT_recent_folders(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_recent_folders"
+    bl_label = "Recent Folders"
+
+    def draw(self, context):
+        layout = self.layout
+        if not STATE.recent_folders:
+            layout.label(text="No recent folders", icon="INFO")
+            return
+        for p in STATE.recent_folders:
+            op = layout.operator("dumb_mb.open_folder", text=_short_folder_label(p), icon="FILE_FOLDER")
+            op.folder = p
+        layout.separator()
+        layout.operator("dumb_mb.clear_recent", text="Clear Recent", icon="TRASH")
+
+
+class DUMB_MB_MT_unstar_folders(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_unstar_folders"
+    bl_label = "Unstar Folder"
+
+    def draw(self, context):
+        layout = self.layout
+        for p in STATE.starred_folders:
+            op = layout.operator("dumb_mb.toggle_star_folder", text=_short_folder_label(p), icon="X")
+            op.folder = p
+            op.unstar_only = True
+
+
+class DUMB_MB_MT_starred_folders(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_starred_folders"
+    bl_label = "Starred Folders"
+
+    def draw(self, context):
+        layout = self.layout
+        cur = STATE.folder or bpy.path.abspath(context.window_manager.dumb_mb_folder or "").strip()
+        if cur:
+            is_st = STATE.is_folder_starred(cur)
+            lbl = "Unstar Current Folder" if is_st else "Star Current Folder"
+            op = layout.operator("dumb_mb.toggle_star_folder", text=lbl, icon="SOLO_ON" if not is_st else "X")
+            op.folder = cur
+            op.unstar_only = False
+            layout.separator()
+        if not STATE.starred_folders:
+            layout.label(text="No starred folders", icon="INFO")
+            return
+        for p in STATE.starred_folders:
+            op = layout.operator("dumb_mb.open_folder", text=_short_folder_label(p), icon="SOLO_ON")
+            op.folder = p
+        layout.separator()
+        layout.menu("DUMB_MB_MT_unstar_folders", text="Unstar Folder...", icon="X")
+
+
 class DUMB_MediaBrowserTree(bpy.types.NodeTree):
     bl_idname = TREE_ID
     bl_label = "Media Rating Browser"
@@ -3217,7 +4037,14 @@ _CLASSES = (
     DUMB_MB_OT_click,
     DUMB_MB_OT_wheel,
     DUMB_MB_OT_key,
+    DUMB_MB_OT_type_text,
     DUMB_MB_OT_choose_folder,
+    DUMB_MB_OT_open_folder,
+    DUMB_MB_OT_toggle_star_folder,
+    DUMB_MB_OT_clear_recent,
+    DUMB_MB_MT_recent_folders,
+    DUMB_MB_MT_unstar_folders,
+    DUMB_MB_MT_starred_folders,
     DUMB_MB_OT_copy_selects,
     DUMB_MB_OT_delete_selected,
     DUMB_MB_OT_open_selected,
@@ -3282,6 +4109,12 @@ def _register_keymaps():
         _add("dumb_mb.key", arrow, "PRESS", head=True, keymap=km_frames, action=act_name)
     _add("dumb_mb.key", "SPACE", "PRESS", head=True, action="PLAY")
     _add("dumb_mb.key", "SPACE", "PRESS", head=True, keymap=km_frames, action="PLAY")
+    _add("dumb_mb.key", "COMMA", "PRESS", head=True, action="PREV_MARKER")
+    _add("dumb_mb.key", "COMMA", "PRESS", head=True, keymap=km_frames, action="PREV_MARKER")
+    _add("dumb_mb.key", "PERIOD", "PRESS", head=True, action="NEXT_MARKER")
+    _add("dumb_mb.key", "PERIOD", "PRESS", head=True, keymap=km_frames, action="NEXT_MARKER")
+    _add("dumb_mb.key", "DEL", "PRESS", action="DEL_TEXT")
+    _add("dumb_mb.key", "BACK_SPACE", "PRESS", action="DEL_TEXT")
     _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
 
 

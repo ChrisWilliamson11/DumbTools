@@ -3720,7 +3720,15 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     else:
         playable = _item_is_playable(item)
     meta_h = 112.0 * u if playable else 82.0 * u
-    top_bar_h = 24.0 * u + 4.0 * u
+    sel_stamp_obj = None
+    if annot_enabled and STATE.selected_annot_ids:
+        _fdata_hdr = STATE.get_frame_annot(active_item["name"], active_frame, create=False)
+        if _fdata_hdr:
+            for _stmp_h in _fdata_hdr.get("stamps", ()):
+                if ("stamp", _stmp_h.get("id", "")) in STATE.selected_annot_ids:
+                    sel_stamp_obj = _stmp_h
+                    break
+    top_bar_h = (24.0 + 4.0 + (26.0 if sel_stamp_obj is not None else 0.0)) * u
     iy0 = py0 + pad + meta_h
     iy1 = py1 - pad - top_bar_h
 
@@ -3856,6 +3864,53 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     else:
         if arx - 8.0 * u > ix0:
             ui.text(ix0, ay0, ay1, "Compare (A | B)", THEME["TEXT_DIM"], size=10 * u, x1=arx - 6.0 * u, align="LEFT")
+
+    if sel_stamp_obj is not None:
+        sy1 = ay0 - 3.0 * u
+        sy0 = sy1 - 22.0 * u
+        ui.rrect(ix0, sy0, ix1, sy1, THEME["BG_DARK"], r=3.0 * u, outline=THEME["SEL_YELLOW"])
+        sbx = ix0 + 6.0 * u
+        s_lbl = f"Stamp: {os.path.basename(sel_stamp_obj.get('path', ''))}"
+        lbl_w = min(110.0 * u, max(54.0 * u, len(s_lbl) * 5.2 * u))
+        ui.text(sbx, sy0, sy1, s_lbl, THEME["SEL_YELLOW"], size=9 * u, x1=sbx + lbl_w, align="LEFT")
+        sbx += lbl_w + 6.0 * u
+
+        s_del_w = 46.0 * u
+        srx = ix1 - 4.0 * u
+        if srx - s_del_w > sbx:
+            ui.button(
+                srx - s_del_w, sy0 + 2.0 * u, srx, sy1 - 2.0 * u,
+                "Delete", kind="mb_annot_del",
+                color=THEME["DANGER"] if STATE.hover_kind == "mb_annot_del" else THEME["BTN"],
+                hover=(STATE.hover_kind == "mb_annot_del"), size=9,
+            )
+            srx -= s_del_w + 4.0 * u
+
+        ed_w = 108.0 * u
+        if sbx + ed_w <= srx:
+            ui.button(
+                sbx, sy0 + 2.0 * u, sbx + ed_w, sy1 - 2.0 * u,
+                "Edit Fields / Opacity", kind="mb_annot_edit_stamp",
+                hover=(STATE.hover_kind == "mb_annot_edit_stamp"), size=9,
+            )
+            sbx += ed_w + 4.0 * u
+
+        for p_id, p_sc, p_lbl, p_w in (
+            ("TL", 0.14, "Small TL", 54.0 * u),
+            ("TR", 0.14, "Small TR", 54.0 * u),
+            ("BL", 0.14, "Small BL", 54.0 * u),
+            ("BR", 0.14, "Small BR", 54.0 * u),
+            ("C", 0.24, "Med C", 46.0 * u),
+        ):
+            if sbx + p_w > srx:
+                break
+            ui.button(
+                sbx, sy0 + 2.0 * u, sbx + p_w, sy1 - 2.0 * u,
+                p_lbl, kind="mb_annot_stamp_preset",
+                hover=(STATE.hover_kind == "mb_annot_stamp_preset"),
+                pos_id=p_id, scale=p_sc, size=9,
+            )
+            sbx += p_w + 2.0 * u
 
     active_col = list(STATE.annot_color)
     box_outline = active_col if (annot_enabled and STATE.annot_tool != "SCRUB") else THEME["LINE"]
@@ -5165,6 +5220,15 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     return {"FINISHED"}
                 if not STATE.selected_annot_ids:
                     return {"FINISHED"}
+                if len(STATE.selected_annot_ids) == 1:
+                    only_k = next(iter(STATE.selected_annot_ids))
+                    if only_k[0] == "stamp":
+                        now = time.monotonic()
+                        is_dbl = (STATE._last_text_click[1] == only_k[1]) and (now - STATE._last_text_click[0] < 0.35)
+                        STATE._last_text_click = (now, only_k[1])
+                        if is_dbl:
+                            bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+                            return {"FINISHED"}
                 STATE.preview_playing = False
                 self._mode = "XFORM_MOVE"
                 self._drag_start_x = mx
@@ -5181,6 +5245,18 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_annot_stamp_add":
                 bpy.ops.dumb_mb.add_stamp("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_edit_stamp":
+                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_stamp_preset":
+                bpy.ops.dumb_mb.stamp_preset_pos(
+                    "EXEC_DEFAULT",
+                    pos_id=data["pos_id"],
+                    scale=float(data["scale"]),
+                )
                 return {"FINISHED"}
 
             if kind == "mb_annot_recent_stamps":
@@ -7070,10 +7146,6 @@ def _draw_recent_stamps_menu(self, context):
         row = layout.row()
         row.enabled = False
         row.label(text="No recent stamps")
-    _item, _fdata, stmp = _get_active_stamp_ref()
-    if stmp is not None:
-        layout.separator()
-        layout.operator("dumb_mb.edit_stamp", text="Edit Selected Stamp...", icon="GREASEPENCIL")
 
 
 class DUMB_MB_OT_add_recent_stamp(bpy.types.Operator):

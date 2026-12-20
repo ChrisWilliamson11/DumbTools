@@ -1146,13 +1146,13 @@ class UI:
         if outline:
             self.line(pts, outline, closed=True)
 
-    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0)):
+    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0):
         if tex is not None and x1 > x0 and y1 > y0:
-            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv))
+            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv, float(alpha)))
 
-    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0)):
+    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0):
         if tex is not None:
-            self._images.append((tex, (p0, p1, p2, p3), uv))
+            self._images.append((tex, (p0, p1, p2, p3), uv, float(alpha)))
 
     def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False):
         if not txt:
@@ -1197,19 +1197,34 @@ class UI:
 
         if self._images:
             img_shader = gpu.shader.from_builtin("IMAGE")
-            for tex, quad_pts, uv in self._images:
+            col_shader = None
+            for img_rec in self._images:
+                if len(img_rec) >= 4:
+                    tex, quad_pts, uv, alpha = img_rec
+                else:
+                    tex, quad_pts, uv = img_rec
+                    alpha = 1.0
                 u0, v0, u1, v1 = uv
                 try:
+                    use_col = (alpha < 0.999)
+                    if use_col:
+                        if col_shader is None:
+                            col_shader = gpu.shader.from_builtin("IMAGE_COLOR")
+                        sh = col_shader
+                    else:
+                        sh = img_shader
                     batch = batch_for_shader(
-                        img_shader, "TRI_FAN",
+                        sh, "TRI_FAN",
                         {
                             "pos": quad_pts,
                             "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
                         },
                     )
-                    img_shader.bind()
-                    img_shader.uniform_sampler("image", tex)
-                    batch.draw(img_shader)
+                    sh.bind()
+                    sh.uniform_sampler("image", tex)
+                    if use_col:
+                        sh.uniform_float("color", (1.0, 1.0, 1.0, max(0.0, min(1.0, float(alpha)))))
+                    batch.draw(sh)
                 except Exception:
                     pass
             self._images.clear()
@@ -1863,9 +1878,10 @@ class BrowserState:
         self._stamp_seq = 0
         self.stamp_asset_cache = {}
 
-        # Recent & Starred folders
+        # Recent & Starred folders / stamps
         self.recent_folders = []
         self.starred_folders = []
+        self.recent_stamps = []
         self.load_folder_prefs()
 
     def get_rating(self, filename):
@@ -1941,6 +1957,7 @@ class BrowserState:
     def load_folder_prefs(self):
         self.recent_folders = []
         self.starred_folders = []
+        self.recent_stamps = []
         p = self._folder_prefs_path()
         if os.path.isfile(p):
             try:
@@ -1949,17 +1966,33 @@ class BrowserState:
                 if isinstance(data, dict):
                     self.recent_folders = [str(x) for x in data.get("recent", []) if x][:MAX_RECENT_FOLDERS]
                     self.starred_folders = [str(x) for x in data.get("starred", []) if x]
+                    self.recent_stamps = [str(x) for x in data.get("recent_stamps", []) if x][:12]
             except Exception as e:
                 print(f"[MediaBrowser] Failed to read folder prefs: {e}")
 
     def save_folder_prefs(self):
         p = self._folder_prefs_path()
-        payload = {"version": 1, "recent": self.recent_folders, "starred": self.starred_folders}
+        payload = {
+            "version": 1,
+            "recent": self.recent_folders,
+            "starred": self.starred_folders,
+            "recent_stamps": self.recent_stamps,
+        }
         try:
             raw = json.dumps(payload, indent=2).encode("utf-8")
             _atomic_write_bytes(p, raw)
         except Exception as e:
             print(f"[MediaBrowser] Failed to save folder prefs: {e}")
+
+    def add_recent_stamp(self, stamp_path):
+        if not stamp_path:
+            return
+        norm = os.path.normpath(stamp_path)
+        key = self._norm_folder_key(norm)
+        self.recent_stamps = [p for p in self.recent_stamps if self._norm_folder_key(p) != key]
+        self.recent_stamps.insert(0, norm)
+        self.recent_stamps = self.recent_stamps[:12]
+        self.save_folder_prefs()
 
     def add_recent_folder(self, folder):
         if not folder or not os.path.isdir(folder):
@@ -2300,6 +2333,7 @@ class BrowserState:
                 "v": v,
                 "scale": float(scale),
                 "rot": 0.0,
+                "opacity": 1.0,
                 "aspect": aspect,
                 "fields": [dict(f) for f in base_fields],
             }
@@ -2309,6 +2343,7 @@ class BrowserState:
             fdata.setdefault("stamps", []).append(st_dict)
             if it["path"] == self.selected_path or active_id is None:
                 active_id = st_id
+        self.add_recent_stamp(norm_p)
         self.save_annotations()
         return active_id, group_id
 
@@ -2338,6 +2373,7 @@ class BrowserState:
                         stmp["v"] = float(src_stamp.get("v", 0.5))
                         stmp["scale"] = float(src_stamp.get("scale", 0.14))
                         stmp["rot"] = float(src_stamp.get("rot", 0.0))
+                        stmp["opacity"] = float(src_stamp.get("opacity", 1.0))
                         if sync_fields:
                             if skip_set:
                                 dst_fields = stmp.get("fields", [])
@@ -3690,7 +3726,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     ay0 = ay1 - 24.0 * u
     arx = ix1
     sc_lbl = "Fit ▾" if STATE.view_zoom <= 0.0 else f"{int(round(STATE.view_zoom * 100))}% ▾"
-    sc_w = 56.0 * u
+    sc_w = 46.0 * u
     if arx - sc_w > ix0:
         ui.button(
             arx - sc_w, ay0, arx, ay1,
@@ -3698,17 +3734,17 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             active=(STATE.view_zoom > 0.0),
             hover=(STATE.hover_kind == "mb_pick_scale"), size=9,
         )
-        arx -= sc_w + 3.0 * u
+        arx -= sc_w + 2.0 * u
 
     if annot_enabled:
         ax = ix0
         for tool_id, tool_lbl, tw in (
-            ("SCRUB", "Scrub", 38.0 * u),
-            ("SELECT", "Select", 40.0 * u),
-            ("PEN", "Pen", 30.0 * u),
-            ("ARROW", "Arrow", 38.0 * u),
-            ("RECT", "Box", 30.0 * u),
-            ("TEXT", "Text", 32.0 * u),
+            ("SCRUB", "Scrub", 34.0 * u),
+            ("SELECT", "Select", 36.0 * u),
+            ("PEN", "Pen", 26.0 * u),
+            ("ARROW", "Arrow", 34.0 * u),
+            ("RECT", "Box", 26.0 * u),
+            ("TEXT", "Text", 28.0 * u),
         ):
             if ax + tw > arx - 4.0 * u:
                 break
@@ -3717,26 +3753,44 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 tool_lbl, kind="mb_annot_tool",
                 active=(STATE.annot_tool == tool_id),
                 hover=(STATE.hover_kind == f"mb_annot_tool:{tool_id}"),
-                tool=tool_id, size=10,
+                tool=tool_id, size=9,
             )
             ax += tw + 2.0 * u
 
-        ax += 3.0 * u
-        sw_sz = 13.0 * u
+        st_btn_w = 38.0 * u
+        if ax + st_btn_w <= arx - 4.0 * u:
+            ui.button(
+                ax, ay0, ax + st_btn_w, ay1,
+                "Stamp", kind="mb_annot_stamp_add",
+                hover=(STATE.hover_kind == "mb_annot_stamp_add"),
+                size=9,
+            )
+            ax += st_btn_w + 1.0 * u
+        rec_st_w = 16.0 * u
+        if ax + rec_st_w <= arx - 4.0 * u:
+            ui.button(
+                ax, ay0, ax + rec_st_w, ay1,
+                "▾", kind="mb_annot_recent_stamps",
+                hover=(STATE.hover_kind == "mb_annot_recent_stamps"),
+                size=9,
+            )
+            ax += rec_st_w + 3.0 * u
+
+        sw_sz = 11.0 * u
         for c_idx, (_cname, c_rgba) in enumerate(ANNOT_COLORS):
-            if ax + sw_sz > arx - 246.0 * u:
+            if ax + sw_sz > arx - 196.0 * u:
                 break
-            sy0 = ay0 + 5.5 * u
+            sy0 = ay0 + 6.5 * u
             sy1 = sy0 + sw_sz
             sw_out = THEME["SEL_YELLOW"] if STATE.annot_color_idx == c_idx else THEME["LINE"]
             ui.rrect(ax, sy0, ax + sw_sz, sy1, c_rgba, r=3.0 * u, outline=sw_out)
             ui.hit(ax, sy0, ax + sw_sz, sy1, "mb_annot_color", idx=c_idx)
             ax += sw_sz + 2.0 * u
 
-        ax += 3.0 * u
-        bw_dot = 15.0 * u
+        ax += 2.0 * u
+        bw_dot = 13.0 * u
         for b_idx, (w_val, t_val, dot_r) in enumerate(ANNOT_BRUSH_SIZES):
-            if ax + bw_dot > arx - 178.0 * u:
+            if ax + bw_dot > arx - 146.0 * u:
                 break
             is_act_w = abs(STATE.annot_width - w_val) < 0.25
             is_hov_w = (STATE.hover_kind == f"mb_annot_width:{b_idx}")
@@ -3748,8 +3802,8 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             ui.hit(ax, ay0 + 2.0 * u, ax + bw_dot, ay1 - 2.0 * u, "mb_annot_width", idx=b_idx, width=w_val, text_size=t_val)
             ax += bw_dot + 2.0 * u
 
-        pen_w = 20.0 * u
-        if ax + pen_w <= arx - 154.0 * u:
+        pen_w = 17.0 * u
+        if ax + pen_w <= arx - 128.0 * u:
             is_hov_p = (STATE.hover_kind == "mb_annot_pen_settings")
             is_cust_p = (STATE.annot_color_idx < 0)
             p_bg = THEME["HOVER"] if is_hov_p else THEME["BTN"]
@@ -3757,13 +3811,13 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             ui.rrect(ax, ay0 + 2.0 * u, ax + pen_w, ay1 - 2.0 * u, p_bg, r=3.0 * u, outline=p_out)
             pcx = ax + pen_w * 0.5
             pcy = (ay0 + ay1) * 0.5
-            ui.ribbon(((pcx - 4.0 * u, pcy - 4.0 * u), (pcx + 4.0 * u, pcy + 4.0 * u)), 2.8 * u, STATE.annot_color)
-            ui.circle_aa(pcx - 4.5 * u, pcy - 4.5 * u, 1.3 * u, THEME["TEXT_HI"], segs=8)
+            ui.ribbon(((pcx - 3.5 * u, pcy - 3.5 * u), (pcx + 3.5 * u, pcy + 3.5 * u)), 2.5 * u, STATE.annot_color)
+            ui.circle_aa(pcx - 4.0 * u, pcy - 4.0 * u, 1.2 * u, THEME["TEXT_HI"], segs=8)
             ui.hit(ax, ay0 + 2.0 * u, ax + pen_w, ay1 - 2.0 * u, "mb_annot_pen_settings")
             ax += pen_w + 2.0 * u
 
         # Right-aligned Del All / Clear / Del / Undo on annotation bar (left of Scale dropdown)
-        da_w = 44.0 * u
+        da_w = 40.0 * u
         if arx - da_w > ax:
             ui.button(
                 arx - da_w, ay0, arx, ay1,
@@ -3772,7 +3826,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 hover=(STATE.hover_kind == "mb_annot_clear_all"), size=9,
             )
             arx -= da_w + 2.0 * u
-        clr_w = 36.0 * u
+        clr_w = 32.0 * u
         if arx - clr_w > ax:
             ui.button(
                 arx - clr_w, ay0, arx, ay1,
@@ -3781,7 +3835,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             )
             arx -= clr_w + 2.0 * u
         has_sel_ann = bool(STATE.selected_annot_ids or STATE.selected_text_id)
-        del_w = 30.0 * u
+        del_w = 24.0 * u
         if arx - del_w > ax:
             ui.button(
                 arx - del_w, ay0, arx, ay1,
@@ -3790,7 +3844,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 hover=(STATE.hover_kind == "mb_annot_del"), size=9,
             )
             arx -= del_w + 2.0 * u
-        und_w = 36.0 * u
+        und_w = 32.0 * u
         if arx - und_w > ax:
             ui.button(
                 arx - und_w, ay0, arx, ay1,
@@ -3941,14 +3995,16 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 if bx1 < vx0 or bx0 > vx1 or by1 < vy0 or by0 > vy1:
                     continue
                 tcol = tobj.get("color", active_col)
+                t_alpha = max(0.0, min(1.0, float(tcol[3]) if len(tcol) >= 4 else 1.0))
                 tout = THEME["SEL_YELLOW"] if is_tsel else tcol
-                ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
+                ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78 * t_alpha), r=4.0 * u, outline=tout)
                 ui.text(tx_px, by0, by1, disp_str, tcol, size=tsize, align="LEFT", shadow=True)
                 ui.hit(bx0, by0, bx1, by1, "mb_annot_text", tid=tid, img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
 
             stamps = fdata.get("stamps", []) if fdata else []
             for stmp in stamps:
                 stid = stmp.get("id", "")
+                st_op = max(0.0, min(1.0, float(stmp.get("opacity", 1.0))))
                 corners, scx, scy, s_w, s_h, cos_a, sin_a = _stamp_corners_px(stmp, dx0, dy0, dw, dh)
                 xs = [c[0] for c in corners]
                 ys = [c[1] for c in corners]
@@ -3956,10 +4012,11 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                     continue
                 asset = _load_stamp_asset(stmp.get("path", ""))
                 if asset.get("tex") is not None:
-                    ui.image_quad(asset["tex"], corners[0], corners[1], corners[2], corners[3])
+                    ui.image_quad(asset["tex"], corners[0], corners[1], corners[2], corners[3], alpha=st_op)
                 else:
-                    ui.poly(corners, (0.12, 0.14, 0.18, 0.78))
-                    ui.line(corners, THEME["LINE"], closed=True, width=1.4 * u)
+                    ui.poly(corners, (0.12, 0.14, 0.18, 0.78 * st_op))
+                    lcol = THEME["LINE"]
+                    ui.line(corners, (lcol[0], lcol[1], lcol[2], lcol[3] * st_op), closed=True, width=1.4 * u)
                 is_st_sel = ("stamp", stid) in STATE.selected_annot_ids
                 if is_st_sel:
                     ui.line(corners, sel_y, closed=True, width=1.6 * u)
@@ -3973,7 +4030,11 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                     fy = scy + lu * sin_a + lv * cos_a
                     fsize = max(8, int(round(float(fld.get("h_frac", 0.16)) * s_h * 0.78)))
                     fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
-                    ui.text(fx, fy - fsize * 0.6, fy + fsize * 0.6, ftxt, fcol, size=fsize, align="CENTER", shadow=True)
+                    fcol_op = (
+                        float(fcol[0]), float(fcol[1]), float(fcol[2]),
+                        (float(fcol[3]) if len(fcol) >= 4 else 1.0) * st_op,
+                    )
+                    ui.text(fx, fy - fsize * 0.6, fy + fsize * 0.6, ftxt, fcol_op, size=fsize, align="CENTER", shadow=True)
                 ui.hit(
                     min(xs), min(ys), max(xs), max(ys),
                     "mb_annot_stamp", stid=stid,
@@ -4248,16 +4309,6 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         )
         bx += bw_rev + 5.0 * u
 
-    bw_stmp = 54.0 * u
-    if bx + bw_stmp < ix1:
-        ui.button(
-            bx, cur_y - 22.0 * u, bx + bw_stmp, cur_y,
-            "Stamp ▾", kind="mb_annot_stamp_menu",
-            hover=(STATE.hover_kind == "mb_annot_stamp_menu"),
-            size=10,
-        )
-        bx += bw_stmp + 5.0 * u
-
     if len(sel_items) == 2 or STATE.compare_mode:
         bw_cmp = 62.0 * u
         if bx + bw_cmp <= ix1:
@@ -4393,16 +4444,8 @@ def _draw_callback():
         f"Sort: {STATE.sort_mode.title()}", kind="mb_sort_cycle",
         hover=(STATE.hover_kind == "mb_sort_cycle"), size=10,
     )
-    tx += sort_w + 8.0 * u
-    copy_w = 104.0 * u
-    ui.button(
-        tx, ty0 + 5.0 * u, tx + copy_w, ty1 - 5.0 * u,
-        "Copy to Selects", kind="mb_copy_selects",
-        hover=(STATE.hover_kind == "mb_copy_selects"), size=10,
-    )
-    tx += copy_w + 4.0 * u
-
-    del_w = 56.0 * u
+    tx += sort_w + 14.0 * u
+    del_w = 52.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + del_w, ty1 - 5.0 * u,
         "Delete", kind="mb_delete_selected",
@@ -4411,15 +4454,23 @@ def _draw_callback():
     )
     tx += del_w + 4.0 * u
 
-    open_w = 48.0 * u
+    open_w = 46.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + open_w, ty1 - 5.0 * u,
         "Open", kind="mb_open_selected",
         hover=(STATE.hover_kind == "mb_open_selected"), size=10,
     )
-    tx += open_w + 8.0 * u
+    tx += open_w + 14.0 * u
 
-    vse_w = 104.0 * u
+    copy_w = 96.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + copy_w, ty1 - 5.0 * u,
+        "Copy to Selects", kind="mb_copy_selects",
+        hover=(STATE.hover_kind == "mb_copy_selects"), size=10,
+    )
+    tx += copy_w + 4.0 * u
+
+    vse_w = 98.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + vse_w, ty1 - 5.0 * u,
         "Add to Sequencer", kind="mb_add_vse",
@@ -4435,15 +4486,15 @@ def _draw_callback():
             sc_lbl = "Active Scene ▾"
     else:
         sc_lbl = f"{vse_scene_val} ▾"
-    sc_w = 96.0 * u
+    sc_w = 86.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + sc_w, ty1 - 5.0 * u,
         sc_lbl, kind="mb_pick_vse_scene",
         hover=(STATE.hover_kind == "mb_pick_vse_scene"), size=10,
     )
-    tx += sc_w + 6.0 * u
+    tx += sc_w + 4.0 * u
 
-    mp4_w = 68.0 * u
+    mp4_w = 64.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + mp4_w, ty1 - 5.0 * u,
         "Save MP4", kind="mb_save_mp4",
@@ -4451,13 +4502,21 @@ def _draw_callback():
     )
     tx += mp4_w + 4.0 * u
 
-    pdf_w = 74.0 * u
+    pdf_w = 64.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + pdf_w, ty1 - 5.0 * u,
-        "Export PDF", kind="mb_export_pdf",
+        "Save PDF", kind="mb_export_pdf",
         hover=(STATE.hover_kind == "mb_export_pdf"), size=10,
     )
-    tx += pdf_w + 8.0 * u
+    tx += pdf_w + 4.0 * u
+
+    stmp_out_w = 82.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + stmp_out_w, ty1 - 5.0 * u,
+        "Save Stamped", kind="mb_save_stamped",
+        hover=(STATE.hover_kind == "mb_save_stamped"), size=10,
+    )
+    tx += stmp_out_w + 8.0 * u
 
     if STATE.undo_stack:
         uw = 58.0 * u
@@ -4811,6 +4870,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 bpy.ops.dumb_mb.export_pdf("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
+            if kind == "mb_save_stamped":
+                bpy.ops.dumb_mb.save_stamped("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_undo":
                 STATE.undo_rating(wm=wm)
                 _tag_redraw_all()
@@ -5113,6 +5176,14 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.region.tag_redraw()
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
+
+            if kind == "mb_annot_stamp_add":
+                bpy.ops.dumb_mb.add_stamp("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_recent_stamps":
+                context.window_manager.popup_menu(_draw_recent_stamps_menu, title="Recent Stamps")
+                return {"FINISHED"}
 
             if kind == "mb_annot_stamp_menu":
                 context.window_manager.popup_menu(_draw_stamp_menu, title="Stamps")
@@ -5853,17 +5924,43 @@ class DUMB_MB_OT_key(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
 
+_PEN_SETTINGS_SYNCING = False
+
+
+def _on_pen_opacity_update(self, context):
+    global _PEN_SETTINGS_SYNCING
+    if _PEN_SETTINGS_SYNCING:
+        return
+    _PEN_SETTINGS_SYNCING = True
+    try:
+        c = list(self.color)
+        while len(c) < 4:
+            c.append(1.0)
+        self.color = (float(c[0]), float(c[1]), float(c[2]), max(0.05, min(1.0, float(self.opacity))))
+    finally:
+        _PEN_SETTINGS_SYNCING = False
+    _on_pen_settings_update(self, context)
+
+
 def _on_pen_settings_update(self, context):
+    global _PEN_SETTINGS_SYNCING
+    if not _PEN_SETTINGS_SYNCING:
+        _PEN_SETTINGS_SYNCING = True
+        try:
+            if hasattr(self, "opacity"):
+                self.opacity = max(0.05, min(1.0, float(self.color[3])))
+        finally:
+            _PEN_SETTINGS_SYNCING = False
     STATE.annot_color = [float(c) for c in self.color]
     STATE.annot_color_idx = -1
     STATE.annot_width = float(self.width)
     STATE.annot_text_size = float(self.text_size)
     if STATE.selected_annot_ids or STATE.selected_text_id:
-        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        item, f_idx, _ = STATE.get_active_preview_target()
         if item:
-            STATE.recolor_selected_annots(item["name"], STATE.preview_frame, STATE.annot_color)
+            STATE.recolor_selected_annots(item["name"], f_idx, STATE.annot_color)
             STATE.resize_selected_annots(
-                item["name"], STATE.preview_frame,
+                item["name"], f_idx,
                 STATE.annot_width, STATE.annot_text_size,
             )
     _tag_redraw_all()
@@ -5878,6 +5975,10 @@ class DUMB_MB_OT_pen_settings(bpy.types.Operator):
         name="Color", subtype="COLOR", size=4, min=0.0, max=1.0,
         default=(0.96, 0.24, 0.24, 0.95), update=_on_pen_settings_update,
     )
+    opacity: bpy.props.FloatProperty(
+        name="Opacity", min=0.05, max=1.0, default=0.95,
+        subtype="FACTOR", update=_on_pen_opacity_update,
+    )
     width: bpy.props.FloatProperty(
         name="Pen Size", min=0.5, max=40.0, default=3.0,
         subtype="PIXEL", update=_on_pen_settings_update,
@@ -5888,18 +5989,25 @@ class DUMB_MB_OT_pen_settings(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        global _PEN_SETTINGS_SYNCING
         c = list(STATE.annot_color)
         while len(c) < 4:
             c.append(1.0)
-        self.color = tuple(c[:4])
-        self.width = float(STATE.annot_width)
-        self.text_size = float(STATE.annot_text_size)
+        _PEN_SETTINGS_SYNCING = True
+        try:
+            self.color = tuple(c[:4])
+            self.opacity = max(0.05, min(1.0, float(c[3])))
+            self.width = float(STATE.annot_width)
+            self.text_size = float(STATE.annot_text_size)
+        finally:
+            _PEN_SETTINGS_SYNCING = False
         return context.window_manager.invoke_props_dialog(self, width=250)
 
     def draw(self, context):
         layout = self.layout
         layout.template_color_picker(self, "color", value_slider=True)
         layout.prop(self, "color", text="")
+        layout.prop(self, "opacity", slider=True)
         layout.separator()
         layout.prop(self, "width", slider=True)
         layout.prop(self, "text_size", slider=True)
@@ -6679,6 +6787,21 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
     next_id = 5
     page_ids = []
     total_pages = max(1, len(pages))
+    gs_cache = {}
+
+    def _get_gs_name(alpha_val, page_gs_dict):
+        aq = round(max(0.0, min(1.0, float(alpha_val))), 2)
+        if aq >= 0.995:
+            return None
+        if aq not in gs_cache:
+            gs_id = len(gs_cache)
+            gs_obj_id = next_id
+            gs_cache[aq] = (f"GS{gs_id}", gs_obj_id)
+            objs[gs_obj_id] = f"<< /Type /ExtGState /CA {aq:.2f} /ca {aq:.2f} >>".encode("ascii")
+            return gs_cache[aq][0], gs_obj_id, True
+        gname, goid = gs_cache[aq]
+        page_gs_dict[gname] = goid
+        return gname, goid, False
 
     for p_idx, pg in enumerate(pages, start=1):
         jbytes = pg.get("jpeg")
@@ -6727,6 +6850,20 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
             cmds.append(f"{dx0:.2f} {dy0:.2f} {dw:.2f} {dh:.2f} re f")
 
         # Clipped vector annotations in Y-up PDF space
+        page_gs = {}
+
+        def _push_alpha(a_val):
+            nonlocal next_id
+            res = _get_gs_name(a_val, page_gs)
+            if res is None:
+                return False
+            gname, goid, is_new = res
+            if is_new:
+                next_id += 1
+            page_gs[gname] = goid
+            cmds.append(f"q /{gname} gs")
+            return True
+
         cmds.append(f"q {dx0:.2f} {dy0:.2f} {dw:.2f} {dh:.2f} re W n")
         pt_scale = dw / 900.0
         for st in pg.get("strokes", ()):
@@ -6735,6 +6872,8 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
                 continue
             col = st.get("color", (0.96, 0.24, 0.24, 1.0))
             r, g, b = float(col[0]), float(col[1]), float(col[2])
+            st_a = float(col[3]) if len(col) >= 4 else 1.0
+            has_gs = _push_alpha(st_a)
             lw = max(0.8, float(st.get("width", 3.0)) * pt_scale)
             stype = st.get("type", "PEN")
             spts = [(dx0 + float(p[0]) * dw, dy0 + float(p[1]) * dh) for p in pts]
@@ -6767,6 +6906,8 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
                     for px, py in spts[1:]:
                         cmds.append(f"{px:.2f} {py:.2f} l")
                     cmds.append("S")
+            if has_gs:
+                cmds.append("Q")
 
         notes_list = []
         for tobj in pg.get("texts", ()):
@@ -6776,6 +6917,8 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
             notes_list.append(tstr)
             col = tobj.get("color", (0.98, 0.82, 0.18, 1.0))
             r, g, b = float(col[0]), float(col[1]), float(col[2])
+            t_a = float(col[3]) if len(col) >= 4 else 1.0
+            has_gs = _push_alpha(t_a)
             fsize = max(7.0, float(tobj.get("size", 14.0)) * pt_scale * 0.95)
             tx = dx0 + float(tobj.get("u", 0.5)) * dw
             ty = dy0 + float(tobj.get("v", 0.5)) * dh
@@ -6786,8 +6929,12 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
             cmds.append(f"{tx - pad_x:.2f} {ty - fsize * 0.4 - pad_y:.2f} {est_w + pad_x * 2:.2f} {fsize + pad_y * 2:.2f} re B")
             cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
             cmds.append(f"BT /F1 {fsize:.2f} Tf {tx:.2f} {ty - fsize * 0.3:.2f} Td ({_pdf_escape(tstr)}) Tj ET")
+            if has_gs:
+                cmds.append("Q")
 
         for stmp in pg.get("stamps", ()):
+            st_op = max(0.0, min(1.0, float(stmp.get("opacity", 1.0))))
+            has_gs = _push_alpha(st_op)
             corners, scx, scy, s_w, s_h, cos_a, sin_a = _stamp_corners_px(stmp, dx0, dy0, dw, dh)
             cmds.append("0.10 0.12 0.16 rg 0.65 0.68 0.74 RG 0.9 w")
             cmds.append(
@@ -6809,6 +6956,8 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
                 fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
                 cmds.append(f"{float(fcol[0]):.3f} {float(fcol[1]):.3f} {float(fcol[2]):.3f} rg")
                 cmds.append(f"BT /F2 {fsize:.2f} Tf {fx - len(ftxt) * fsize * 0.28:.2f} {fy - fsize * 0.3:.2f} Td ({_pdf_escape(ftxt)}) Tj ET")
+            if has_gs:
+                cmds.append("Q")
 
         cmds.append("Q")
 
@@ -6827,9 +6976,13 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
         pg_id = next_id
         next_id += 1
         xobj_part = f" /XObject << /Im0 {im_id} 0 R >>" if im_id is not None else ""
+        gs_part = (
+            " /ExtGState << " + " ".join(f"/{gn} {goid} 0 R" for gn, goid in page_gs.items()) + " >>"
+            if page_gs else ""
+        )
         objs[pg_id] = (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
-            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobj_part} >> /Contents {cnt_id} 0 R >>"
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobj_part}{gs_part} >> /Contents {cnt_id} 0 R >>"
         ).encode("ascii")
         page_ids.append(pg_id)
 
@@ -6903,6 +7056,46 @@ def _get_active_stamp_ref():
     if stamps:
         return item, fdata, stamps[-1]
     return item, fdata, None
+
+
+def _draw_recent_stamps_menu(self, context):
+    layout = self.layout
+    if STATE.recent_stamps:
+        for sp in STATE.recent_stamps:
+            op = layout.operator("dumb_mb.add_recent_stamp", text=os.path.basename(sp), icon="IMAGE_DATA")
+            op.filepath = sp
+    else:
+        row = layout.row()
+        row.enabled = False
+        row.label(text="No recent stamps")
+    _item, _fdata, stmp = _get_active_stamp_ref()
+    if stmp is not None:
+        layout.separator()
+        layout.operator("dumb_mb.edit_stamp", text="Edit Selected Stamp...", icon="GREASEPENCIL")
+
+
+class DUMB_MB_OT_add_recent_stamp(bpy.types.Operator):
+    bl_idname = "dumb_mb.add_recent_stamp"
+    bl_label = "Add Recent Stamp"
+    bl_description = "Apply a recently used stamp file to the selected item(s)"
+
+    filepath: bpy.props.StringProperty()
+
+    def execute(self, context):
+        p = bpy.path.abspath(self.filepath or "").strip()
+        if not p or not os.path.isfile(p):
+            self.report({"WARNING"}, "Stamp file not found")
+            return {"CANCELLED"}
+        st_id, _gid = STATE.add_stamp_to_selected(p, pos_id="TL", scale=0.14)
+        if st_id:
+            STATE.annot_tool = "SELECT"
+            STATE.selected_annot_ids = {("stamp", st_id)}
+            _tag_redraw_all()
+            try:
+                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+            except Exception:
+                pass
+        return {"FINISHED"}
 
 
 def _draw_stamp_menu(self, context):
@@ -7104,12 +7297,17 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
     bl_idname = "dumb_mb.edit_stamp"
     bl_label = "Edit Stamp Fields & Placement"
 
+    opacity: bpy.props.FloatProperty(
+        name="Opacity", min=0.05, max=1.0, default=1.0, subtype="FACTOR",
+    )
+
     def invoke(self, context, event):
         _item, _fdata, stmp = _get_active_stamp_ref()
         if stmp is None:
             self.report({"WARNING"}, "No stamp selected")
             return {"CANCELLED"}
         STATE._renumbered_field_indices.clear()
+        self.opacity = max(0.05, min(1.0, float(stmp.get("opacity", 1.0))))
         wm = context.window_manager
         col = getattr(wm, "dumb_mb_stamp_fields", None)
         if col is not None:
@@ -7138,6 +7336,8 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
         else:
             layout.label(text="No text fields in this stamp")
         layout.separator()
+        layout.prop(self, "opacity", slider=True)
+        layout.separator()
         layout.label(text="Position & Size Presets:", icon="CON_LOCLIKE")
         r1 = layout.row(align=True)
         for pos_id, sz_val, lbl in (
@@ -7159,6 +7359,7 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
         _item, _fdata, stmp = _get_active_stamp_ref()
         if stmp is None:
             return {"CANCELLED"}
+        stmp["opacity"] = max(0.05, min(1.0, float(getattr(self, "opacity", stmp.get("opacity", 1.0)))))
         wm = context.window_manager
         col = getattr(wm, "dumb_mb_stamp_fields", None)
         if col is not None:
@@ -7175,6 +7376,36 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _porter_duff_over_bgra(dst, src, opacity=1.0):
+    """Composite a BGRA uint8 scratch layer onto a BGR or BGRA uint8 canvas with opacity."""
+    op = max(0.0, min(1.0, float(opacity)))
+    if op <= 0.0:
+        return dst
+    mask = src[:, :, 3] > 0
+    if not _np.any(mask):
+        return dst
+    ys, xs = _np.where(mask)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    s_patch = src[y0:y1, x0:x1]
+    sa = (s_patch[:, :, 3:4].astype(_np.float32) / 255.0) * op
+    if dst.ndim == 3 and dst.shape[2] == 4:
+        da = dst[y0:y1, x0:x1, 3:4].astype(_np.float32) / 255.0
+        oa = sa + da * (1.0 - sa)
+        safe_a = _np.maximum(oa, 1e-5)
+        drgb = dst[y0:y1, x0:x1, :3].astype(_np.float32)
+        srgb = s_patch[:, :, :3].astype(_np.float32)
+        orgb = (srgb * sa + drgb * da * (1.0 - sa)) / safe_a
+        dst[y0:y1, x0:x1, :3] = _np.clip(orgb, 0.0, 255.0).astype(_np.uint8)
+        dst[y0:y1, x0:x1, 3:4] = _np.clip(oa * 255.0, 0.0, 255.0).astype(_np.uint8)
+    else:
+        drgb = dst[y0:y1, x0:x1].astype(_np.float32)
+        dst[y0:y1, x0:x1] = _np.clip(
+            s_patch[:, :, :3].astype(_np.float32) * sa + drgb * (1.0 - sa), 0.0, 255.0,
+        ).astype(_np.uint8)
+    return dst
+
+
 def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
     """Composite stamp images & text fields onto a uint8 BGR or BGRA canvas."""
     if not stamps:
@@ -7184,6 +7415,9 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
     for stmp in stamps:
         asset = _load_stamp_asset(stmp.get("path", ""))
         rgba_f32 = asset.get("rgba")
+        st_op = max(0.0, min(1.0, float(stmp.get("opacity", 1.0))))
+        if st_op <= 0.0:
+            continue
         sw = max(8, int(round(float(stmp.get("scale", 0.14)) * W)))
         sh = max(8, int(round(sw * float(stmp.get("aspect", 1.0)))))
         cx = float(stmp.get("u", 0.5)) * W
@@ -7212,7 +7446,7 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
                 sx0, sy0 = ix0 - x0, iy0 - y0
                 sx1, sy1 = sx0 + (x1 - ix0), sy0 + (y1 - iy0)
                 patch = st_resized[sy0:sy1, sx0:sx1]
-                alpha = patch[:, :, 3:4].astype(_np.float32) / 255.0
+                alpha = (patch[:, :, 3:4].astype(_np.float32) / 255.0) * st_op
                 if has_alpha:
                     dst_a = canvas[iy0:y1, ix0:x1, 3:4].astype(_np.float32) / 255.0
                     out_a = alpha + dst_a * (1.0 - alpha)
@@ -7228,30 +7462,34 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
                         patch[:, :, :3].astype(_np.float32) * alpha + dst * (1.0 - alpha), 0.0, 255.0,
                     ).astype(_np.uint8)
 
-        cos_a, sin_a = math.cos(rot), math.sin(rot)
-        for fld in stmp.get("fields", ()):
-            ftxt = str(fld.get("text", "")).strip()
-            if not ftxt:
-                continue
-            lu = (float(fld.get("u", 0.5)) - 0.5) * sw
-            lv = (float(fld.get("v", 0.5)) - 0.5) * sh
-            fx = cx + lu * cos_a - lv * sin_a
-            fy = cy - (lu * sin_a + lv * cos_a)
-            f_px = max(12.0, float(fld.get("h_frac", 0.16)) * sh * 0.72)
-            font_scale = max(0.35, f_px / 24.0)
-            thick = max(1, int(round(font_scale * 1.8)))
-            (tw_p, th_p), _ = _cv2.getTextSize(ftxt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
-            tx = int(round(fx - tw_p * 0.5))
-            ty = int(round(fy + th_p * 0.45))
-            fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
-            if has_alpha:
-                sh_col = (0, 0, 0, 255)
-                fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255), 255)
-            else:
-                sh_col = (0, 0, 0)
-                fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255))
-            _cv2.putText(canvas, ftxt, (tx + 1, ty + 1), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, sh_col, thick + 1, _cv2.LINE_AA)
-            _cv2.putText(canvas, ftxt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_col, thick, _cv2.LINE_AA)
+        fields = [f for f in stmp.get("fields", ()) if str(f.get("text", "")).strip()]
+        if fields:
+            cos_a, sin_a = math.cos(rot), math.sin(rot)
+            txt_target = _np.zeros((H, W, 4), dtype=_np.uint8) if st_op < 0.999 else canvas
+            txt_has_alpha = (txt_target.ndim == 3 and txt_target.shape[2] == 4)
+            for fld in fields:
+                ftxt = str(fld.get("text", "")).strip()
+                lu = (float(fld.get("u", 0.5)) - 0.5) * sw
+                lv = (float(fld.get("v", 0.5)) - 0.5) * sh
+                fx = cx + lu * cos_a - lv * sin_a
+                fy = cy - (lu * sin_a + lv * cos_a)
+                f_px = max(12.0, float(fld.get("h_frac", 0.16)) * sh * 0.72)
+                font_scale = max(0.35, f_px / 24.0)
+                thick = max(1, int(round(font_scale * 1.8)))
+                (tw_p, th_p), _ = _cv2.getTextSize(ftxt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
+                tx = int(round(fx - tw_p * 0.5))
+                ty = int(round(fy + th_p * 0.45))
+                fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+                if txt_has_alpha:
+                    sh_col = (0, 0, 0, 255)
+                    fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255), 255)
+                else:
+                    sh_col = (0, 0, 0)
+                    fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255))
+                _cv2.putText(txt_target, ftxt, (tx + 1, ty + 1), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, sh_col, thick + 1, _cv2.LINE_AA)
+                _cv2.putText(txt_target, ftxt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_col, thick, _cv2.LINE_AA)
+            if st_op < 0.999:
+                _porter_duff_over_bgra(canvas, txt_target, st_op)
     return canvas
 
 
@@ -7276,7 +7514,7 @@ def _render_stamps_overlay_png(stamps, width, height, dest_png_path):
 
 
 def _composite_annots_on_bgra(canvas, strokes, texts):
-    """Draw vector strokes and text annotations onto a uint8 BGRA canvas."""
+    """Draw vector strokes and text annotations onto a uint8 BGRA canvas with opacity."""
     if _cv2 is None or _np is None:
         return canvas
     H, W = canvas.shape[:2]
@@ -7284,6 +7522,9 @@ def _composite_annots_on_bgra(canvas, strokes, texts):
     for st in strokes or ():
         stype = st.get("type", "PEN")
         col = st.get("color", (1.0, 0.2, 0.2, 1.0))
+        st_op = max(0.0, min(1.0, float(col[3]) if len(col) >= 4 else 1.0))
+        if st_op <= 0.0:
+            continue
         bgra = (
             int(max(0, min(255, col[2] * 255))),
             int(max(0, min(255, col[1] * 255))),
@@ -7297,24 +7538,30 @@ def _composite_annots_on_bgra(canvas, strokes, texts):
         ]
         if not pts_px:
             continue
+        target = _np.zeros((H, W, 4), dtype=_np.uint8) if st_op < 0.999 else canvas
         if stype in ("PEN", "POLY"):
             if len(pts_px) == 1:
-                _cv2.circle(canvas, pts_px[0], max(1, thick // 2), bgra, -1, _cv2.LINE_AA)
+                _cv2.circle(target, pts_px[0], max(1, thick // 2), bgra, -1, _cv2.LINE_AA)
             else:
                 arr = _np.array(pts_px, dtype=_np.int32).reshape((-1, 1, 2))
-                _cv2.polylines(canvas, [arr], False, bgra, thick, _cv2.LINE_AA)
+                _cv2.polylines(target, [arr], False, bgra, thick, _cv2.LINE_AA)
         elif stype == "ARROW" and len(pts_px) >= 2:
-            _cv2.arrowedLine(canvas, pts_px[0], pts_px[-1], bgra, thick, _cv2.LINE_AA, tipLength=0.12)
+            _cv2.arrowedLine(target, pts_px[0], pts_px[-1], bgra, thick, _cv2.LINE_AA, tipLength=0.12)
         elif stype == "RECT" and len(pts_px) >= 2:
             x0, y0 = pts_px[0]
             x1, y1 = pts_px[-1]
-            _cv2.rectangle(canvas, (min(x0, x1), min(y0, y1)), (max(x0, x1), max(y0, y1)), bgra, thick, _cv2.LINE_AA)
+            _cv2.rectangle(target, (min(x0, x1), min(y0, y1)), (max(x0, x1), max(y0, y1)), bgra, thick, _cv2.LINE_AA)
+        if st_op < 0.999:
+            _porter_duff_over_bgra(canvas, target, st_op)
 
     for tobj in texts or ():
         txt = str(tobj.get("text", "")).strip()
         if not txt:
             continue
         col = tobj.get("color", (1.0, 0.2, 0.2, 1.0))
+        t_op = max(0.0, min(1.0, float(col[3]) if len(col) >= 4 else 1.0))
+        if t_op <= 0.0:
+            continue
         bgra = (
             int(max(0, min(255, col[2] * 255))),
             int(max(0, min(255, col[1] * 255))),
@@ -7328,9 +7575,12 @@ def _composite_annots_on_bgra(canvas, strokes, texts):
         tx = int(round(float(tobj.get("u", 0.5)) * W))
         ty = int(round((1.0 - float(tobj.get("v", 0.5))) * H))
         pad = max(4, int(round(6 * scale_u)))
-        _cv2.rectangle(canvas, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), (12, 12, 16, 200), -1)
-        _cv2.rectangle(canvas, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), bgra, max(1, int(round(scale_u))), _cv2.LINE_AA)
-        _cv2.putText(canvas, txt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, bgra, t_thick, _cv2.LINE_AA)
+        target = _np.zeros((H, W, 4), dtype=_np.uint8) if t_op < 0.999 else canvas
+        _cv2.rectangle(target, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), (12, 12, 16, 200), -1)
+        _cv2.rectangle(target, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), bgra, max(1, int(round(scale_u))), _cv2.LINE_AA)
+        _cv2.putText(target, txt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, bgra, t_thick, _cv2.LINE_AA)
+        if t_op < 0.999:
+            _porter_duff_over_bgra(canvas, target, t_op)
     return canvas
 
 
@@ -8017,6 +8267,7 @@ _CLASSES = (
     DUMB_MB_OT_clear_media_annots,
     DUMB_MB_StampFieldItem,
     DUMB_MB_OT_add_stamp,
+    DUMB_MB_OT_add_recent_stamp,
     DUMB_MB_OT_stamp_field_preset,
     DUMB_MB_OT_stamp_field_renumber,
     DUMB_MB_OT_stamp_preset_pos,

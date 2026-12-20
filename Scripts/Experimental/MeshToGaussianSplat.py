@@ -1095,8 +1095,14 @@ def _bake_full_materials(
                 t_w, b_w = duff_tangent_frames(n_world)
                 samples['rots'] = mat3_to_quat_wxyz(t_w, b_w, n_world)
 
+        pbr_base_color = np.clip(
+            diff_col + np.maximum(glossy_col - (1.0 - metallic)[:, None], 0.0),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
         mats = {
-            'base_color': np.maximum(diff_col, 0.0).astype(np.float32),
+            'base_color': pbr_base_color,
             'kd_override': np.maximum(diff_col, 0.0).astype(np.float32),
             'metallic': metallic,
             'roughness': roughness,
@@ -1672,6 +1678,15 @@ def _evaluate_single_mesh_splat_data(
         progress=sh_prog,
     )
     alpha_pts = np.clip(mats['alpha'] * opacity, 0.0, 1.0).astype(np.float32)
+    pbr_data = {
+        'base_color': np.maximum(mats['base_color'], 0.0).astype(np.float32),
+        'normal': samples['normals_w'].astype(np.float32),
+        'metallic': np.clip(mats['metallic'], 0.0, 1.0).astype(np.float32),
+        'roughness': np.clip(mats['roughness'], 0.0, 1.0).astype(np.float32),
+        'coat_weight': np.clip(mats['coat_weight'], 0.0, 1.0).astype(np.float32),
+        'emission': np.maximum(mats['emission'], 0.0).astype(np.float32),
+        'alpha': alpha_pts,
+    }
     return (
         samples['pos_w'],
         samples['scales'],
@@ -1679,7 +1694,50 @@ def _evaluate_single_mesh_splat_data(
         f_dc,
         sh_rest,
         alpha_pts,
+        pbr_data,
     )
+
+
+def _create_relightable_pbr_material(name: str) -> bpy.types.Material:
+    """Create a Principled BSDF material driven by per-splat pbr:* PointCloud attributes."""
+    mat = bpy.data.materials.new(name)
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out_node = nt.nodes.new('ShaderNodeOutputMaterial')
+    out_node.location = (400, 0)
+    bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
+    bsdf.location = (100, 0)
+    bsdf.inputs['Emission Strength'].default_value = 1.0
+    nt.links.new(bsdf.outputs['BSDF'], out_node.inputs['Surface'])
+
+    def _add_attr(attr_name: str, out_sock: str, in_sock: str, y: int):
+        node = nt.nodes.new('ShaderNodeAttribute')
+        node.attribute_name = attr_name
+        node.location = (-350, y)
+        nt.links.new(node.outputs[out_sock], bsdf.inputs[in_sock])
+        return node
+
+    _add_attr('pbr:base_color', 'Color', 'Base Color', 300)
+    _add_attr('pbr:metallic', 'Fac', 'Metallic', 180)
+    _add_attr('pbr:roughness', 'Fac', 'Roughness', 60)
+    _add_attr('pbr:coat_weight', 'Fac', 'Coat Weight', -60)
+    _add_attr('pbr:emission', 'Color', 'Emission Color', -180)
+    _add_attr('pbr:alpha', 'Fac', 'Alpha', -300)
+
+    attr_n = nt.nodes.new('ShaderNodeAttribute')
+    attr_n.attribute_name = 'pbr:normal'
+    attr_n.location = (-350, -440)
+    vtrans = nt.nodes.new('ShaderNodeVectorTransform')
+    vtrans.vector_type = 'NORMAL'
+    vtrans.convert_from = 'OBJECT'
+    vtrans.convert_to = 'WORLD'
+    vtrans.location = (-130, -440)
+    nt.links.new(attr_n.outputs['Vector'], vtrans.inputs['Vector'])
+    nt.links.new(vtrans.outputs['Vector'], bsdf.inputs['Normal'])
+    return mat
 
 
 def _create_splat_pointcloud_object(
@@ -1693,6 +1751,9 @@ def _create_splat_pointcloud_object(
     origin: np.ndarray,
     collections,
     scene: bpy.types.Scene,
+    pbr_data: dict | None = None,
+    store_pbr_attributes: bool = False,
+    create_pbr_material: bool = False,
 ) -> bpy.types.Object:
     """Create a native Blender 5.3 GAUSSIAN_SPLAT PointCloud object from arrays."""
     m_pts = pos_w.shape[0]
@@ -1717,6 +1778,30 @@ def _create_splat_pointcloud_object(
     for k in range(sh_rest.shape[1]):
         a_sh = pc.attributes.new(f'radiance:sh_{k}', 'FLOAT_VECTOR', 'POINT')
         a_sh.data.foreach_set('vector', np.ascontiguousarray(sh_rest[:, k, :]).ravel())
+
+    if (store_pbr_attributes or create_pbr_material) and pbr_data is not None:
+        ones_a = np.ones((m_pts, 1), dtype=np.float32)
+        bc_rgba = np.ascontiguousarray(np.hstack((pbr_data['base_color'], ones_a)), dtype=np.float32)
+        pc.attributes.new('pbr:base_color', 'FLOAT_COLOR', 'POINT').data.foreach_set('color', bc_rgba.ravel())
+
+        em_rgba = np.ascontiguousarray(np.hstack((pbr_data['emission'], ones_a)), dtype=np.float32)
+        pc.attributes.new('pbr:emission', 'FLOAT_COLOR', 'POINT').data.foreach_set('color', em_rgba.ravel())
+
+        pc.attributes.new('pbr:normal', 'FLOAT_VECTOR', 'POINT').data.foreach_set(
+            'vector', np.ascontiguousarray(pbr_data['normal'], dtype=np.float32).ravel()
+        )
+        for attr_name, key in (
+            ('pbr:metallic', 'metallic'),
+            ('pbr:roughness', 'roughness'),
+            ('pbr:coat_weight', 'coat_weight'),
+            ('pbr:alpha', 'alpha'),
+        ):
+            pc.attributes.new(attr_name, 'FLOAT', 'POINT').data.foreach_set(
+                'value', np.ascontiguousarray(pbr_data[key], dtype=np.float32).ravel()
+            )
+
+    if create_pbr_material:
+        pc.materials.append(_create_relightable_pbr_material(f"{name}_PBR_Mat"))
 
     splat_obj = bpy.data.objects.new(name, pc)
     splat_obj.location = Vector(origin)
@@ -1753,6 +1838,8 @@ def convert_mesh_to_splat(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    store_pbr_attributes: bool = False,
+    create_pbr_material: bool = False,
     progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
     """Convert a Blender MESH object into a native 5.3 GAUSSIAN_SPLAT PointCloud object."""
@@ -1762,7 +1849,7 @@ def convert_mesh_to_splat(
         progress = _ProgressReporter(context, prefix=obj.name if obj else "")
         progress.begin("Starting conversion...")
     try:
-        pos_w, scales, rots, f_dc, sh_rest, alpha_pts = _evaluate_single_mesh_splat_data(
+        pos_w, scales, rots, f_dc, sh_rest, alpha_pts, pbr_data = _evaluate_single_mesh_splat_data(
             obj=obj,
             context=context,
             sampling_mode=sampling_mode,
@@ -1798,6 +1885,9 @@ def convert_mesh_to_splat(
             origin=origin,
             collections=obj.users_collection,
             scene=context.scene,
+            pbr_data=pbr_data,
+            store_pbr_attributes=store_pbr_attributes,
+            create_pbr_material=create_pbr_material,
         )
 
         if hide_source:
@@ -1835,6 +1925,8 @@ def convert_meshes_to_merged_splat(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    store_pbr_attributes: bool = False,
+    create_pbr_material: bool = False,
     progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
     """Convert multiple MESH objects into one merged native 5.3 GAUSSIAN_SPLAT PointCloud."""
@@ -1886,12 +1978,12 @@ def convert_meshes_to_merged_splat(
             counts = [splat_count] * len(valid_objs)
 
         n_objs = len(valid_objs)
-        pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list = [], [], [], [], [], []
+        pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list, pbr_list = [], [], [], [], [], [], []
         for i_obj, (o, cnt) in enumerate(zip(valid_objs, counts)):
             s_frac = 0.05 + 0.89 * (i_obj / float(n_objs))
             e_frac = 0.05 + 0.89 * ((i_obj + 1) / float(n_objs))
             obj_prog = progress.sub(s_frac, e_frac, prefix=f"[{i_obj + 1}/{n_objs}] {o.name}")
-            p, sc, r, dc, sh, al = _evaluate_single_mesh_splat_data(
+            p, sc, r, dc, sh, al, pbr_d = _evaluate_single_mesh_splat_data(
                 obj=o,
                 context=context,
                 sampling_mode=sampling_mode,
@@ -1920,6 +2012,7 @@ def convert_meshes_to_merged_splat(
             dc_list.append(dc)
             sh_list.append(sh)
             alpha_list.append(al)
+            pbr_list.append(pbr_d)
 
         progress.update(0.95, "Merging & building PointCloud data-block...")
         pos_w = np.concatenate(pos_list, axis=0)
@@ -1928,6 +2021,7 @@ def convert_meshes_to_merged_splat(
         f_dc = np.concatenate(dc_list, axis=0)
         sh_rest = np.concatenate(sh_list, axis=0)
         alpha_pts = np.concatenate(alpha_list, axis=0)
+        merged_pbr = {k: np.concatenate([d[k] for d in pbr_list], axis=0) for k in pbr_list[0]}
 
         origin = (0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))).astype(np.float32)
         active = context.view_layer.objects.active
@@ -1944,6 +2038,9 @@ def convert_meshes_to_merged_splat(
             origin=origin,
             collections=base_obj.users_collection,
             scene=context.scene,
+            pbr_data=merged_pbr,
+            store_pbr_attributes=store_pbr_attributes,
+            create_pbr_material=create_pbr_material,
         )
 
         if hide_source:
@@ -2073,6 +2170,16 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
         description="Combine all selected meshes into one Gaussian Splat object (distributing splat count by surface area)",
         default=False,
     )
+    store_pbr_attributes: bpy.props.BoolProperty(
+        name="Store PBR Attributes (pbr:*)",
+        description="Save base_color, metallic, roughness, normal, coat, emission, and alpha as PointCloud attributes",
+        default=True,
+    )
+    create_pbr_material: bpy.props.BoolProperty(
+        name="Create Relightable PBR Material",
+        description="Assign a Principled BSDF material driven by pbr:* attributes for live Cycles relighting",
+        default=True,
+    )
     hide_source: bpy.props.BoolProperty(name="Hide Source Mesh", default=False)
 
     def draw(self, context):
@@ -2094,6 +2201,8 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
             box.prop(self, "bake_gi")
             if self.bake_gi:
                 box.prop(self, "bake_gi_samples")
+        layout.prop(self, "store_pbr_attributes")
+        layout.prop(self, "create_pbr_material")
         layout.separator()
         layout.prop(self, "sh_degree")
         if self.sh_degree > 0:
@@ -2143,6 +2252,8 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
                         use_baked_normals=self.use_baked_normals,
                         bake_gi=self.bake_gi,
                         bake_gi_samples=self.bake_gi_samples,
+                        store_pbr_attributes=self.store_pbr_attributes,
+                        create_pbr_material=self.create_pbr_material,
                         progress=prog,
                     )
                 ]
@@ -2173,6 +2284,8 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
                         use_baked_normals=self.use_baked_normals,
                         bake_gi=self.bake_gi,
                         bake_gi_samples=self.bake_gi_samples,
+                        store_pbr_attributes=self.store_pbr_attributes,
+                        create_pbr_material=self.create_pbr_material,
                         progress=obj_prog,
                     )
                     created.append(sp)

@@ -1,6 +1,7 @@
 # Tooltip: Custom Media Browser editor for reviewing, scrubbing, annotating, and star-rating images and videos
 
 from collections import OrderedDict
+import datetime
 import gzip
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import shutil
 import site
+import struct
 import subprocess
 import sys
 import tempfile
@@ -153,6 +155,10 @@ def _pick_annot_at(fdata, mx, my, dx0, dy0, dw, dh, u_scale):
         bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
         if bx0 <= mx <= bx1 and by0 <= my <= by1:
             return ("text", tobj.get("id", ""))
+    for stamp in reversed(fdata.get("stamps", ())):
+        r = _stamp_pixel_rect(stamp, dx0, dy0, dw, dh)
+        if r is not None and r[0] <= mx <= r[2] and r[1] <= my <= r[3]:
+            return ("stamp", stamp.get("id", ""))
     for st in reversed(fdata.get("strokes", ())):
         if _hit_test_stroke(st, mx, my, dx0, dy0, dw, dh, u_scale):
             return ("stroke", st.get("id", ""))
@@ -173,6 +179,10 @@ def _annots_in_rect(fdata, rx0, ry0, rx1, ry1, dx0, dy0, dw, dh, u_scale):
         bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
         if _rects_intersect(xa, ya, xb, yb, bx0, by0, bx1, by1):
             res.add(("text", tobj.get("id", "")))
+    for stamp in fdata.get("stamps", ()):
+        r = _stamp_pixel_rect(stamp, dx0, dy0, dw, dh)
+        if r is not None and _rects_intersect(xa, ya, xb, yb, r[0], r[1], r[2], r[3]):
+            res.add(("stamp", stamp.get("id", "")))
     for st in fdata.get("strokes", ()):
         pad = max(4.0 * u_scale, float(st.get("width", 3.0)) * u_scale * 0.5)
         r = _stroke_pixel_rect(st, dx0, dy0, dw, dh, pad_px=pad)
@@ -195,6 +205,11 @@ def _compute_selection_bounds_px(fdata, sel_ids, dx0, dy0, dw, dh, u_scale):
         if ("text", tobj.get("id", "")) in sel_ids:
             bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
             rects.append((bx0, by0, bx1, by1))
+    for stamp in fdata.get("stamps", ()):
+        if ("stamp", stamp.get("id", "")) in sel_ids:
+            r = _stamp_pixel_rect(stamp, dx0, dy0, dw, dh)
+            if r is not None:
+                rects.append(r)
     if not rects:
         return None
     sx0 = min(r[0] for r in rects)
@@ -212,7 +227,7 @@ def _compute_selection_bounds_px(fdata, sel_ids, dx0, dy0, dw, dh, u_scale):
 
 
 def _snapshot_selected_annots(fdata, sel_ids):
-    snap = {"strokes": {}, "texts": {}}
+    snap = {"strokes": {}, "texts": {}, "stamps": {}}
     if not fdata or not sel_ids:
         return snap
     for st in fdata.get("strokes", ()):
@@ -226,6 +241,15 @@ def _snapshot_selected_annots(fdata, sel_ids):
         tid = tobj.get("id", "")
         if ("text", tid) in sel_ids:
             snap["texts"][tid] = (float(tobj.get("u", 0.5)), float(tobj.get("v", 0.5)), float(tobj.get("size", 14.0)))
+    for stamp in fdata.get("stamps", ()):
+        stid = stamp.get("id", "")
+        if ("stamp", stid) in sel_ids:
+            snap["stamps"][stid] = (
+                float(stamp.get("u", 0.5)),
+                float(stamp.get("v", 0.5)),
+                float(stamp.get("scale", 0.14)),
+                float(stamp.get("rot", 0.0)),
+            )
     return snap
 
 
@@ -244,6 +268,12 @@ def _restore_selected_annots(fdata, snap):
         if tid in t_map:
             u0, v0, sz0 = t_map[tid]
             tobj["u"], tobj["v"], tobj["size"] = u0, v0, sz0
+    st_map = snap.get("stamps", {})
+    for stamp in fdata.get("stamps", ()):
+        stid = stamp.get("id", "")
+        if stid in st_map:
+            u0, v0, sc0, rot0 = st_map[stid]
+            stamp["u"], stamp["v"], stamp["scale"], stamp["rot"] = u0, v0, sc0, rot0
 
 
 def _apply_rotate_snapshot(fdata, snap, cx, cy, dx0, dy0, dw, dh, angle_rad):
@@ -285,6 +315,409 @@ def _apply_rotate_snapshot(fdata, snap, cx, cy, dx0, dy0, dw, dh, angle_rad):
             nu, nv = _rot_uv(u0, v0)
             tobj["u"] = max(0.01, min(0.99, nu))
             tobj["v"] = max(0.01, min(0.99, nv))
+
+    st_map = snap.get("stamps", {})
+    for stamp in fdata.get("stamps", ()):
+        stid = stamp.get("id", "")
+        if stid in st_map:
+            u0, v0, _sc0, rot0 = st_map[stid]
+            nu, nv = _rot_uv(u0, v0)
+            stamp["u"] = max(0.01, min(0.99, nu))
+            stamp["v"] = max(0.01, min(0.99, nv))
+            stamp["rot"] = rot0 + angle_rad
+
+
+STAMP_SIZE_PRESETS = (
+    ("SMALL", "Small", 0.14),
+    ("MEDIUM", "Medium", 0.24),
+    ("LARGE", "Large", 0.38),
+)
+STAMP_POS_PRESETS = (
+    ("TL", "Top Left"),
+    ("TC", "Top Center"),
+    ("TR", "Top Right"),
+    ("C", "Center"),
+    ("BL", "Bottom Left"),
+    ("BC", "Bottom Center"),
+    ("BR", "Bottom Right"),
+)
+
+
+def _stamp_preset_uv(pos_id, scale, aspect, img_aspect=1.0, pad=0.04):
+    half_u = max(0.02, float(scale) * 0.5)
+    half_v = max(0.02, float(scale) * float(aspect) * float(img_aspect) * 0.5)
+    if "L" in pos_id:
+        u = min(0.5, pad + half_u)
+    elif "R" in pos_id:
+        u = max(0.5, 1.0 - pad - half_u)
+    else:
+        u = 0.5
+    if "T" in pos_id:
+        v = max(0.5, 1.0 - pad - half_v)
+    elif "B" in pos_id:
+        v = min(0.5, pad + half_v)
+    else:
+        v = 0.5
+    return max(0.02, min(0.98, u)), max(0.02, min(0.98, v))
+
+
+def _stamp_corners_px(stamp, dx0, dy0, dw, dh):
+    cx = dx0 + float(stamp.get("u", 0.5)) * dw
+    cy = dy0 + float(stamp.get("v", 0.5)) * dh
+    sw = max(8.0, float(stamp.get("scale", 0.14)) * dw)
+    sh = max(8.0, sw * float(stamp.get("aspect", 1.0)))
+    hw, hh = sw * 0.5, sh * 0.5
+    rot = float(stamp.get("rot", 0.0))
+    cos_a, sin_a = math.cos(rot), math.sin(rot)
+    corners = []
+    for lx, ly in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+        corners.append((cx + lx * cos_a - ly * sin_a, cy + lx * sin_a + ly * cos_a))
+    return corners, cx, cy, sw, sh, cos_a, sin_a
+
+
+def _stamp_pixel_rect(stamp, dx0, dy0, dw, dh):
+    corners, *_ = _stamp_corners_px(stamp, dx0, dy0, dw, dh)
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _decode_packbits(data, expected_len):
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n and len(out) < expected_len:
+        b = data[i]
+        i += 1
+        if b < 128:
+            cnt = min(b + 1, n - i, expected_len - len(out))
+            out.extend(data[i:i + cnt])
+            i += b + 1
+        elif b > 128:
+            cnt = min(257 - b, expected_len - len(out))
+            if i < n:
+                out.extend(bytes((data[i],)) * cnt)
+            i += 1
+    if len(out) < expected_len:
+        out.extend(b"\x00" * (expected_len - len(out)))
+    return bytes(out[:expected_len])
+
+
+def _extract_tysh_text(extra_bytes):
+    idx = extra_bytes.find(b"TySh")
+    if idx < 0:
+        return None
+    blob = extra_bytes[idx:]
+    # EngineData often stores UTF-16BE text in parens after /Text (FEFF...)
+    m = re.search(rb"/Text\s*\(\xfe\xff(.*?)\)", blob, re.DOTALL)
+    if m:
+        raw = m.group(1)
+        raw = raw.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\").replace(b"\\r", b"\n")
+        try:
+            return raw.decode("utf-16-be", errors="replace").replace("\r", " ").strip()
+        except Exception:
+            pass
+    # Fallback: UTF-16BE string in TySh header
+    m2 = re.search(rb"\xfe\xff([^\x00]{2,}|(?:.|\n){2,120}?)\x00\x00", blob)
+    if m2:
+        try:
+            txt = m2.group(1).decode("utf-16-be", errors="ignore").strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_layered_tiff(path):
+    """Parse Photoshop ImageSourceData (Tag 37724) from a layered TIFF into (rgba_f32, w, h, fields)."""
+    try:
+        with open(path, "rb") as f:
+            buf = f.read()
+    except Exception:
+        return None, 0, 0, []
+    if len(buf) < 8:
+        return None, 0, 0, []
+    endian_tag = buf[:2]
+    if endian_tag == b"II":
+        ep = "<"
+    elif endian_tag == b"MM":
+        ep = ">"
+    else:
+        return None, 0, 0, []
+    magic = struct.unpack_from(ep + "H", buf, 2)[0]
+    doc_w, doc_h = 0, 0
+    psd_blob = None
+    if magic == 42:
+        ifd_off = struct.unpack_from(ep + "I", buf, 4)[0]
+        if ifd_off + 2 <= len(buf):
+            cnt = struct.unpack_from(ep + "H", buf, ifd_off)[0]
+            pos = ifd_off + 2
+            for _ in range(cnt):
+                if pos + 12 > len(buf):
+                    break
+                tag, ftype, fcount, val_off = struct.unpack_from(ep + "HHII", buf, pos)
+                pos += 12
+                if tag == 256:
+                    doc_w = val_off if ftype == 4 else (struct.unpack_from(ep + "H", buf, pos - 4)[0])
+                elif tag == 257:
+                    doc_h = val_off if ftype == 4 else (struct.unpack_from(ep + "H", buf, pos - 4)[0])
+                elif tag == 37724 and fcount > 4 and val_off + fcount <= len(buf):
+                    psd_blob = buf[val_off:val_off + fcount]
+    elif magic == 43 and len(buf) >= 16:
+        ifd_off = struct.unpack_from(ep + "Q", buf, 8)[0]
+        if ifd_off + 8 <= len(buf):
+            cnt = struct.unpack_from(ep + "Q", buf, ifd_off)[0]
+            pos = ifd_off + 8
+            for _ in range(cnt):
+                if pos + 20 > len(buf):
+                    break
+                tag, ftype, fcount, val_off = struct.unpack_from(ep + "HHQQ", buf, pos)
+                pos += 20
+                if tag == 256:
+                    doc_w = int(val_off)
+                elif tag == 257:
+                    doc_h = int(val_off)
+                elif tag == 37724 and fcount > 8 and val_off + fcount <= len(buf):
+                    psd_blob = buf[val_off:val_off + fcount]
+
+    if not psd_blob or not psd_blob.startswith(b"Adobe Photoshop Document Data Block\x00"):
+        return None, doc_w, doc_h, []
+
+    doc_w = max(1, int(doc_w or 512))
+    doc_h = max(1, int(doc_h or 512))
+    # Detect 8BIM endianness (usually big-endian '8BIM', little-endian 'MIB8' on some Windows exports)
+    p = len(b"Adobe Photoshop Document Data Block\x00")
+    ps_ep = ">"
+    if b"MIB8" in psd_blob[p:p + 64] and b"8BIM" not in psd_blob[p:p + 64]:
+        ps_ep = "<"
+    sig = b"8BIM" if ps_ep == ">" else b"MIB8"
+
+    layr_data = None
+    while p + 12 <= len(psd_blob):
+        if psd_blob[p:p + 4] != sig:
+            p += 1
+            continue
+        key = psd_blob[p + 4:p + 8]
+        blk_len = struct.unpack_from(ps_ep + "I", psd_blob, p + 8)[0]
+        blk_start = p + 12
+        blk_end = min(len(psd_blob), blk_start + blk_len)
+        if key in (b"Layr", b"Lr16", b"Lr32"):
+            layr_data = psd_blob[blk_start:blk_end]
+            break
+        p = blk_end + (blk_len & 1)
+
+    if not layr_data or len(layr_data) < 2:
+        return None, doc_w, doc_h, []
+
+    lp = 0
+    layer_count = struct.unpack_from(ps_ep + "h", layr_data, lp)[0]
+    lp += 2
+    n_layers = abs(layer_count)
+    records = []
+    for _ in range(n_layers):
+        if lp + 18 > len(layr_data):
+            break
+        top, left, bottom, right, n_ch = struct.unpack_from(ps_ep + "iiiiH", layr_data, lp)
+        lp += 18
+        ch_info = []
+        for _c in range(n_ch):
+            if lp + 6 > len(layr_data):
+                break
+            cid, clen = struct.unpack_from(ps_ep + "hI", layr_data, lp)
+            lp += 6
+            ch_info.append((cid, clen))
+        if lp + 16 > len(layr_data):
+            break
+        _bm_sig = layr_data[lp:lp + 4]
+        _bm = layr_data[lp + 4:lp + 8]
+        opacity, _clip, flags, _filler = struct.unpack_from("BBBB", layr_data, lp + 8)
+        extra_len = struct.unpack_from(ps_ep + "I", layr_data, lp + 12)[0]
+        lp += 16
+        extra_end = min(len(layr_data), lp + extra_len)
+        extra = layr_data[lp:extra_end]
+        lp = extra_end
+
+        # Parse mask + blending ranges + Pascal name + additional layer info
+        ep_pos = 0
+        if ep_pos + 4 <= len(extra):
+            mask_len = struct.unpack_from(ps_ep + "I", extra, ep_pos)[0]
+            ep_pos += 4 + mask_len
+        if ep_pos + 4 <= len(extra):
+            rng_len = struct.unpack_from(ps_ep + "I", extra, ep_pos)[0]
+            ep_pos += 4 + rng_len
+        lname = f"Layer {len(records) + 1}"
+        if ep_pos < len(extra):
+            plen = extra[ep_pos]
+            raw_name = extra[ep_pos + 1:ep_pos + 1 + plen]
+            try:
+                dec = raw_name.decode("latin-1", errors="replace").strip()
+                if dec:
+                    lname = dec
+            except Exception:
+                pass
+            ep_pos += ((plen + 4) // 4) * 4
+
+        # Check Unicode layer name ('luni') & TySh text layer
+        luni_idx = extra.find(b"luni", ep_pos)
+        if luni_idx >= 0 and luni_idx + 12 <= len(extra):
+            ulen = struct.unpack_from(ps_ep + "I", extra, luni_idx + 8)[0]
+            ubytes = extra[luni_idx + 12:luni_idx + 12 + ulen * 2]
+            try:
+                uname = ubytes.decode("utf-16-be" if ps_ep == ">" else "utf-16-le", errors="ignore").rstrip("\x00").strip()
+                if uname:
+                    lname = uname
+            except Exception:
+                pass
+
+        tysh_txt = _extract_tysh_text(extra)
+        is_text = (tysh_txt is not None)
+        hidden = bool(flags & 0x02)
+        records.append({
+            "name": lname,
+            "top": top, "left": left, "bottom": bottom, "right": right,
+            "ch_info": ch_info, "opacity": opacity / 255.0, "hidden": hidden,
+            "is_text": is_text, "text": tysh_txt or "",
+        })
+
+    # Extract channel pixel data for each layer record in order
+    fields = []
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    canvas = _np.zeros((doc_h, doc_w, 4), dtype=_np.float32) if _np is not None else None
+    has_raster = False
+
+    for rec in records:
+        lw = max(0, rec["right"] - rec["left"])
+        lh = max(0, rec["bottom"] - rec["top"])
+        ch_planes = {}
+        for cid, clen in rec["ch_info"]:
+            cdata = layr_data[lp:lp + clen]
+            lp += clen
+            if rec["hidden"] or rec["is_text"] or canvas is None or lw <= 0 or lh <= 0 or len(cdata) < 2:
+                continue
+            comp = struct.unpack_from(ps_ep + "H", cdata, 0)[0]
+            raw_px = None
+            if comp == 0:
+                raw_px = cdata[2:2 + lw * lh]
+            elif comp == 1 and len(cdata) >= 2 + lh * 2:
+                row_lens = struct.unpack_from(ps_ep + f"{lh}H", cdata, 2)
+                rpos = 2 + lh * 2
+                rows_out = bytearray()
+                for rl in row_lens:
+                    rows_out.extend(_decode_packbits(cdata[rpos:rpos + rl], lw))
+                    rpos += rl
+                raw_px = bytes(rows_out)
+            if raw_px is not None and len(raw_px) == lw * lh:
+                ch_planes[cid] = _np.frombuffer(raw_px, dtype=_np.uint8).reshape((lh, lw)).astype(_np.float32) / 255.0
+
+        if rec["hidden"]:
+            continue
+
+        if rec["is_text"]:
+            cx = (rec["left"] + rec["right"]) * 0.5
+            cy = (rec["top"] + rec["bottom"]) * 0.5
+            default_txt = today_str if "date" in rec["name"].lower() else (rec["text"] or rec["name"])
+            fields.append({
+                "name": rec["name"],
+                "text": default_txt,
+                "u": _clamp01(cx / doc_w) if lw > 0 else 0.5,
+                "v": _clamp01(1.0 - cy / doc_h) if lh > 0 else 0.2,
+                "h_frac": max(0.06, min(0.45, lh / doc_h)) if lh > 0 else 0.16,
+                "color": [1.0, 1.0, 1.0, 1.0],
+            })
+            continue
+
+        if canvas is not None and lw > 0 and lh > 0 and (0 in ch_planes or 1 in ch_planes or 2 in ch_planes):
+            r_p = ch_planes.get(0, _np.zeros((lh, lw), dtype=_np.float32))
+            g_p = ch_planes.get(1, r_p)
+            b_p = ch_planes.get(2, r_p)
+            a_p = ch_planes.get(-1, _np.ones((lh, lw), dtype=_np.float32)) * rec["opacity"]
+            x0, y0 = max(0, rec["left"]), max(0, rec["top"])
+            x1, y1 = min(doc_w, rec["right"]), min(doc_h, rec["bottom"])
+            if x1 > x0 and y1 > y0:
+                sx0, sy0 = x0 - rec["left"], y0 - rec["top"]
+                sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
+                src_rgba = _np.stack(
+                    [r_p[sy0:sy1, sx0:sx1], g_p[sy0:sy1, sx0:sx1], b_p[sy0:sy1, sx0:sx1], a_p[sy0:sy1, sx0:sx1]],
+                    axis=-1,
+                )
+                dst = canvas[y0:y1, x0:x1]
+                sa = src_rgba[:, :, 3:4]
+                da = dst[:, :, 3:4]
+                out_a = sa + da * (1.0 - sa)
+                safe_a = _np.maximum(out_a, 1e-6)
+                out_rgb = (src_rgba[:, :, :3] * sa + dst[:, :, :3] * da * (1.0 - sa)) / safe_a
+                canvas[y0:y1, x0:x1, :3] = _np.where(out_a > 1e-6, out_rgb, 0.0)
+                canvas[y0:y1, x0:x1, 3:4] = out_a
+                has_raster = True
+
+    if canvas is not None and has_raster:
+        # Flip vertically for OpenGL bottom-up UV coordinates
+        return _np.ascontiguousarray(canvas[::-1, :, :]), doc_w, doc_h, fields
+    return None, doc_w, doc_h, fields
+
+
+def _load_stamp_asset(path):
+    norm_p = os.path.normpath(path)
+    cached = STATE.stamp_asset_cache.get(norm_p)
+    if cached is not None:
+        return cached
+    rgba_f32 = None
+    w, h = 0, 0
+    fields = []
+    ext = os.path.splitext(norm_p)[1].lower()
+    if ext in (".tif", ".tiff"):
+        rgba_f32, w, h, fields = _parse_layered_tiff(norm_p)
+    tex = None
+    if rgba_f32 is not None and w > 0 and h > 0:
+        tex = _make_gpu_texture_from_rgba(rgba_f32.ravel().tobytes(), w, h)
+    else:
+        # Load flat image with alpha (PNG/TIFF) via cv2 if available, else _load_image_tex
+        if _cv2 is not None and _np is not None and os.path.isfile(norm_p):
+            try:
+                data = _np.fromfile(norm_p, dtype=_np.uint8)
+                frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                if frm is not None:
+                    h, w = frm.shape[:2]
+                    if max(w, h) > 1024:
+                        sc = 1024.0 / float(max(w, h))
+                        frm = _cv2.resize(frm, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=_cv2.INTER_AREA)
+                        h, w = frm.shape[:2]
+                    if frm.ndim == 2:
+                        rgba = _cv2.cvtColor(frm, _cv2.COLOR_GRAY2RGBA)
+                    elif frm.shape[2] == 3:
+                        rgba = _cv2.cvtColor(frm, _cv2.COLOR_BGR2RGBA)
+                    else:
+                        rgba = _cv2.cvtColor(frm, _cv2.COLOR_BGRA2RGBA)
+                    rgba_f32 = _np.ascontiguousarray(rgba[::-1, :, :].astype(_np.float32) / 255.0)
+                    tex = _make_gpu_texture_from_rgba(rgba_f32.ravel().tobytes(), w, h)
+            except Exception:
+                pass
+        if tex is None:
+            entry = _load_image_tex(norm_p, max_dim=1024)
+            if entry is not None:
+                tex, w, h, _ = entry
+    if w <= 0 or h <= 0:
+        w, h = 512, 256
+    if not fields:
+        fields = [{
+            "name": "Date",
+            "text": datetime.date.today().strftime("%Y-%m-%d"),
+            "u": 0.5,
+            "v": 0.18,
+            "h_frac": 0.18,
+            "color": [1.0, 1.0, 1.0, 1.0],
+        }]
+    asset = {
+        "tex": tex,
+        "w": int(w),
+        "h": int(h),
+        "aspect": float(h) / max(1.0, float(w)),
+        "fields": fields,
+        "rgba": rgba_f32,
+    }
+    STATE.stamp_asset_cache[norm_p] = asset
+    return asset
 
 MAX_THUMB_TEX = 150
 MAX_SCRUB_TEX = 120
@@ -715,7 +1148,11 @@ class UI:
 
     def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0)):
         if tex is not None and x1 > x0 and y1 > y0:
-            self._images.append((tex, x0, y0, x1, y1, uv))
+            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv))
+
+    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0)):
+        if tex is not None:
+            self._images.append((tex, (p0, p1, p2, p3), uv))
 
     def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False):
         if not txt:
@@ -760,13 +1197,13 @@ class UI:
 
         if self._images:
             img_shader = gpu.shader.from_builtin("IMAGE")
-            for tex, x0, y0, x1, y1, uv in self._images:
+            for tex, quad_pts, uv in self._images:
                 u0, v0, u1, v1 = uv
                 try:
                     batch = batch_for_shader(
                         img_shader, "TRI_FAN",
                         {
-                            "pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
+                            "pos": quad_pts,
                             "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
                         },
                     )
@@ -1344,6 +1781,8 @@ class BrowserState:
         self.max_scroll = 0.0
         self.selected_path = ""
         self.selected_paths = set()
+        self.selection_order = []
+        self._renumbered_field_indices = set()
         self.anchor_path = ""
         self.show_preview = True
         self.area_panes = {}      # area_ptr -> [show_grid, show_preview]
@@ -1387,6 +1826,10 @@ class BrowserState:
         self.compare_key = None
         self.dragging_compare = False
 
+        # Sequence mode state
+        self.sequence_mode = False
+        self.sequence_segments = []
+
         # Caches & progressive loading
         self.decoder = VideoDecoder()
         self.thumb_cache = TextureLRUCache(MAX_THUMB_TEX)
@@ -1417,6 +1860,8 @@ class BrowserState:
         self._last_text_click = (0.0, "")
         self._text_seq = 0
         self._stroke_seq = 0
+        self._stamp_seq = 0
+        self.stamp_asset_cache = {}
 
         # Recent & Starred folders
         self.recent_folders = []
@@ -1578,7 +2023,7 @@ class BrowserState:
             frames = mdata.get("frames", {}) if isinstance(mdata, dict) else {}
             for fkey in list(frames.keys()):
                 fdata = frames[fkey]
-                if not fdata.get("strokes") and not fdata.get("texts"):
+                if not fdata.get("strokes") and not fdata.get("texts") and not fdata.get("stamps"):
                     frames.pop(fkey, None)
             if not frames:
                 self.annotations.pop(mkey, None)
@@ -1598,27 +2043,101 @@ class BrowserState:
         except Exception as e:
             print(f"[MediaBrowser] Failed to save annotations: {e}")
 
+    def get_annot_ranges(self, filename):
+        mdata = self.annotations.get(filename)
+        if not mdata:
+            return []
+        res = []
+        for fkey, fdata in mdata.get("frames", {}).items():
+            if fdata.get("strokes") or fdata.get("texts") or fdata.get("stamps"):
+                try:
+                    sf = int(fkey)
+                    ef = max(sf, int(fdata.get("end_frame", sf)))
+                    res.append((sf, ef, fdata))
+                except Exception:
+                    pass
+        res.sort(key=lambda x: (x[0], x[1]))
+        return res
+
+    def get_active_annots(self, filename, frame_idx):
+        fi = int(frame_idx)
+        return [(sf, ef, fd) for sf, ef, fd in self.get_annot_ranges(filename) if sf <= fi <= ef]
+
+    def get_merged_active_annot(self, filename, frame_idx):
+        active = self.get_active_annots(filename, frame_idx)
+        if not active:
+            return None
+        if len(active) == 1:
+            self.ensure_annot_ids(active[0][2])
+            return active[0][2]
+        strokes = []
+        texts = []
+        stamps = []
+        for _sf, _ef, fd in active:
+            self.ensure_annot_ids(fd)
+            strokes.extend(fd.get("strokes", ()))
+            texts.extend(fd.get("texts", ()))
+            stamps.extend(fd.get("stamps", ()))
+        return {
+            "frame": int(frame_idx),
+            "strokes": strokes,
+            "texts": texts,
+            "stamps": stamps,
+        }
+
+    def set_annot_range(self, filename, old_start, new_start, new_end, save=True):
+        mdata = self.annotations.get(filename)
+        if not mdata:
+            return False
+        frames = mdata.get("frames", {})
+        old_key = str(int(old_start))
+        fdata = frames.get(old_key)
+        if fdata is None:
+            return False
+        ns = max(0, int(new_start))
+        ne = max(ns, int(new_end))
+        use_fps = float(mdata.get("fps") or 24.0)
+        fdata["frame"] = ns
+        fdata["end_frame"] = ne
+        fdata["timecode"] = _frame_to_timecode(ns, use_fps)
+        if ns != int(old_start):
+            frames.pop(old_key, None)
+            new_key = str(ns)
+            existing = frames.get(new_key)
+            if existing is not None and existing is not fdata:
+                existing.setdefault("strokes", []).extend(fdata.get("strokes", ()))
+                existing.setdefault("texts", []).extend(fdata.get("texts", ()))
+                existing.setdefault("stamps", []).extend(fdata.get("stamps", ()))
+                existing["frame"] = ns
+                existing["end_frame"] = max(int(existing.get("end_frame", ns)), ne)
+                existing["timecode"] = _frame_to_timecode(ns, use_fps)
+            else:
+                frames[new_key] = fdata
+        if save:
+            self.save_annotations()
+        return True
+
     def get_frame_annot(self, filename, frame_idx, create=False, fps=24.0):
+        if not create:
+            return self.get_merged_active_annot(filename, frame_idx)
         fkey = str(int(frame_idx))
         mdata = self.annotations.get(filename)
         if mdata is None:
-            if not create:
-                return None
             mdata = {"fps": float(fps or 24.0), "frames": {}}
             self.annotations[filename] = mdata
         frames = mdata.setdefault("frames", {})
         fdata = frames.get(fkey)
-        if fdata is None and create:
+        if fdata is None:
             use_fps = float(fps or mdata.get("fps") or 24.0)
             fdata = {
                 "frame": int(frame_idx),
                 "timecode": _frame_to_timecode(frame_idx, use_fps),
                 "strokes": [],
                 "texts": [],
+                "stamps": [],
             }
             frames[fkey] = fdata
-        if fdata is not None:
-            self.ensure_annot_ids(fdata)
+        self.ensure_annot_ids(fdata)
         return fdata
 
     def ensure_annot_ids(self, fdata):
@@ -1632,6 +2151,10 @@ class BrowserState:
             if not tobj.get("id"):
                 self._text_seq += 1
                 tobj["id"] = f"t_{int(time.time() * 1000)}_{self._text_seq}"
+        for stmp in fdata.get("stamps", ()):
+            if not stmp.get("id"):
+                self._stamp_seq += 1
+                stmp["id"] = f"st_{int(time.time() * 1000)}_{self._stamp_seq}"
 
     def get_annotated_frames(self, filename):
         mdata = self.annotations.get(filename)
@@ -1639,7 +2162,7 @@ class BrowserState:
             return []
         res = []
         for fkey, fdata in mdata.get("frames", {}).items():
-            if fdata.get("strokes") or fdata.get("texts"):
+            if fdata.get("strokes") or fdata.get("texts") or fdata.get("stamps"):
                 try:
                     res.append(int(fkey))
                 except Exception:
@@ -1665,12 +2188,16 @@ class BrowserState:
         return obj
 
     def delete_text(self, filename, frame_idx, tid):
-        fdata = self.get_frame_annot(filename, frame_idx, create=False)
-        if not fdata:
+        active = self.get_active_annots(filename, frame_idx)
+        if not active:
             return False
-        before = len(fdata.get("texts", []))
-        fdata["texts"] = [t for t in fdata.get("texts", []) if t.get("id") != tid]
-        if len(fdata["texts"]) != before:
+        changed = False
+        for _sf, _ef, fdata in active:
+            before = len(fdata.get("texts", []))
+            fdata["texts"] = [t for t in fdata.get("texts", []) if t.get("id") != tid]
+            if len(fdata["texts"]) != before:
+                changed = True
+        if changed:
             self.selected_annot_ids.discard(("text", tid))
             if self.selected_text_id == tid:
                 self.selected_text_id = ""
@@ -1683,27 +2210,147 @@ class BrowserState:
     def delete_selected_annots(self, filename, frame_idx):
         if not self.selected_annot_ids:
             return False
-        fdata = self.get_frame_annot(filename, frame_idx, create=False)
-        if not fdata:
+        active = self.get_active_annots(filename, frame_idx)
+        if not active:
             self.selected_annot_ids.clear()
             return False
-        before_s = len(fdata.get("strokes", []))
-        before_t = len(fdata.get("texts", []))
-        fdata["strokes"] = [
-            st for st in fdata.get("strokes", [])
-            if ("stroke", st.get("id", "")) not in self.selected_annot_ids
-        ]
-        fdata["texts"] = [
-            t for t in fdata.get("texts", [])
-            if ("text", t.get("id", "")) not in self.selected_annot_ids
-        ]
-        changed = (len(fdata["strokes"]) != before_s) or (len(fdata["texts"]) != before_t)
+        changed = False
+        del_groups = set()
+        for _sf, _ef, fdata in active:
+            before_s = len(fdata.get("strokes", []))
+            before_t = len(fdata.get("texts", []))
+            before_st = len(fdata.get("stamps", []))
+            for stmp in fdata.get("stamps", ()):
+                if ("stamp", stmp.get("id", "")) in self.selected_annot_ids and stmp.get("group_id"):
+                    del_groups.add(stmp.get("group_id"))
+            fdata["strokes"] = [
+                st for st in fdata.get("strokes", [])
+                if ("stroke", st.get("id", "")) not in self.selected_annot_ids
+            ]
+            fdata["texts"] = [
+                t for t in fdata.get("texts", [])
+                if ("text", t.get("id", "")) not in self.selected_annot_ids
+            ]
+            fdata["stamps"] = [
+                stmp for stmp in fdata.get("stamps", [])
+                if ("stamp", stmp.get("id", "")) not in self.selected_annot_ids
+            ]
+            if (
+                len(fdata["strokes"]) != before_s
+                or len(fdata["texts"]) != before_t
+                or len(fdata.get("stamps", [])) != before_st
+            ):
+                changed = True
+        if del_groups:
+            sel_items = self.get_selected_items()
+            for it in sel_items:
+                if it["name"] == filename:
+                    continue
+                for fkey, ofd in (self.annotations.get(it["name"], {}).get("frames", {}) or {}).items():
+                    ost = ofd.get("stamps", [])
+                    if ost:
+                        nb = len(ost)
+                        ofd["stamps"] = [s for s in ost if s.get("group_id") not in del_groups]
+                        if len(ofd["stamps"]) != nb:
+                            changed = True
         self.selected_annot_ids.clear()
         self.selected_text_id = ""
         self.editing_text_id = ""
         if changed:
             self.save_annotations()
         return changed
+
+    def add_stamp_to_selected(self, stamp_path, fields=None, pos_id="TL", scale=0.14):
+        norm_p = os.path.normpath(stamp_path)
+        asset = _load_stamp_asset(norm_p)
+        aspect = asset["aspect"]
+        base_fields = fields if fields is not None else asset["fields"]
+        self._stamp_seq += 1
+        group_id = f"sg_{int(time.time() * 1000)}_{self._stamp_seq}"
+        targets = self.get_selected_items_in_order()
+        if not targets:
+            cur = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
+            if cur:
+                targets = [cur]
+        if not targets:
+            return None, ""
+        u, v = _stamp_preset_uv(pos_id, scale, aspect)
+        active_id = None
+        for it in targets:
+            is_play = _item_is_playable(it)
+            if is_play:
+                f_idx = 0
+                if it.get("is_sequence"):
+                    tot_f = max(1, len(it.get("frames", ())))
+                elif it["path"] == self.selected_path:
+                    tot_f = max(1, self.preview_total_frames)
+                else:
+                    tot_f = max(1, int(self.decoder.get_meta(it["path"])[0] or 1))
+            else:
+                f_idx = 0
+                tot_f = 1
+            fps = self.preview_fps if it["path"] == self.selected_path else 24.0
+            self._stamp_seq += 1
+            st_id = f"st_{int(time.time() * 1000)}_{self._stamp_seq}"
+            st_dict = {
+                "id": st_id,
+                "group_id": group_id,
+                "path": norm_p,
+                "u": u,
+                "v": v,
+                "scale": float(scale),
+                "rot": 0.0,
+                "aspect": aspect,
+                "fields": [dict(f) for f in base_fields],
+            }
+            fdata = self.get_frame_annot(it["name"], f_idx, create=True, fps=fps)
+            if is_play and tot_f > 1:
+                fdata["end_frame"] = max(int(fdata.get("end_frame", f_idx)), tot_f - 1)
+            fdata.setdefault("stamps", []).append(st_dict)
+            if it["path"] == self.selected_path or active_id is None:
+                active_id = st_id
+        self.save_annotations()
+        return active_id, group_id
+
+    def sync_stamp_to_selected(self, src_stamp, sync_fields=True, skip_field_indices=None):
+        if not src_stamp:
+            return
+        gid = src_stamp.get("group_id", "")
+        spath = src_stamp.get("path", "")
+        sid = src_stamp.get("id", "")
+        skip_set = set(skip_field_indices or ())
+        src_fields = src_stamp.get("fields", ())
+        sel_items = self.get_selected_items()
+        if len(sel_items) <= 1:
+            self.save_annotations()
+            return
+        for it in sel_items:
+            mdata = self.annotations.get(it["name"])
+            if not mdata:
+                continue
+            for fdata in mdata.get("frames", {}).values():
+                for stmp in fdata.get("stamps", ()):
+                    if stmp.get("id") == sid:
+                        continue
+                    match = (gid and stmp.get("group_id") == gid) or (not gid and stmp.get("path") == spath)
+                    if match:
+                        stmp["u"] = float(src_stamp.get("u", 0.5))
+                        stmp["v"] = float(src_stamp.get("v", 0.5))
+                        stmp["scale"] = float(src_stamp.get("scale", 0.14))
+                        stmp["rot"] = float(src_stamp.get("rot", 0.0))
+                        if sync_fields:
+                            if skip_set:
+                                dst_fields = stmp.get("fields", [])
+                                merged_f = []
+                                for fi, sf in enumerate(src_fields):
+                                    if fi in skip_set and fi < len(dst_fields):
+                                        merged_f.append(dict(dst_fields[fi]))
+                                    else:
+                                        merged_f.append(dict(sf))
+                                stmp["fields"] = merged_f
+                            else:
+                                stmp["fields"] = [dict(f) for f in src_fields]
+        self.save_annotations()
 
     def recolor_selected_annots(self, filename, frame_idx, rgba):
         target_ids = set(self.selected_annot_ids)
@@ -1757,7 +2404,13 @@ class BrowserState:
         mdata = self.annotations.get(filename)
         if not mdata:
             return False
-        if mdata.get("frames", {}).pop(str(int(frame_idx)), None) is not None:
+        frames = mdata.get("frames", {})
+        popped = frames.pop(str(int(frame_idx)), None)
+        if popped is None:
+            active = self.get_active_annots(filename, frame_idx)
+            if active:
+                popped = frames.pop(str(active[-1][0]), None)
+        if popped is not None:
             self.selected_annot_ids.clear()
             self.annot_marquee = None
             self.selected_text_id = ""
@@ -1777,7 +2430,14 @@ class BrowserState:
         return False
 
     def undo_frame_annot(self, filename, frame_idx):
-        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        mdata = self.annotations.get(filename)
+        if not mdata:
+            return False
+        fdata = mdata.get("frames", {}).get(str(int(frame_idx)))
+        if not fdata:
+            active = self.get_active_annots(filename, frame_idx)
+            if active:
+                fdata = active[-1][2]
         if not fdata:
             return False
         if fdata.get("texts"):
@@ -1955,6 +2615,7 @@ class BrowserState:
         self.filtered_items = res
         vis_paths = {it["path"] for it in res}
         self.selected_paths.intersection_update(vis_paths)
+        self.selection_order = [p for p in self.selection_order if p in self.selected_paths]
         if self.anchor_path and self.anchor_path not in vis_paths:
             self.anchor_path = ""
 
@@ -2002,8 +2663,11 @@ class BrowserState:
     def clear_preview(self):
         self.preview_playing = False
         self.compare_mode = False
+        self.sequence_mode = False
+        self.sequence_segments = []
         self.selected_path = ""
         self.selected_paths.clear()
+        self.selection_order.clear()
         self.anchor_path = ""
         self.preview_entry = None
         self.preview_key = None
@@ -2048,6 +2712,8 @@ class BrowserState:
         sel = self.get_selected_items()
         if len(sel) != 2:
             return False
+        self.sequence_mode = False
+        self.sequence_segments = []
         self.compare_mode = True
         self.compare_split = 0.5
         self.preview_playing = False
@@ -2061,9 +2727,114 @@ class BrowserState:
         _ensure_prefetch_timer()
         return True
 
+    def _rebuild_sequence_segments(self):
+        sel = self.get_selected_items_in_order()
+        playable_sel = [it for it in sel if _item_is_playable(it)]
+        if len(playable_sel) < 2:
+            self.sequence_mode = False
+            self.sequence_segments = []
+            return False
+        segs = []
+        cursor = 0
+        for it in sel:
+            if _item_is_playable(it):
+                fc, fps = self._item_timeline_meta(it)
+            else:
+                fc, fps = 72, 24.0
+            segs.append({
+                "item": it,
+                "start": cursor,
+                "end": cursor + fc - 1,
+                "frames": fc,
+                "fps": fps,
+            })
+            cursor += fc
+        self.sequence_segments = segs
+        self.preview_total_frames = max(1, cursor)
+        self.preview_fps = segs[0]["fps"]
+        self.preview_frame = max(0, min(self.preview_total_frames - 1, self.preview_frame))
+        self.preview_norm_t = (
+            (self.preview_frame / (self.preview_total_frames - 1))
+            if self.preview_total_frames > 1 else 0.0
+        )
+        return True
+
+    def get_sequence_segments(self):
+        if not self.sequence_mode or len(self.sequence_segments) < 2:
+            return None
+        return self.sequence_segments
+
+    def resolve_sequence_frame(self, global_frame):
+        segs = self.get_sequence_segments()
+        if not segs:
+            return 0, None, int(global_frame)
+        gf = max(0, min(self.preview_total_frames - 1, int(global_frame)))
+        for idx, seg in enumerate(segs):
+            if seg["start"] <= gf <= seg["end"]:
+                return idx, seg, gf - seg["start"]
+        last = segs[-1]
+        return len(segs) - 1, last, max(0, last["frames"] - 1)
+
+    def get_active_preview_target(self):
+        segs = self.get_sequence_segments()
+        if segs is not None:
+            _idx, seg, local_f = self.resolve_sequence_frame(self.preview_frame)
+            if seg is not None:
+                return seg["item"], local_f, seg["fps"]
+        item = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
+        return item, self.preview_frame, self.preview_fps
+
+    def toggle_sequence(self):
+        if self.sequence_mode:
+            self.sequence_mode = False
+            self.sequence_segments = []
+            item = next((it for it in self.filtered_items if it["path"] == self.selected_path), None)
+            if item:
+                fc, fps = self._item_timeline_meta(item)
+                self.preview_total_frames = fc
+                self.preview_fps = fps
+                self.preview_frame = min(self.preview_frame, max(0, fc - 1))
+                self.preview_norm_t = (self.preview_frame / (fc - 1)) if fc > 1 else 0.0
+                self.load_preview_texture(item)
+                if _item_is_playable(item):
+                    _ensure_prefetch_timer()
+            return True
+
+        self.compare_mode = False
+        self.compare_entry = None
+        self.compare_key = None
+        self.sequence_mode = True
+        self.preview_playing = False
+        self.preview_frame = 0
+        self.preview_norm_t = 0.0
+        if not self._rebuild_sequence_segments():
+            return False
+        self.load_preview_texture(self.sequence_segments[0]["item"])
+        _ensure_prefetch_timer()
+        return True
+
     def get_selected_items(self):
         if self.selected_paths:
             return [it for it in self.filtered_items if it["path"] in self.selected_paths]
+        if self.selected_path:
+            return [it for it in self.filtered_items if it["path"] == self.selected_path]
+        return []
+
+    def get_selected_items_in_order(self):
+        if self.selected_paths:
+            by_path = {it["path"]: it for it in self.filtered_items}
+            ordered = []
+            seen = set()
+            for p in self.selection_order:
+                if p in self.selected_paths and p in by_path and p not in seen:
+                    ordered.append(by_path[p])
+                    seen.add(p)
+            for it in self.filtered_items:
+                p = it["path"]
+                if p in self.selected_paths and p not in seen:
+                    ordered.append(it)
+                    seen.add(p)
+            return ordered
         if self.selected_path:
             return [it for it in self.filtered_items if it["path"] == self.selected_path]
         return []
@@ -2079,18 +2850,27 @@ class BrowserState:
             idx_a = next((i for i, it in enumerate(self.filtered_items) if it["path"] == anchor), -1)
             idx_b = next((i for i, it in enumerate(self.filtered_items) if it["path"] == path), -1)
             if idx_a >= 0 and idx_b >= 0:
-                lo, hi = min(idx_a, idx_b), max(idx_a, idx_b)
-                range_paths = {it["path"] for it in self.filtered_items[lo:hi + 1]}
+                if idx_a <= idx_b:
+                    range_list = self.filtered_items[idx_a:idx_b + 1]
+                else:
+                    range_list = list(reversed(self.filtered_items[idx_b:idx_a + 1]))
+                range_paths = {it["path"] for it in range_list}
                 if toggle:
                     self.selected_paths |= range_paths
+                    for it in range_list:
+                        if it["path"] not in self.selection_order:
+                            self.selection_order.append(it["path"])
                 else:
                     self.selected_paths = range_paths
+                    self.selection_order = [it["path"] for it in range_list]
             else:
                 self.selected_paths = {path}
+                self.selection_order = [path]
                 self.anchor_path = path
         elif toggle:
             if path in self.selected_paths:
                 self.selected_paths.discard(path)
+                self.selection_order = [p for p in self.selection_order if p != path]
                 if self.selected_path == path:
                     nxt = next((it for it in self.filtered_items if it["path"] in self.selected_paths), None)
                     if nxt:
@@ -2103,15 +2883,27 @@ class BrowserState:
                     return
             else:
                 self.selected_paths.add(path)
+                if path not in self.selection_order:
+                    self.selection_order.append(path)
                 self.anchor_path = path
         else:
             self.selected_paths = {path}
+            self.selection_order = [path]
             self.anchor_path = path
 
         if len(self.selected_paths) != 2 and self.compare_mode:
             self.compare_mode = False
             self.compare_entry = None
             self.compare_key = None
+
+        if self.sequence_mode:
+            if not self._rebuild_sequence_segments():
+                self.sequence_mode = False
+                self.sequence_segments = []
+            else:
+                self.load_preview_texture(self.sequence_segments[0]["item"])
+                _ensure_prefetch_timer()
+                return
 
         if path != self.selected_path:
             self.preview_playing = False
@@ -2330,6 +3122,16 @@ class BrowserState:
             )
             return
 
+        segs = self.get_sequence_segments()
+        if segs is not None:
+            _idx, seg, local_f = self.resolve_sequence_frame(self.preview_frame)
+            if seg is not None:
+                self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
+                    seg["item"], local_f, self.preview_key, self.preview_entry,
+                    max_dim=PREVIEW_MAX_DIM,
+                )
+                return
+
         if not item:
             return
         self.preview_key, self.preview_entry = self._resolve_entry_at_frame(
@@ -2466,8 +3268,14 @@ def _playback_tick():
         STATE._play_timer_active = False
         return None
     pair = STATE.get_compare_pair()
+    segs = STATE.get_sequence_segments()
     item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-    playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+    if segs is not None:
+        playable = True
+    elif pair is not None:
+        playable = any(_item_is_playable(it) for it in pair)
+    else:
+        playable = _item_is_playable(item)
     if not playable:
         STATE.preview_playing = False
         STATE._play_timer_active = False
@@ -2522,6 +3330,23 @@ def _prefetch_tick():
         or STATE.dragging_compare
     ):
         return 0.15
+
+    segs = STATE.get_sequence_segments()
+    if segs is not None:
+        if STATE.preview_total_frames <= 1:
+            STATE._prefetch_timer_active = False
+            return None
+        for f_idx in _iter_prefetch_frames(STATE.preview_frame, STATE.preview_total_frames):
+            _si, seg, local_f = STATE.resolve_sequence_frame(f_idx)
+            tgt = seg["item"] if seg is not None else None
+            if tgt and _item_is_playable(tgt):
+                key = (tgt["path"], local_f, PREVIEW_MAX_DIM)
+                if key not in STATE.ram_jpeg_cache and key not in STATE.preview_cache._items:
+                    STATE._cache_frame_compressed(tgt, local_f, max_dim=PREVIEW_MAX_DIM)
+                    _tag_redraw_all()
+                    return 0.03
+        STATE._prefetch_timer_active = False
+        return None
 
     pair = STATE.get_compare_pair()
     if pair is not None:
@@ -2844,9 +3669,18 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     ix0 = px0 + pad
     ix1 = px1 - pad
     pair = STATE.get_compare_pair()
-    sel_items = STATE.get_selected_items()
+    segs = STATE.get_sequence_segments()
+    active_item, active_frame, _active_fps = STATE.get_active_preview_target()
+    if active_item is None:
+        active_item = item
+    sel_items = STATE.get_selected_items_in_order()
     annot_enabled = (pair is None)
-    playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
+    if segs is not None:
+        playable = True
+    elif pair is not None:
+        playable = any(_item_is_playable(it) for it in pair)
+    else:
+        playable = _item_is_playable(item)
     meta_h = 112.0 * u if playable else 82.0 * u
     top_bar_h = 24.0 * u + 4.0 * u
     iy0 = py0 + pad + meta_h
@@ -3065,7 +3899,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 if hx1 > hx0 and hy1 > hy0:
                     ui.hit(hx0, hy0, hx1, hy1, "mb_annot_canvas", img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
 
-            fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+            fdata = STATE.get_frame_annot(active_item["name"], active_frame, create=False)
             strokes = list(fdata.get("strokes", [])) if fdata else []
             if STATE.active_stroke is not None:
                 strokes.append(STATE.active_stroke)
@@ -3111,6 +3945,40 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
                 ui.text(tx_px, by0, by1, disp_str, tcol, size=tsize, align="LEFT", shadow=True)
                 ui.hit(bx0, by0, bx1, by1, "mb_annot_text", tid=tid, img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+
+            stamps = fdata.get("stamps", []) if fdata else []
+            for stmp in stamps:
+                stid = stmp.get("id", "")
+                corners, scx, scy, s_w, s_h, cos_a, sin_a = _stamp_corners_px(stmp, dx0, dy0, dw, dh)
+                xs = [c[0] for c in corners]
+                ys = [c[1] for c in corners]
+                if max(xs) < vx0 or min(xs) > vx1 or max(ys) < vy0 or min(ys) > vy1:
+                    continue
+                asset = _load_stamp_asset(stmp.get("path", ""))
+                if asset.get("tex") is not None:
+                    ui.image_quad(asset["tex"], corners[0], corners[1], corners[2], corners[3])
+                else:
+                    ui.poly(corners, (0.12, 0.14, 0.18, 0.78))
+                    ui.line(corners, THEME["LINE"], closed=True, width=1.4 * u)
+                is_st_sel = ("stamp", stid) in STATE.selected_annot_ids
+                if is_st_sel:
+                    ui.line(corners, sel_y, closed=True, width=1.6 * u)
+                for fld in stmp.get("fields", ()):
+                    ftxt = str(fld.get("text", "")).strip()
+                    if not ftxt:
+                        continue
+                    lu = (float(fld.get("u", 0.5)) - 0.5) * s_w
+                    lv = (float(fld.get("v", 0.5)) - 0.5) * s_h
+                    fx = scx + lu * cos_a - lv * sin_a
+                    fy = scy + lu * sin_a + lv * cos_a
+                    fsize = max(8, int(round(float(fld.get("h_frac", 0.16)) * s_h * 0.78)))
+                    fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+                    ui.text(fx, fy - fsize * 0.6, fy + fsize * 0.6, ftxt, fcol, size=fsize, align="CENTER", shadow=True)
+                ui.hit(
+                    min(xs), min(ys), max(xs), max(ys),
+                    "mb_annot_stamp", stid=stid,
+                    img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh,
+                )
 
             if STATE.annot_tool == "SELECT" and fdata and STATE.selected_annot_ids:
                 bounds = _compute_selection_bounds_px(fdata, STATE.selected_annot_ids, dx0, dy0, dw, dh, u)
@@ -3212,6 +4080,13 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             except Exception:
                 pass
 
+        if segs is not None:
+            seg_idx, cur_seg, local_f = STATE.resolve_sequence_frame(STATE.preview_frame)
+            seq_lbl = f"SEQ {seg_idx + 1}/{len(segs)}: {active_item.get('display_name', active_item['name'])} (f{local_f + 1}/{cur_seg['frames']})"
+            pill_w = min(ix1 - ix0 - 12.0 * u, max(160.0 * u, len(seq_lbl) * 6.5 * u + 16.0 * u))
+            ui.rrect(ix0 + 6.0 * u, iy1 - 24.0 * u, ix0 + 6.0 * u + pill_w, iy1 - 6.0 * u, (0.0, 0.0, 0.0, 0.72), r=3.0 * u)
+            ui.text(ix0 + 12.0 * u, iy1 - 24.0 * u, iy1 - 6.0 * u, seq_lbl, THEME["SEL_YELLOW"], size=10 * u, x1=ix0 + pill_w, align="LEFT")
+
     # Video / Sequence scrub bar + Play/Pause
     cur_y = iy0 - 8.0 * u
     if playable:
@@ -3235,40 +4110,95 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             # Live cache bar along bottom of scrub track (RAM JPEG or GPU cache)
             fc_tot = max(1, STATE.preview_total_frames)
             cache_dim = COMPARE_PREVIEW_DIM if pair is not None else PREVIEW_MAX_DIM
-            play_targets = (
-                [it for it in pair if _item_is_playable(it)] if pair is not None else [item]
-            )
             step_f = max(1, fc_tot // 96)
             bar_w = sx1 - sx0
-            for f_i in range(0, fc_tot, step_f):
-                cached_cnt = 0
-                for tgt in play_targets:
-                    fc_t = STATE._item_clamped_frame(tgt, f_i)
-                    k_t = (tgt["path"], fc_t, cache_dim)
-                    if k_t in STATE.ram_jpeg_cache or k_t in STATE.preview_cache._items:
-                        cached_cnt += 1
-                if cached_cnt > 0:
-                    cx_a = sx0 + (f_i / max(1, fc_tot)) * bar_w
-                    cx_b = min(sx1, sx0 + (min(fc_tot, f_i + step_f) / max(1, fc_tot)) * bar_w + 1.0)
-                    c_col = (
-                        (0.28, 0.80, 0.40, 0.90) if cached_cnt == len(play_targets)
-                        else (0.24, 0.55, 0.65, 0.70)
-                    )
-                    ui.rect(cx_a, by0 + 5.0 * u, cx_b, by0 + 8.0 * u, c_col)
+            if segs is not None:
+                for f_i in range(0, fc_tot, step_f):
+                    _si, seg_i, loc_i = STATE.resolve_sequence_frame(f_i)
+                    tgt = seg_i["item"] if seg_i is not None else None
+                    if tgt and _item_is_playable(tgt):
+                        k_t = (tgt["path"], loc_i, cache_dim)
+                        if k_t in STATE.ram_jpeg_cache or k_t in STATE.preview_cache._items:
+                            cx_a = sx0 + (f_i / max(1, fc_tot)) * bar_w
+                            cx_b = min(sx1, sx0 + (min(fc_tot, f_i + step_f) / max(1, fc_tot)) * bar_w + 1.0)
+                            ui.rect(cx_a, by0 + 5.0 * u, cx_b, by0 + 8.0 * u, (0.28, 0.80, 0.40, 0.90))
+            else:
+                play_targets = (
+                    [it for it in pair if _item_is_playable(it)] if pair is not None else [item]
+                )
+                for f_i in range(0, fc_tot, step_f):
+                    cached_cnt = 0
+                    for tgt in play_targets:
+                        fc_t = STATE._item_clamped_frame(tgt, f_i)
+                        k_t = (tgt["path"], fc_t, cache_dim)
+                        if k_t in STATE.ram_jpeg_cache or k_t in STATE.preview_cache._items:
+                            cached_cnt += 1
+                    if cached_cnt > 0:
+                        cx_a = sx0 + (f_i / max(1, fc_tot)) * bar_w
+                        cx_b = min(sx1, sx0 + (min(fc_tot, f_i + step_f) / max(1, fc_tot)) * bar_w + 1.0)
+                        c_col = (
+                            (0.28, 0.80, 0.40, 0.90) if cached_cnt == len(play_targets)
+                            else (0.24, 0.55, 0.65, 0.70)
+                        )
+                        ui.rect(cx_a, by0 + 5.0 * u, cx_b, by0 + 8.0 * u, c_col)
             fill_x = sx0 + STATE.preview_norm_t * (sx1 - sx0)
             ui.rrect(sx0, by0 + 5.0 * u, fill_x, by1 - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
+            if segs is not None and fc_tot > 1:
+                for seg_idx, seg in enumerate(segs):
+                    if seg_idx > 0:
+                        cut_x = sx0 + (seg["start"] / max(1, fc_tot - 1)) * bar_w
+                        ui.rect(cut_x - 0.8 * u, by0 + 4.0 * u, cut_x + 0.8 * u, by1 - 4.0 * u, THEME["TEXT_DIM"])
             ui.rect(fill_x - 2.0 * u, by0 + 2.0 * u, fill_x + 2.0 * u, by1 - 2.0 * u, THEME["TEXT_HI"])
             ui.hit(sx0, by0, sx1, by1, "mb_preview_scrub", bar_x0=sx0, bar_x1=sx1)
 
-            # Annotation timeline markers (drawn & hit-tested on top of scrub bar)
+            # Annotation timeline markers & ranges (drawn & hit-tested on top of scrub bar)
             if annot_enabled:
-                for mf in STATE.get_annotated_frames(item["name"]):
-                    mx_m = sx0 + (mf / max(1, fc_tot - 1)) * bar_w if fc_tot > 1 else (sx0 + sx1) * 0.5
-                    cy_m = by1 + 2.0 * u
-                    r_m = 4.5 * u
-                    pts_m = ((mx_m, cy_m + r_m), (mx_m + r_m, cy_m), (mx_m, cy_m - r_m), (mx_m - r_m, cy_m))
-                    ui.poly(pts_m, THEME["SEL_YELLOW"])
-                    ui.hit(mx_m - 6.0 * u, by0, mx_m + 6.0 * u, cy_m + r_m + 2.0 * u, "mb_annot_marker", frame=mf)
+                sel_y = THEME["SEL_YELLOW"]
+                marker_sources = (
+                    [(seg["item"]["name"], seg["start"], seg["frames"]) for seg in segs]
+                    if segs is not None
+                    else [(item["name"], 0, fc_tot)]
+                )
+                for m_name, seg_start, seg_frames in marker_sources:
+                    for sf, ef, _fd in STATE.get_annot_ranges(m_name):
+                        g_sf = seg_start + max(0, min(seg_frames - 1, sf))
+                        g_ef = seg_start + max(0, min(seg_frames - 1, ef))
+                        mx_s = sx0 + (g_sf / max(1, fc_tot - 1)) * bar_w if fc_tot > 1 else (sx0 + sx1) * 0.5
+                        mx_e = sx0 + (g_ef / max(1, fc_tot - 1)) * bar_w if fc_tot > 1 else mx_s
+                        cy_m = by1 + 2.0 * u
+                        r_m = 4.5 * u
+                        if ef > sf:
+                            ui.rrect(
+                                mx_s, cy_m - 2.2 * u, mx_e, cy_m + 2.2 * u,
+                                (sel_y[0], sel_y[1], sel_y[2], 0.55), r=2.0 * u, outline=sel_y,
+                            )
+                            ui.hit(
+                                mx_s, by0, mx_e, cy_m + r_m + 2.0 * u, "mb_annot_marker",
+                                frame=g_sf, start_frame=sf, end_frame=ef, bar_x0=sx0, bar_x1=sx1,
+                                item_name=m_name, seg_start=seg_start, seg_frames=seg_frames,
+                            )
+                            pts_s = ((mx_s, cy_m + r_m), (mx_s + r_m, cy_m), (mx_s, cy_m - r_m), (mx_s - r_m, cy_m))
+                            pts_e = ((mx_e, cy_m + r_m), (mx_e + r_m, cy_m), (mx_e, cy_m - r_m), (mx_e - r_m, cy_m))
+                            ui.poly(pts_s, sel_y)
+                            ui.poly(pts_e, sel_y)
+                            ui.hit(
+                                mx_s - 6.0 * u, by0, mx_s + 6.0 * u, cy_m + r_m + 2.0 * u, "mb_annot_marker_start",
+                                frame=g_sf, start_frame=sf, end_frame=ef, bar_x0=sx0, bar_x1=sx1,
+                                item_name=m_name, seg_start=seg_start, seg_frames=seg_frames,
+                            )
+                            ui.hit(
+                                mx_e - 6.0 * u, by0, mx_e + 6.0 * u, cy_m + r_m + 2.0 * u, "mb_annot_marker_end",
+                                frame=g_ef, start_frame=sf, end_frame=ef, bar_x0=sx0, bar_x1=sx1,
+                                item_name=m_name, seg_start=seg_start, seg_frames=seg_frames,
+                            )
+                        else:
+                            pts_m = ((mx_s, cy_m + r_m), (mx_s + r_m, cy_m), (mx_s, cy_m - r_m), (mx_s - r_m, cy_m))
+                            ui.poly(pts_m, sel_y)
+                            ui.hit(
+                                mx_s - 6.0 * u, by0, mx_s + 6.0 * u, cy_m + r_m + 2.0 * u, "mb_annot_marker",
+                                frame=g_sf, start_frame=sf, end_frame=ef, bar_x0=sx0, bar_x1=sx1,
+                                item_name=m_name, seg_start=seg_start, seg_frames=seg_frames,
+                            )
 
         fr_txt = f"{STATE.preview_frame + 1}/{STATE.preview_total_frames}"
         ui.text(ix1, by0, by1, fr_txt, THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
@@ -3276,56 +4206,90 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
 
     # Metadata line
     dims = f"{src_w}x{src_h}" if src_w > 0 else "Unknown"
-    disp_name = item.get("display_name", item["name"])
-    info_txt = f"{disp_name}   |   {dims}   |   {_format_bytes(item['size'])}"
+    disp_name = active_item.get("display_name", active_item["name"])
+    info_txt = f"{disp_name}   |   {dims}   |   {_format_bytes(active_item['size'])}"
     ui.text(ix0, cur_y - 18.0 * u, cur_y, info_txt, THEME["TEXT_HI"], size=12 * u, x1=ix1, align="LEFT")
     cur_y -= 24.0 * u
 
     # Rating row
-    rating = STATE.get_rating(item["name"])
-    hov_s = STATE.hover_star if STATE.hover_star_path == item["path"] else 0
-    _draw_stars(ui, ix0 + 10.0 * u, cur_y - 11.0 * u, 8.0 * u, 22.0 * u, rating, hov_s, item["path"])
+    rating = STATE.get_rating(active_item["name"])
+    hov_s = STATE.hover_star if STATE.hover_star_path == active_item["path"] else 0
+    _draw_stars(ui, ix0 + 10.0 * u, cur_y - 11.0 * u, 8.0 * u, 22.0 * u, rating, hov_s, active_item["path"])
 
     # Action buttons
-    bx = ix0 + 125.0 * u
-    bw_no = 76.0 * u
+    bx = ix0 + 118.0 * u
+    bw_no = 68.0 * u
     ui.button(
         bx, cur_y - 22.0 * u, bx + bw_no, cur_y,
         "No Star (0)", kind="mb_nostar",
         color=THEME["DANGER"] if STATE.hover_kind == "mb_nostar" else THEME["BTN"],
         hover=STATE.hover_kind == "mb_nostar",
-        path=item["path"], size=10,
+        path=active_item["path"], size=10,
     )
-    bx += bw_no + 6.0 * u
+    bx += bw_no + 5.0 * u
 
-    bw_open = 104.0 * u
+    bw_open = 46.0 * u
     if bx + bw_open < ix1:
         ui.button(
             bx, cur_y - 22.0 * u, bx + bw_open, cur_y,
-            "Image Editor", kind="mb_open_img_ed",
-            hover=STATE.hover_kind == "mb_open_img_ed",
-            path=item["path"], size=10,
+            "Open", kind="mb_open_default",
+            hover=STATE.hover_kind == "mb_open_default",
+            path=active_item["path"], size=10,
         )
-        bx += bw_open + 6.0 * u
+        bx += bw_open + 5.0 * u
 
-    bw_rev = 74.0 * u
+    bw_rev = 62.0 * u
     if bx + bw_rev < ix1:
         ui.button(
             bx, cur_y - 22.0 * u, bx + bw_rev, cur_y,
             "Explorer", kind="mb_reveal",
             hover=STATE.hover_kind == "mb_reveal",
-            path=item["path"], size=10,
+            path=active_item["path"], size=10,
         )
-        bx += bw_rev + 6.0 * u
+        bx += bw_rev + 5.0 * u
+
+    bw_stmp = 54.0 * u
+    if bx + bw_stmp < ix1:
+        ui.button(
+            bx, cur_y - 22.0 * u, bx + bw_stmp, cur_y,
+            "Stamp ▾", kind="mb_annot_stamp_menu",
+            hover=(STATE.hover_kind == "mb_annot_stamp_menu"),
+            size=10,
+        )
+        bx += bw_stmp + 5.0 * u
 
     if len(sel_items) == 2 or STATE.compare_mode:
-        bw_cmp = 68.0 * u
+        bw_cmp = 62.0 * u
         if bx + bw_cmp <= ix1:
             ui.button(
                 bx, cur_y - 22.0 * u, bx + bw_cmp, cur_y,
                 "Compare", kind="mb_toggle_compare",
                 active=STATE.compare_mode,
                 hover=STATE.hover_kind == "mb_toggle_compare",
+                size=10,
+            )
+            bx += bw_cmp + 5.0 * u
+
+    playable_sel_cnt = sum(1 for it in sel_items if _item_is_playable(it))
+    if playable_sel_cnt >= 2 or STATE.sequence_mode:
+        bw_seq = 66.0 * u
+        if bx + bw_seq <= ix1:
+            ui.button(
+                bx, cur_y - 22.0 * u, bx + bw_seq, cur_y,
+                "Sequence", kind="mb_toggle_sequence",
+                active=STATE.sequence_mode,
+                hover=STATE.hover_kind == "mb_toggle_sequence",
+                size=10,
+            )
+            bx += bw_seq + 5.0 * u
+
+    if STATE.sequence_mode:
+        bw_exp = 74.0 * u
+        if bx + bw_exp <= ix1:
+            ui.button(
+                bx, cur_y - 22.0 * u, bx + bw_exp, cur_y,
+                "Export MP4", kind="mb_save_mp4",
+                hover=STATE.hover_kind == "mb_save_mp4",
                 size=10,
             )
 
@@ -3671,7 +4635,7 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
 
 _PREVIEW_HIT_KINDS = (
     "mb_preview_bg", "mb_preview_image", "mb_annot_canvas",
-    "mb_annot_text", "mb_annot_xform_move", "mb_annot_xform_handle",
+    "mb_annot_text", "mb_annot_stamp", "mb_annot_xform_move", "mb_annot_xform_handle",
     "mb_annot_xform_rotate", "mb_compare_wipe",
 )
 
@@ -3739,8 +4703,37 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
         wm = context.window_manager
 
-        # Right-click on card or star -> No Star (0), immediately disappears
+        # Right-click on card or star -> No Star (0), immediately disappears;
+        # Right-click on annotation timeline marker/handle -> drag annotation range
         if event.type == "RIGHTMOUSE":
+            if kind in ("mb_annot_marker", "mb_annot_marker_start", "mb_annot_marker_end"):
+                item, _af, _afps = STATE.get_active_preview_target()
+                if not item and not data.get("item_name"):
+                    return {"FINISHED"}
+                STATE.preview_playing = False
+                self._mode = "DRAG_ANNOT_RANGE"
+                self._range_item_name = data.get("item_name") or item["name"]
+                self._range_seg_start = int(data.get("seg_start", 0))
+                self._range_seg_frames = max(1, int(data.get("seg_frames", STATE.preview_total_frames)))
+                self._range_orig_start = int(data["start_frame"])
+                self._range_orig_end = int(data["end_frame"])
+                self._range_cur_start = self._range_orig_start
+                self._range_cur_end = self._range_orig_end
+                self._scrub_x0 = float(data["bar_x0"])
+                self._scrub_x1 = float(data["bar_x1"])
+                if kind == "mb_annot_marker_start":
+                    self._range_edge = "START"
+                elif kind == "mb_annot_marker_end":
+                    self._range_edge = "END"
+                else:
+                    self._range_edge = "AUTO"
+                try:
+                    context.window.cursor_modal_set("MOVE_X")
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
             if kind in ("mb_card", "mb_star"):
                 path = data["path"]
                 item = next((it for it in STATE.filtered_items if it["path"] == path), None)
@@ -3840,22 +4833,17 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _tag_redraw_all()
                 return {"FINISHED"}
 
-            if kind == "mb_open_img_ed":
+            if kind == "mb_open_default":
                 try:
-                    item = STATE.item_by_path.get(data["path"])
-                    img = bpy.data.images.load(data["path"], check_existing=True)
-                    if item and item.get("is_sequence"):
-                        img.source = "SEQUENCE"
-                    for area in context.screen.areas:
-                        if area.type == "IMAGE_EDITOR":
-                            sp = area.spaces[0]
-                            sp.image = img
-                            if item and item.get("is_sequence") and hasattr(sp, "image_user"):
-                                sp.image_user.frame_duration = len(item.get("frames", ()))
-                                sp.image_user.use_auto_refresh = True
-                            break
+                    p = os.path.normpath(data["path"])
+                    if sys.platform == "win32":
+                        os.startfile(p)
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", p])
+                    else:
+                        subprocess.Popen(["xdg-open", p])
                 except Exception as e:
-                    self.report({"WARNING"}, f"Could not open image: {e}")
+                    self.report({"WARNING"}, f"Could not open file: {e}")
                 return {"FINISHED"}
 
             if kind == "mb_reveal":
@@ -3930,6 +4918,11 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _tag_redraw_all()
                 return {"FINISHED"}
 
+            if kind == "mb_toggle_sequence":
+                STATE.toggle_sequence()
+                _tag_redraw_all()
+                return {"FINISHED"}
+
             if kind == "mb_compare_wipe":
                 self._mode = "COMPARE_WIPE"
                 self._scrub_x0 = float(data["bar_x0"])
@@ -3969,9 +4962,9 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.annot_color_idx = idx
                 STATE.annot_color = list(ANNOT_COLORS[idx % len(ANNOT_COLORS)][1])
                 if STATE.selected_annot_ids or STATE.selected_text_id:
-                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    item, f_idx, _ = STATE.get_active_preview_target()
                     if item:
-                        STATE.recolor_selected_annots(item["name"], STATE.preview_frame, STATE.annot_color)
+                        STATE.recolor_selected_annots(item["name"], f_idx, STATE.annot_color)
                 _tag_redraw_all()
                 return {"FINISHED"}
 
@@ -3983,35 +4976,35 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.annot_width = float(data["width"])
                 STATE.annot_text_size = float(data["text_size"])
                 if STATE.selected_annot_ids or STATE.selected_text_id:
-                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    item, f_idx, _ = STATE.get_active_preview_target()
                     if item:
                         STATE.resize_selected_annots(
-                            item["name"], STATE.preview_frame,
+                            item["name"], f_idx,
                             STATE.annot_width, STATE.annot_text_size,
                         )
                 _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_undo":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                if item and STATE.undo_frame_annot(item["name"], STATE.preview_frame):
+                item, f_idx, _ = STATE.get_active_preview_target()
+                if item and STATE.undo_frame_annot(item["name"], f_idx):
                     _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_clear":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                if item and STATE.clear_frame_annot(item["name"], STATE.preview_frame):
+                item, f_idx, _ = STATE.get_active_preview_target()
+                if item and STATE.clear_frame_annot(item["name"], f_idx):
                     _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_del":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                item, f_idx, _ = STATE.get_active_preview_target()
                 if item:
                     changed = False
                     if STATE.selected_annot_ids:
-                        changed = STATE.delete_selected_annots(item["name"], STATE.preview_frame)
+                        changed = STATE.delete_selected_annots(item["name"], f_idx)
                     elif STATE.selected_text_id:
-                        changed = STATE.delete_text(item["name"], STATE.preview_frame, STATE.selected_text_id)
+                        changed = STATE.delete_text(item["name"], f_idx, STATE.selected_text_id)
                     if changed:
                         _tag_redraw_all()
                 return {"FINISHED"}
@@ -4020,7 +5013,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 bpy.ops.dumb_mb.clear_media_annots("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
-            if kind == "mb_annot_marker":
+            if kind in ("mb_annot_marker", "mb_annot_marker_start", "mb_annot_marker_end"):
                 STATE.preview_playing = False
                 fc = max(1, STATE.preview_total_frames)
                 mf = max(0, min(fc - 1, int(data["frame"])))
@@ -4034,8 +5027,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 return {"FINISHED"}
 
             if kind == "mb_annot_xform_rotate":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 if not item or not fdata or not STATE.selected_annot_ids:
                     return {"FINISHED"}
                 STATE.preview_playing = False
@@ -4058,8 +5051,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
 
             if kind == "mb_annot_xform_handle":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 if not item or not fdata or not STATE.selected_annot_ids:
                     return {"FINISHED"}
                 STATE.preview_playing = False
@@ -4086,8 +5079,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
 
             if kind == "mb_annot_xform_move":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 if not item or not fdata:
                     return {"FINISHED"}
                 ix0_c, iy0_c = float(data["img_x0"]), float(data["img_y0"])
@@ -4121,6 +5114,54 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
+            if kind == "mb_annot_stamp_menu":
+                context.window_manager.popup_menu(_draw_stamp_menu, title="Stamps")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_stamp":
+                stid = data["stid"]
+                obj_key = ("stamp", stid)
+                now = time.monotonic()
+                is_dbl = (STATE._last_text_click[1] == stid) and (now - STATE._last_text_click[0] < 0.35)
+                STATE._last_text_click = (now, stid)
+                if is_dbl:
+                    STATE.annot_tool = "SELECT"
+                    STATE.selected_annot_ids = {obj_key}
+                    bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+                    return {"FINISHED"}
+                if event.ctrl:
+                    if obj_key in STATE.selected_annot_ids:
+                        STATE.selected_annot_ids.discard(obj_key)
+                    else:
+                        STATE.selected_annot_ids.add(obj_key)
+                    _tag_redraw_all()
+                    return {"FINISHED"}
+                if event.shift:
+                    STATE.selected_annot_ids.add(obj_key)
+                    _tag_redraw_all()
+                    return {"FINISHED"}
+                STATE.annot_tool = "SELECT"
+                if obj_key not in STATE.selected_annot_ids:
+                    STATE.selected_annot_ids = {obj_key}
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
+                if not fdata:
+                    return {"FINISHED"}
+                STATE.preview_playing = False
+                self._mode = "XFORM_MOVE"
+                self._drag_start_x = mx
+                self._drag_start_y = my
+                self._img_w = max(1.0, float(data["img_w"]))
+                self._img_h = max(1.0, float(data["img_h"]))
+                self._xform_snap = _snapshot_selected_annots(fdata, STATE.selected_annot_ids)
+                try:
+                    context.window.cursor_modal_set("SCROLL_XY")
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
             if kind == "mb_annot_text":
                 tid = data["tid"]
                 STATE.selected_text_id = tid
@@ -4128,8 +5169,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 is_dbl = (STATE._last_text_click[1] == tid) and (now - STATE._last_text_click[0] < 0.35)
                 STATE._last_text_click = (now, tid)
                 if is_dbl or STATE.annot_tool == "TEXT":
-                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                    item, f_idx, _ = STATE.get_active_preview_target()
+                    fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                     tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == tid), None)
                     if tobj is not None:
                         STATE.editing_text_id = tid
@@ -4152,8 +5193,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         return {"FINISHED"}
                     if obj_key not in STATE.selected_annot_ids:
                         STATE.selected_annot_ids = {obj_key}
-                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                    item, f_idx, _ = STATE.get_active_preview_target()
+                    fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                     if not fdata:
                         return {"FINISHED"}
                     STATE.preview_playing = False
@@ -4176,8 +5217,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 self._img_y0 = float(data["img_y0"])
                 self._img_w = max(1.0, float(data["img_w"]))
                 self._img_h = max(1.0, float(data["img_h"]))
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == tid), None)
                 self._text_off_u = float(tobj["u"]) - (mx - self._img_x0) / self._img_w if tobj else 0.0
                 self._text_off_v = float(tobj["v"]) - (my - self._img_y0) / self._img_h if tobj else 0.0
@@ -4186,7 +5227,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
 
             if kind == "mb_annot_canvas":
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                item, f_idx, f_fps = STATE.get_active_preview_target()
                 if not item:
                     return {"FINISHED"}
                 STATE.preview_playing = False
@@ -4197,7 +5238,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 u_pt = _clamp01((mx - ix0_c) / iw_c)
                 v_pt = _clamp01((my - iy0_c) / ih_c)
                 if STATE.annot_tool == "SELECT":
-                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+                    fdata = STATE.get_frame_annot(item["name"], f_idx, create=False)
                     u_scale = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
                     obj_key = _pick_annot_at(fdata, mx, my, ix0_c, iy0_c, iw_c, ih_c, u_scale)
                     if obj_key is not None:
@@ -4241,7 +5282,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.window_manager.modal_handler_add(self)
                     return {"RUNNING_MODAL"}
                 if STATE.annot_tool == "TEXT":
-                    tobj = STATE.add_text(item["name"], STATE.preview_frame, STATE.preview_fps, u_pt, v_pt, text="")
+                    tobj = STATE.add_text(item["name"], f_idx, f_fps, u_pt, v_pt, text="")
                     STATE.selected_text_id = tobj["id"]
                     STATE.editing_text_id = tobj["id"]
                     STATE.edit_cursor = 0
@@ -4290,6 +5331,30 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "IMG_SCRUB":
                 self._update_scrub(mx)
                 _tag_redraw_all()
+            elif self._mode == "DRAG_ANNOT_RANGE":
+                t = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+                fc = max(1, STATE.preview_total_frames)
+                global_f = max(0, min(fc - 1, int(round(t * (fc - 1)))))
+                seg_start = getattr(self, "_range_seg_start", 0)
+                seg_frames = max(1, getattr(self, "_range_seg_frames", fc))
+                target_f = max(0, min(seg_frames - 1, global_f - seg_start))
+                if self._range_edge == "START":
+                    new_s = min(target_f, self._range_orig_end)
+                    new_e = self._range_orig_end
+                elif self._range_edge == "END":
+                    new_s = self._range_orig_start
+                    new_e = max(target_f, self._range_orig_start)
+                else:
+                    if target_f >= self._range_orig_start:
+                        new_s, new_e = self._range_orig_start, target_f
+                    else:
+                        new_s, new_e = target_f, self._range_orig_start
+                if (new_s, new_e) != (self._range_cur_start, self._range_cur_end):
+                    STATE.set_annot_range(
+                        self._range_item_name, self._range_cur_start, new_s, new_e, save=False,
+                    )
+                    self._range_cur_start, self._range_cur_end = new_s, new_e
+                    _tag_redraw_all()
             elif self._mode == "DRAW_STROKE" and STATE.active_stroke is not None:
                 my = float(event.mouse_region_y)
                 u_pt = _clamp01((mx - self._img_x0) / self._img_w)
@@ -4322,8 +5387,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 my = float(event.mouse_region_y)
                 du = (mx - self._drag_start_x) / self._img_w
                 dv = (my - self._drag_start_y) / self._img_h
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 if fdata:
                     s_map = self._xform_snap.get("strokes", {})
                     for st in fdata.get("strokes", ()):
@@ -4337,6 +5402,13 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                             u0, v0, _sz0 = t_map[tid]
                             tobj["u"] = max(0.01, min(0.99, u0 + du))
                             tobj["v"] = max(0.01, min(0.99, v0 + dv))
+                    st_map = self._xform_snap.get("stamps", {})
+                    for stmp in fdata.get("stamps", ()):
+                        stid = stmp.get("id", "")
+                        if stid in st_map:
+                            u0, v0, _sc0, _rot0 = st_map[stid]
+                            stmp["u"] = max(0.01, min(0.99, u0 + du))
+                            stmp["v"] = max(0.01, min(0.99, v0 + dv))
                 _tag_redraw_all()
             elif self._mode == "XFORM_SCALE":
                 my = float(event.mouse_region_y)
@@ -4361,8 +5433,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     if "T" in h_id or "B" in h_id:
                         sy = math.copysign(max(0.05, abs(sy)), sy if sy != 0.0 else 1.0)
                 au, av = self._xform_au, self._xform_av
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 if fdata:
                     s_map = self._xform_snap.get("strokes", {})
                     for st in fdata.get("strokes", ()):
@@ -4378,6 +5450,14 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                             tobj["u"] = max(0.01, min(0.99, au + (u0 - au) * sx))
                             tobj["v"] = max(0.01, min(0.99, av + (v0 - av) * sy))
                             tobj["size"] = max(8.0, min(96.0, sz0 * t_scale))
+                    st_map = self._xform_snap.get("stamps", {})
+                    for stmp in fdata.get("stamps", ()):
+                        stid = stmp.get("id", "")
+                        if stid in st_map:
+                            u0, v0, sc0, _rot0 = st_map[stid]
+                            stmp["u"] = max(0.01, min(0.99, au + (u0 - au) * sx))
+                            stmp["v"] = max(0.01, min(0.99, av + (v0 - av) * sy))
+                            stmp["scale"] = max(0.03, min(1.5, sc0 * t_scale))
                 _tag_redraw_all()
             elif self._mode == "XFORM_ROTATE":
                 my = float(event.mouse_region_y)
@@ -4385,8 +5465,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if event.ctrl:
                     step = math.radians(15.0)
                     ang = round(ang / step) * step
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 _apply_rotate_snapshot(
                     fdata, self._xform_snap,
                     self._xform_cx, self._xform_cy,
@@ -4396,8 +5476,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "MARQUEE_SELECT":
                 my = float(event.mouse_region_y)
                 STATE.annot_marquee = (self._drag_start_x, self._drag_start_y, mx, my)
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 u_scale = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
                 hits = _annots_in_rect(
                     fdata, self._drag_start_x, self._drag_start_y, mx, my,
@@ -4412,8 +5492,8 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 my = float(event.mouse_region_y)
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 tobj = next((t for t in (fdata.get("texts", []) if fdata else []) if t.get("id") == self._drag_tid), None)
                 if tobj is not None:
                     tobj["u"] = max(0.02, min(0.98, (mx - self._img_x0) / self._img_w + self._text_off_u))
@@ -4439,12 +5519,18 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "DRAW_STROKE":
                 st = STATE.active_stroke
                 STATE.active_stroke = None
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                item, f_idx, f_fps = STATE.get_active_preview_target()
                 if st is not None and item is not None:
                     if st["type"] == "PEN" or len(st["pts"]) >= 2:
-                        STATE.add_stroke(item["name"], STATE.preview_frame, STATE.preview_fps, st)
+                        STATE.add_stroke(item["name"], f_idx, f_fps, st)
                 _tag_redraw_all()
             elif self._mode in ("XFORM_MOVE", "XFORM_SCALE", "XFORM_ROTATE"):
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
+                if fdata:
+                    for stmp in fdata.get("stamps", ()):
+                        if ("stamp", stmp.get("id", "")) in STATE.selected_annot_ids:
+                            STATE.sync_stamp_to_selected(stmp, sync_fields=False)
                 STATE.save_annotations()
                 try:
                     context.window.cursor_modal_restore()
@@ -4484,14 +5570,33 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             if self._mode in ("SCRUB", "IMG_SCRUB"):
                 _ensure_prefetch_timer()
             return {"FINISHED"}
+        if self._mode == "DRAG_ANNOT_RANGE" and event.type == "RIGHTMOUSE" and event.value == "RELEASE":
+            STATE.save_annotations()
+            try:
+                context.window.cursor_modal_restore()
+            except Exception:
+                pass
+            _tag_redraw_all()
+            return {"FINISHED"}
         if event.type in {"RIGHTMOUSE", "ESC"}:
+            if self._mode == "DRAG_ANNOT_RANGE":
+                STATE.set_annot_range(
+                    self._range_item_name, self._range_cur_start,
+                    self._range_orig_start, self._range_orig_end, save=False,
+                )
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                return {"CANCELLED"}
             if self._mode == "DRAW_STROKE":
                 STATE.active_stroke = None
                 if context.region:
                     context.region.tag_redraw()
             elif self._mode in ("XFORM_MOVE", "XFORM_SCALE", "XFORM_ROTATE"):
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                item, f_idx, _ = STATE.get_active_preview_target()
+                fdata = STATE.get_frame_annot(item["name"], f_idx, create=False) if item else None
                 _restore_selected_annots(fdata, getattr(self, "_xform_snap", None))
                 try:
                     context.window.cursor_modal_restore()
@@ -4621,10 +5726,19 @@ class DUMB_MB_OT_key(bpy.types.Operator):
         if act in {"PREV_MARKER", "NEXT_MARKER"}:
             if STATE.get_compare_pair() is not None:
                 return {"FINISHED"}
-            item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-            if not item:
-                return {"FINISHED"}
-            markers = STATE.get_annotated_frames(item["name"])
+            segs = STATE.get_sequence_segments()
+            if segs is not None:
+                markers = sorted({
+                    seg["start"] + mf
+                    for seg in segs
+                    for mf in STATE.get_annotated_frames(seg["item"]["name"])
+                })
+                item = segs[0]["item"]
+            else:
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if not item:
+                    return {"FINISHED"}
+                markers = STATE.get_annotated_frames(item["name"])
             if not markers:
                 return {"FINISHED"}
             cur = STATE.preview_frame
@@ -4649,13 +5763,13 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         if act == "DEL_TEXT":
             if STATE.selected_annot_ids and not STATE.editing_text_id:
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                if item and STATE.delete_selected_annots(item["name"], STATE.preview_frame):
+                item, f_idx, _ = STATE.get_active_preview_target()
+                if item and STATE.delete_selected_annots(item["name"], f_idx):
                     _tag_redraw_all()
                     return {"FINISHED"}
             if STATE.selected_text_id and not STATE.editing_text_id:
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                if item and STATE.delete_text(item["name"], STATE.preview_frame, STATE.selected_text_id):
+                item, f_idx, _ = STATE.get_active_preview_target()
+                if item and STATE.delete_text(item["name"], f_idx, STATE.selected_text_id):
                     _tag_redraw_all()
                     return {"FINISHED"}
             return {"PASS_THROUGH"}
@@ -4881,10 +5995,10 @@ class DUMB_MB_OT_annot_xform(bpy.types.Operator):
         )
 
     def _get_target_fdata(self):
-        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        item, f_idx, _ = STATE.get_active_preview_target()
         if not item:
             return None, None
-        fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+        fdata = STATE.get_frame_annot(item["name"], f_idx, create=False)
         return item, fdata
 
     def invoke(self, context, event):
@@ -4959,6 +6073,13 @@ class DUMB_MB_OT_annot_xform(bpy.types.Operator):
                         u0, v0, _sz0 = t_map[tid]
                         tobj["u"] = max(0.01, min(0.99, u0 + du))
                         tobj["v"] = max(0.01, min(0.99, v0 + dv))
+                st_map = self._snap.get("stamps", {})
+                for stmp in fdata.get("stamps", ()):
+                    stid = stmp.get("id", "")
+                    if stid in st_map:
+                        u0, v0, _sc0, _rot0 = st_map[stid]
+                        stmp["u"] = max(0.01, min(0.99, u0 + du))
+                        stmp["v"] = max(0.01, min(0.99, v0 + dv))
             elif self.mode == "ROTATE":
                 ang = math.atan2(my - self._cy, mx - self._cx) - self._start_ang
                 if getattr(event, "ctrl", False):
@@ -4988,10 +6109,23 @@ class DUMB_MB_OT_annot_xform(bpy.types.Operator):
                         tobj["u"] = max(0.01, min(0.99, au + (u0 - au) * sx))
                         tobj["v"] = max(0.01, min(0.99, av + (v0 - av) * sy))
                         tobj["size"] = max(8.0, min(96.0, sz0 * t_scale))
+                st_map = self._snap.get("stamps", {})
+                for stmp in fdata.get("stamps", ()):
+                    stid = stmp.get("id", "")
+                    if stid in st_map:
+                        u0, v0, sc0, _rot0 = st_map[stid]
+                        stmp["u"] = max(0.01, min(0.99, au + (u0 - au) * sx))
+                        stmp["v"] = max(0.01, min(0.99, av + (v0 - av) * sy))
+                        stmp["scale"] = max(0.03, min(1.5, sc0 * t_scale))
             _tag_redraw_all()
             return {"RUNNING_MODAL"}
 
         if event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"} and event.value == "PRESS":
+            _item, fdata = self._get_target_fdata()
+            if fdata:
+                for stmp in fdata.get("stamps", ()):
+                    if ("stamp", stmp.get("id", "")) in STATE.selected_annot_ids:
+                        STATE.sync_stamp_to_selected(stmp, sync_fields=False)
             STATE.save_annotations()
             try:
                 context.window.cursor_modal_restore()
@@ -5021,10 +6155,10 @@ class DUMB_MB_OT_type_text(bpy.types.Operator):
     _orig_text = ""
 
     def _get_target(self):
-        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        item, f_idx, _ = STATE.get_active_preview_target()
         if not item or not STATE.editing_text_id:
             return None, None
-        fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+        fdata = STATE.get_frame_annot(item["name"], f_idx, create=False)
         if not fdata:
             return item, None
         tobj = next((t for t in fdata.get("texts", []) if t.get("id") == STATE.editing_text_id), None)
@@ -5200,6 +6334,7 @@ class DUMB_MB_OT_delete_selected(bpy.types.Operator):
         if deleted_item_paths:
             STATE.all_items = [it for it in STATE.all_items if it["path"] not in deleted_item_paths]
             STATE.selected_paths.difference_update(deleted_item_paths)
+            STATE.selection_order = [p for p in STATE.selection_order if p not in deleted_item_paths]
             STATE.save_sidecar()
             STATE.rebuild_filtered(wm=context.window_manager)
             if STATE.filtered_items:
@@ -5652,6 +6787,29 @@ def _write_annotated_pdf(out_path, pages, include_notes=True):
             cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
             cmds.append(f"BT /F1 {fsize:.2f} Tf {tx:.2f} {ty - fsize * 0.3:.2f} Td ({_pdf_escape(tstr)}) Tj ET")
 
+        for stmp in pg.get("stamps", ()):
+            corners, scx, scy, s_w, s_h, cos_a, sin_a = _stamp_corners_px(stmp, dx0, dy0, dw, dh)
+            cmds.append("0.10 0.12 0.16 rg 0.65 0.68 0.74 RG 0.9 w")
+            cmds.append(
+                f"{corners[0][0]:.2f} {corners[0][1]:.2f} m "
+                f"{corners[1][0]:.2f} {corners[1][1]:.2f} l "
+                f"{corners[2][0]:.2f} {corners[2][1]:.2f} l "
+                f"{corners[3][0]:.2f} {corners[3][1]:.2f} l h B"
+            )
+            for fld in stmp.get("fields", ()):
+                ftxt = str(fld.get("text", "")).strip()
+                if not ftxt:
+                    continue
+                notes_list.append(f"{fld.get('name', 'Field')}: {ftxt}")
+                lu = (float(fld.get("u", 0.5)) - 0.5) * s_w
+                lv = (float(fld.get("v", 0.5)) - 0.5) * s_h
+                fx = scx + lu * cos_a - lv * sin_a
+                fy = scy + lu * sin_a + lv * cos_a
+                fsize = max(6.5, float(fld.get("h_frac", 0.16)) * s_h * 0.72)
+                fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+                cmds.append(f"{float(fcol[0]):.3f} {float(fcol[1]):.3f} {float(fcol[2]):.3f} rg")
+                cmds.append(f"BT /F2 {fsize:.2f} Tf {fx - len(ftxt) * fsize * 0.28:.2f} {fy - fsize * 0.3:.2f} Td ({_pdf_escape(ftxt)}) Tj ET")
+
         cmds.append("Q")
 
         if include_notes and notes_list:
@@ -5723,6 +6881,661 @@ class DUMB_MB_OT_clear_media_annots(bpy.types.Operator):
         if STATE.clear_media_annots(item["name"]):
             _tag_redraw_all()
             self.report({"INFO"}, f"Deleted all annotations on {item.get('display_name', item['name'])}")
+        return {"FINISHED"}
+
+
+class DUMB_MB_StampFieldItem(bpy.types.PropertyGroup):
+    name: bpy.props.StringProperty(name="Field")
+    value: bpy.props.StringProperty(name="Value")
+
+
+def _get_active_stamp_ref():
+    item, f_idx, _ = STATE.get_active_preview_target()
+    if not item:
+        return None, None, None
+    fdata = STATE.get_frame_annot(item["name"], f_idx, create=False)
+    if not fdata:
+        return item, fdata, None
+    stamps = fdata.get("stamps", ())
+    for stmp in stamps:
+        if ("stamp", stmp.get("id", "")) in STATE.selected_annot_ids:
+            return item, fdata, stmp
+    if stamps:
+        return item, fdata, stamps[-1]
+    return item, fdata, None
+
+
+def _draw_stamp_menu(self, context):
+    layout = self.layout
+    layout.operator("dumb_mb.add_stamp", text="Add Stamp from File...", icon="IMAGE_DATA")
+    _item, _fdata, stmp = _get_active_stamp_ref()
+    if stmp is not None:
+        layout.operator("dumb_mb.edit_stamp", text="Edit Selected Stamp...", icon="GREASEPENCIL")
+        layout.separator()
+        for pos_id, pos_lbl, sz_val, lbl in (
+            ("TL", "Top Left", 0.14, "Small Top Left"),
+            ("TR", "Top Right", 0.14, "Small Top Right"),
+            ("BL", "Bottom Left", 0.14, "Small Bottom Left"),
+            ("BR", "Bottom Right", 0.14, "Small Bottom Right"),
+            ("C", "Center", 0.24, "Medium Center"),
+        ):
+            op = layout.operator("dumb_mb.stamp_preset_pos", text=lbl)
+            op.pos_id = pos_id
+            op.scale = sz_val
+    layout.separator()
+    layout.operator("dumb_mb.save_stamped", text="Save Stamped to 'stamped/'", icon="EXPORT")
+
+
+class DUMB_MB_OT_add_stamp(bpy.types.Operator):
+    bl_idname = "dumb_mb.add_stamp"
+    bl_label = "Add Stamp"
+    bl_description = "Load a layered TIFF or PNG stamp onto selected item(s)"
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.tif;*.tiff;*.png", options={"HIDDEN"})
+    size_preset: bpy.props.EnumProperty(
+        name="Size",
+        items=[("0.14", "Small", ""), ("0.24", "Medium", ""), ("0.38", "Large", "")],
+        default="0.14",
+    )
+    pos_preset: bpy.props.EnumProperty(
+        name="Position",
+        items=[
+            ("TL", "Top Left", ""), ("TC", "Top Center", ""), ("TR", "Top Right", ""),
+            ("C", "Center", ""),
+            ("BL", "Bottom Left", ""), ("BC", "Bottom Center", ""), ("BR", "Bottom Right", ""),
+        ],
+        default="TL",
+    )
+
+    def invoke(self, context, event):
+        if not STATE.get_selected_items() and not STATE.selected_path:
+            self.report({"WARNING"}, "Select at least one image first")
+            return {"CANCELLED"}
+        self.filepath = STATE.folder or os.path.expanduser("~")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "size_preset")
+        layout.prop(self, "pos_preset")
+
+    def execute(self, context):
+        spath = bpy.path.abspath(self.filepath or "").strip()
+        if not spath or not os.path.isfile(spath):
+            self.report({"WARNING"}, "No stamp file selected")
+            return {"CANCELLED"}
+        st_id, _gid = STATE.add_stamp_to_selected(
+            spath, pos_id=self.pos_preset, scale=float(self.size_preset)
+        )
+        if st_id:
+            STATE.annot_tool = "SELECT"
+            STATE.selected_annot_ids = {("stamp", st_id)}
+            _tag_redraw_all()
+            try:
+                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+            except Exception:
+                pass
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_stamp_field_preset(bpy.types.Operator):
+    bl_idname = "dumb_mb.stamp_field_preset"
+    bl_label = "Fill Stamp Field Preset"
+    bl_options = {"INTERNAL"}
+
+    field_idx: bpy.props.IntProperty()
+    preset: bpy.props.StringProperty()
+
+    def execute(self, context):
+        wm = context.window_manager
+        fields = getattr(wm, "dumb_mb_stamp_fields", None)
+        if fields is None or self.field_idx < 0 or self.field_idx >= len(fields):
+            return {"CANCELLED"}
+        item, f_idx, _ = STATE.get_active_preview_target()
+        if self.preset == "DATE":
+            val = datetime.date.today().strftime("%Y-%m-%d")
+        elif self.preset == "FILE":
+            val = item.get("display_name", item["name"]) if item else ""
+        elif self.preset == "FRAME":
+            val = str(f_idx + 1)
+        elif self.preset == "RATING":
+            val = f"{STATE.get_rating(item['name'])}/5" if item else ""
+        else:
+            val = ""
+        fields[self.field_idx].value = val
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_stamp_field_renumber(bpy.types.Operator):
+    bl_idname = "dumb_mb.stamp_field_renumber"
+    bl_label = "Renumber Stamp Field"
+    bl_description = "Fill this stamp text field with sequential numbers across all selected items in selection order"
+    bl_options = {"INTERNAL"}
+
+    field_idx: bpy.props.IntProperty(default=0, options={"HIDDEN"})
+    start_number: bpy.props.IntProperty(name="Start Frame / Number", default=1)
+    step: bpy.props.IntProperty(name="Step", default=1, min=1)
+    padding: bpy.props.IntProperty(
+        name="Zero Padding",
+        default=0,
+        min=0,
+        max=8,
+        description="0 = no leading zeros (1, 2, 3); 4 = 0001, 0002, 0003",
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=300)
+
+    def draw(self, context):
+        layout = self.layout
+        items = STATE.get_selected_items_in_order()
+        layout.label(text=f"Renumber across {len(items)} selected item(s)", icon="LINENUMBERS_ON")
+        layout.prop(self, "start_number")
+        layout.prop(self, "step")
+        layout.prop(self, "padding")
+
+    def execute(self, context):
+        _active_item, _fdata, active_stmp = _get_active_stamp_ref()
+        if active_stmp is None:
+            self.report({"WARNING"}, "No stamp selected")
+            return {"CANCELLED"}
+        gid = active_stmp.get("group_id", "")
+        spath = active_stmp.get("path", "")
+        items = STATE.get_selected_items_in_order()
+        wm = context.window_manager
+        wm_fields = getattr(wm, "dumb_mb_stamp_fields", None)
+        for seq_i, it in enumerate(items):
+            num = int(self.start_number) + seq_i * int(self.step)
+            val = f"{num:0{int(self.padding)}d}" if int(self.padding) > 0 else str(num)
+            mdata = STATE.annotations.get(it["name"])
+            if mdata:
+                for fd in mdata.get("frames", {}).values():
+                    for stmp in fd.get("stamps", ()):
+                        match = (
+                            (stmp is active_stmp)
+                            or (gid and stmp.get("group_id") == gid)
+                            or (not gid and stmp.get("path") == spath)
+                        )
+                        if match:
+                            flds = stmp.get("fields", [])
+                            if 0 <= self.field_idx < len(flds):
+                                flds[self.field_idx]["text"] = val
+            if it["path"] == STATE.selected_path and wm_fields is not None:
+                if 0 <= self.field_idx < len(wm_fields):
+                    wm_fields[self.field_idx].value = val
+        STATE._renumbered_field_indices.add(int(self.field_idx))
+        STATE.save_annotations()
+        _tag_redraw_all()
+        self.report({"INFO"}, f"Renumbered {len(items)} item(s) starting at {self.start_number}")
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_stamp_preset_pos(bpy.types.Operator):
+    bl_idname = "dumb_mb.stamp_preset_pos"
+    bl_label = "Apply Stamp Position & Size Preset"
+    bl_options = {"INTERNAL"}
+
+    pos_id: bpy.props.StringProperty(default="TL")
+    scale: bpy.props.FloatProperty(default=0.14)
+
+    def execute(self, context):
+        item, _fdata, stmp = _get_active_stamp_ref()
+        if not item or stmp is None:
+            return {"CANCELLED"}
+        img_aspect = 1.0
+        if STATE.preview_entry is not None:
+            _t, sw, sh, _i = STATE.preview_entry
+            if sw > 0 and sh > 0:
+                img_aspect = float(sw) / float(sh)
+        u_p, v_p = _stamp_preset_uv(self.pos_id, self.scale, stmp.get("aspect", 1.0), img_aspect=img_aspect)
+        stmp["u"] = u_p
+        stmp["v"] = v_p
+        stmp["scale"] = float(self.scale)
+        stmp["rot"] = 0.0
+        STATE.sync_stamp_to_selected(stmp, sync_fields=False)
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
+    bl_idname = "dumb_mb.edit_stamp"
+    bl_label = "Edit Stamp Fields & Placement"
+
+    def invoke(self, context, event):
+        _item, _fdata, stmp = _get_active_stamp_ref()
+        if stmp is None:
+            self.report({"WARNING"}, "No stamp selected")
+            return {"CANCELLED"}
+        STATE._renumbered_field_indices.clear()
+        wm = context.window_manager
+        col = getattr(wm, "dumb_mb_stamp_fields", None)
+        if col is not None:
+            col.clear()
+            for fld in stmp.get("fields", ()):
+                entry = col.add()
+                entry.name = str(fld.get("name", "Field"))
+                entry.value = str(fld.get("text", ""))
+        return wm.invoke_props_dialog(self, width=480)
+
+    def draw(self, context):
+        layout = self.layout
+        wm = context.window_manager
+        col = getattr(wm, "dumb_mb_stamp_fields", None)
+        if col is not None and len(col) > 0:
+            layout.label(text="Stamp Text Fields:", icon="FONT_DATA")
+            for idx, entry in enumerate(col):
+                row = layout.row(align=True)
+                row.prop(entry, "value", text=entry.name)
+                for p_id, p_lbl in (("DATE", "Date"), ("FILE", "File"), ("FRAME", "Fr"), ("RATING", "★")):
+                    op = row.operator("dumb_mb.stamp_field_preset", text=p_lbl)
+                    op.field_idx = idx
+                    op.preset = p_id
+                op_rn = row.operator("dumb_mb.stamp_field_renumber", text="Renumber")
+                op_rn.field_idx = idx
+        else:
+            layout.label(text="No text fields in this stamp")
+        layout.separator()
+        layout.label(text="Position & Size Presets:", icon="CON_LOCLIKE")
+        r1 = layout.row(align=True)
+        for pos_id, sz_val, lbl in (
+            ("TL", 0.14, "Small TL"), ("TR", 0.14, "Small TR"),
+            ("BL", 0.14, "Small BL"), ("BR", 0.14, "Small BR"),
+        ):
+            op = r1.operator("dumb_mb.stamp_preset_pos", text=lbl)
+            op.pos_id = pos_id
+            op.scale = sz_val
+        r2 = layout.row(align=True)
+        for pos_id, sz_val, lbl in (
+            ("TL", 0.24, "Med TL"), ("C", 0.24, "Med Center"), ("BR", 0.24, "Med BR"), ("BL", 0.38, "Large BL"),
+        ):
+            op = r2.operator("dumb_mb.stamp_preset_pos", text=lbl)
+            op.pos_id = pos_id
+            op.scale = sz_val
+
+    def execute(self, context):
+        _item, _fdata, stmp = _get_active_stamp_ref()
+        if stmp is None:
+            return {"CANCELLED"}
+        wm = context.window_manager
+        col = getattr(wm, "dumb_mb_stamp_fields", None)
+        if col is not None:
+            fields = stmp.get("fields", [])
+            for idx, entry in enumerate(col):
+                if idx < len(fields):
+                    fields[idx]["text"] = entry.value
+        STATE.sync_stamp_to_selected(
+            stmp,
+            sync_fields=True,
+            skip_field_indices=STATE._renumbered_field_indices,
+        )
+        _tag_redraw_all()
+        return {"FINISHED"}
+
+
+def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
+    """Composite stamp images & text fields onto a uint8 BGR or BGRA canvas."""
+    if not stamps:
+        return canvas
+    H, W = canvas.shape[:2]
+    has_alpha = (canvas.ndim == 3 and canvas.shape[2] == 4)
+    for stmp in stamps:
+        asset = _load_stamp_asset(stmp.get("path", ""))
+        rgba_f32 = asset.get("rgba")
+        sw = max(8, int(round(float(stmp.get("scale", 0.14)) * W)))
+        sh = max(8, int(round(sw * float(stmp.get("aspect", 1.0)))))
+        cx = float(stmp.get("u", 0.5)) * W
+        cy = (1.0 - float(stmp.get("v", 0.5))) * H
+        rot = float(stmp.get("rot", 0.0))
+
+        if rgba_f32 is not None:
+            st_bgra = _np.ascontiguousarray(
+                _np.clip(rgba_f32[::-1, :, [2, 1, 0, 3]] * 255.0, 0.0, 255.0).astype(_np.uint8)
+            )
+            st_resized = _cv2.resize(st_bgra, (sw, sh), interpolation=_cv2.INTER_AREA)
+            if abs(rot) > 1e-4:
+                M = _cv2.getRotationMatrix2D((sw * 0.5, sh * 0.5), math.degrees(rot), 1.0)
+                cos_r, sin_r = abs(M[0, 0]), abs(M[0, 1])
+                nw = max(1, int(sh * sin_r + sw * cos_r))
+                nh = max(1, int(sh * cos_r + sw * sin_r))
+                M[0, 2] += (nw * 0.5) - sw * 0.5
+                M[1, 2] += (nh * 0.5) - sh * 0.5
+                st_resized = _cv2.warpAffine(st_resized, M, (nw, nh), flags=_cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+            rh, rw = st_resized.shape[:2]
+            x0 = int(round(cx - rw * 0.5))
+            y0 = int(round(cy - rh * 0.5))
+            x1, y1 = min(W, x0 + rw), min(H, y0 + rh)
+            ix0, iy0 = max(0, x0), max(0, y0)
+            if x1 > ix0 and y1 > iy0:
+                sx0, sy0 = ix0 - x0, iy0 - y0
+                sx1, sy1 = sx0 + (x1 - ix0), sy0 + (y1 - iy0)
+                patch = st_resized[sy0:sy1, sx0:sx1]
+                alpha = patch[:, :, 3:4].astype(_np.float32) / 255.0
+                if has_alpha:
+                    dst_a = canvas[iy0:y1, ix0:x1, 3:4].astype(_np.float32) / 255.0
+                    out_a = alpha + dst_a * (1.0 - alpha)
+                    safe_a = _np.maximum(out_a, 1e-5)
+                    dst_rgb = canvas[iy0:y1, ix0:x1, :3].astype(_np.float32)
+                    src_rgb = patch[:, :, :3].astype(_np.float32)
+                    out_rgb = (src_rgb * alpha + dst_rgb * dst_a * (1.0 - alpha)) / safe_a
+                    canvas[iy0:y1, ix0:x1, :3] = _np.clip(out_rgb, 0.0, 255.0).astype(_np.uint8)
+                    canvas[iy0:y1, ix0:x1, 3:4] = _np.clip(out_a * 255.0, 0.0, 255.0).astype(_np.uint8)
+                else:
+                    dst = canvas[iy0:y1, ix0:x1].astype(_np.float32)
+                    canvas[iy0:y1, ix0:x1] = _np.clip(
+                        patch[:, :, :3].astype(_np.float32) * alpha + dst * (1.0 - alpha), 0.0, 255.0,
+                    ).astype(_np.uint8)
+
+        cos_a, sin_a = math.cos(rot), math.sin(rot)
+        for fld in stmp.get("fields", ()):
+            ftxt = str(fld.get("text", "")).strip()
+            if not ftxt:
+                continue
+            lu = (float(fld.get("u", 0.5)) - 0.5) * sw
+            lv = (float(fld.get("v", 0.5)) - 0.5) * sh
+            fx = cx + lu * cos_a - lv * sin_a
+            fy = cy - (lu * sin_a + lv * cos_a)
+            f_px = max(12.0, float(fld.get("h_frac", 0.16)) * sh * 0.72)
+            font_scale = max(0.35, f_px / 24.0)
+            thick = max(1, int(round(font_scale * 1.8)))
+            (tw_p, th_p), _ = _cv2.getTextSize(ftxt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
+            tx = int(round(fx - tw_p * 0.5))
+            ty = int(round(fy + th_p * 0.45))
+            fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+            if has_alpha:
+                sh_col = (0, 0, 0, 255)
+                fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255), 255)
+            else:
+                sh_col = (0, 0, 0)
+                fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255))
+            _cv2.putText(canvas, ftxt, (tx + 1, ty + 1), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, sh_col, thick + 1, _cv2.LINE_AA)
+            _cv2.putText(canvas, ftxt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_col, thick, _cv2.LINE_AA)
+    return canvas
+
+
+def _composite_stamps_on_bgr(bgr, stamps):
+    out_img = bgr.copy()
+    return _composite_stamps_on_bgra(out_img, stamps)
+
+
+def _render_stamps_overlay_png(stamps, width, height, dest_png_path):
+    if _cv2 is None or _np is None or not stamps:
+        return False
+    w = max(16, int(width))
+    h = max(16, int(height))
+    canvas = _np.zeros((h, w, 4), dtype=_np.uint8)
+    _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=True)
+    ok, enc = _cv2.imencode(".png", canvas)
+    if not ok:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_png_path)), exist_ok=True)
+    _atomic_write_bytes(dest_png_path, enc.tobytes())
+    return True
+
+
+def _composite_annots_on_bgra(canvas, strokes, texts):
+    """Draw vector strokes and text annotations onto a uint8 BGRA canvas."""
+    if _cv2 is None or _np is None:
+        return canvas
+    H, W = canvas.shape[:2]
+    scale_u = max(1.0, min(W, H) / 720.0)
+    for st in strokes or ():
+        stype = st.get("type", "PEN")
+        col = st.get("color", (1.0, 0.2, 0.2, 1.0))
+        bgra = (
+            int(max(0, min(255, col[2] * 255))),
+            int(max(0, min(255, col[1] * 255))),
+            int(max(0, min(255, col[0] * 255))),
+            255,
+        )
+        thick = max(1, int(round(float(st.get("width", 3.0)) * scale_u)))
+        pts_px = [
+            (int(round(p[0] * W)), int(round((1.0 - p[1]) * H)))
+            for p in st.get("pts", ())
+        ]
+        if not pts_px:
+            continue
+        if stype in ("PEN", "POLY"):
+            if len(pts_px) == 1:
+                _cv2.circle(canvas, pts_px[0], max(1, thick // 2), bgra, -1, _cv2.LINE_AA)
+            else:
+                arr = _np.array(pts_px, dtype=_np.int32).reshape((-1, 1, 2))
+                _cv2.polylines(canvas, [arr], False, bgra, thick, _cv2.LINE_AA)
+        elif stype == "ARROW" and len(pts_px) >= 2:
+            _cv2.arrowedLine(canvas, pts_px[0], pts_px[-1], bgra, thick, _cv2.LINE_AA, tipLength=0.12)
+        elif stype == "RECT" and len(pts_px) >= 2:
+            x0, y0 = pts_px[0]
+            x1, y1 = pts_px[-1]
+            _cv2.rectangle(canvas, (min(x0, x1), min(y0, y1)), (max(x0, x1), max(y0, y1)), bgra, thick, _cv2.LINE_AA)
+
+    for tobj in texts or ():
+        txt = str(tobj.get("text", "")).strip()
+        if not txt:
+            continue
+        col = tobj.get("color", (1.0, 0.2, 0.2, 1.0))
+        bgra = (
+            int(max(0, min(255, col[2] * 255))),
+            int(max(0, min(255, col[1] * 255))),
+            int(max(0, min(255, col[0] * 255))),
+            255,
+        )
+        tsize = float(tobj.get("size", 16.0)) * scale_u
+        font_scale = max(0.4, tsize / 26.0)
+        t_thick = max(1, int(round(font_scale * 1.8)))
+        (tw, th), _ = _cv2.getTextSize(txt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, t_thick)
+        tx = int(round(float(tobj.get("u", 0.5)) * W))
+        ty = int(round((1.0 - float(tobj.get("v", 0.5))) * H))
+        pad = max(4, int(round(6 * scale_u)))
+        _cv2.rectangle(canvas, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), (12, 12, 16, 200), -1)
+        _cv2.rectangle(canvas, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad), bgra, max(1, int(round(scale_u))), _cv2.LINE_AA)
+        _cv2.putText(canvas, txt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, bgra, t_thick, _cv2.LINE_AA)
+    return canvas
+
+
+def _render_annot_overlay_png(fdata, width, height, dest_png_path):
+    if _cv2 is None or _np is None or not fdata:
+        return False
+    strokes = fdata.get("strokes", ())
+    texts = fdata.get("texts", ())
+    stamps = fdata.get("stamps", ())
+    if not strokes and not texts and not stamps:
+        return False
+    w = max(16, int(width))
+    h = max(16, int(height))
+    canvas = _np.zeros((h, w, 4), dtype=_np.uint8)
+    _composite_annots_on_bgra(canvas, strokes, texts)
+    _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=True)
+    ok, enc = _cv2.imencode(".png", canvas)
+    if not ok:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_png_path)), exist_ok=True)
+    _atomic_write_bytes(dest_png_path, enc.tobytes())
+    return True
+
+
+def _read_sequence_frame_bgr(f_path):
+    if _cv2 is None or _np is None:
+        return None
+    f_ext = os.path.splitext(f_path)[1].lower()
+    if f_ext in HDR_EXTS:
+        res = _read_hdr_tonemapped_rgba(f_path, max_dim=4096)
+        if res is not None:
+            mapped, _, _ = res
+            return (_np.clip(mapped[::-1, :, 2::-1], 0.0, 1.0) * 255.0).astype(_np.uint8)
+        return None
+    try:
+        data = _np.fromfile(f_path, dtype=_np.uint8)
+        frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+        if frm is not None:
+            if frm.ndim == 2:
+                return _cv2.cvtColor(frm, _cv2.COLOR_GRAY2BGR)
+            if frm.shape[2] == 4:
+                return _cv2.cvtColor(frm, _cv2.COLOR_BGRA2BGR)
+            return frm
+    except Exception:
+        pass
+    return None
+
+
+def _render_stamped_video_to_disk(item, dest_path):
+    if _cv2 is None or _np is None:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    mname = item["name"]
+    written = 0
+    writer = None
+    cap = None
+    try:
+        if item.get("is_video"):
+            cap = _cv2.VideoCapture(item["path"])
+            if not cap or not cap.isOpened():
+                return False
+            fps = float(cap.get(_cv2.CAP_PROP_FPS) or 24.0)
+            if fps <= 0.0:
+                fps = 24.0
+            w = int(cap.get(_cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(_cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            fourcc = _cv2.VideoWriter_fourcc(*"mp4v")
+            f_idx = 0
+            while True:
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    break
+                if frm.ndim == 2:
+                    frm = _cv2.cvtColor(frm, _cv2.COLOR_GRAY2BGR)
+                elif frm.shape[2] == 4:
+                    frm = _cv2.cvtColor(frm, _cv2.COLOR_BGRA2BGR)
+                if writer is None:
+                    if w <= 0 or h <= 0:
+                        h, w = frm.shape[:2]
+                    writer = _cv2.VideoWriter(dest_path, fourcc, fps, (w, h))
+                    if not writer.isOpened():
+                        return False
+                stamps = [
+                    s for _sf, _ef, fd in STATE.get_active_annots(mname, f_idx)
+                    for s in fd.get("stamps", ())
+                ]
+                out_frm = _composite_stamps_on_bgr(frm, stamps) if stamps else frm
+                if out_frm.shape[1] != w or out_frm.shape[0] != h:
+                    out_frm = _cv2.resize(out_frm, (w, h), interpolation=_cv2.INTER_AREA)
+                writer.write(out_frm)
+                written += 1
+                f_idx += 1
+        elif item.get("is_sequence"):
+            frames = item.get("frames") or ()
+            if not frames:
+                return False
+            fps = float((STATE.annotations.get(mname) or {}).get("fps") or 24.0)
+            if fps <= 0.0:
+                fps = 24.0
+            fourcc = _cv2.VideoWriter_fourcc(*"mp4v")
+            w, h = 0, 0
+            for f_idx, f_path in enumerate(frames):
+                frm = _read_sequence_frame_bgr(f_path)
+                if frm is None:
+                    continue
+                if writer is None:
+                    h, w = frm.shape[:2]
+                    writer = _cv2.VideoWriter(dest_path, fourcc, fps, (w, h))
+                    if not writer.isOpened():
+                        return False
+                stamps = [
+                    s for _sf, _ef, fd in STATE.get_active_annots(mname, f_idx)
+                    for s in fd.get("stamps", ())
+                ]
+                out_frm = _composite_stamps_on_bgr(frm, stamps) if stamps else frm
+                if out_frm.shape[1] != w or out_frm.shape[0] != h:
+                    out_frm = _cv2.resize(out_frm, (w, h), interpolation=_cv2.INTER_AREA)
+                writer.write(out_frm)
+                written += 1
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+        if writer is not None:
+            try:
+                writer.release()
+            except Exception:
+                pass
+    return written > 0 and os.path.isfile(dest_path)
+
+
+def _render_stamped_image_to_disk(item, frame_idx, stamps, dest_path):
+    if _cv2 is None or _np is None:
+        return False
+    bgr = None
+    path = item["path"]
+    if item.get("is_video"):
+        fc, _, _, _ = STATE.decoder.get_meta(path)
+        f_clamped = max(0, min(max(0, fc - 1), int(frame_idx)))
+        t = (f_clamped / (fc - 1)) if fc > 1 else 0.0
+        res = STATE.decoder.decode_frame_bgr(path, t, max_dim=4096, frame_idx=f_clamped)
+        if res is not None:
+            bgr = res[0]
+    else:
+        frames = item.get("frames") or (path,)
+        f_clamped = max(0, min(len(frames) - 1, int(frame_idx)))
+        bgr = _read_sequence_frame_bgr(frames[f_clamped])
+    if bgr is None:
+        return False
+
+    out_img = _composite_stamps_on_bgr(bgr, stamps)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    ext = os.path.splitext(dest_path)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"):
+        ext = ".png"
+        dest_path = os.path.splitext(dest_path)[0] + ".png"
+    ok, enc = _cv2.imencode(ext, out_img)
+    if not ok:
+        return False
+    _atomic_write_bytes(dest_path, enc.tobytes())
+    return True
+
+
+class DUMB_MB_OT_save_stamped(bpy.types.Operator):
+    bl_idname = "dumb_mb.save_stamped"
+    bl_label = "Save Stamped Media"
+    bl_description = "Save stamped copies of selected (or all stamped) images and videos into a 'stamped' subfolder"
+
+    def execute(self, context):
+        if not STATE.folder:
+            self.report({"WARNING"}, "No folder loaded")
+            return {"CANCELLED"}
+        targets = STATE.get_selected_items_in_order()
+        if not targets:
+            targets = list(STATE.filtered_items)
+        out_dir = os.path.join(STATE.folder, "stamped")
+        saved = 0
+        for it in targets:
+            mname = it["name"]
+            ranges = STATE.get_annot_ranges(mname)
+            has_stamps = any(fd.get("stamps") for _sf, _ef, fd in ranges)
+            if not has_stamps:
+                continue
+            if it.get("is_video") or it.get("is_sequence"):
+                stem = os.path.splitext(mname)[0].rstrip("#._-") or "video"
+                out_path = os.path.join(out_dir, f"{stem}_stamped.mp4")
+                if _render_stamped_video_to_disk(it, out_path):
+                    saved += 1
+            else:
+                stamps = []
+                for _sf, _ef, fd in ranges:
+                    stamps.extend(fd.get("stamps", ()))
+                if not stamps:
+                    continue
+                base, ext = os.path.splitext(mname)
+                out_ext = ext if ext.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp") else ".png"
+                out_name = f"{base}_stamped{out_ext}"
+                if _render_stamped_image_to_disk(it, 0, stamps, os.path.join(out_dir, out_name)):
+                    saved += 1
+        if saved == 0:
+            self.report({"WARNING"}, "No stamped items found to save (or OpenCV unavailable)")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Saved {saved} stamped item(s) to stamped/")
         return {"FINISHED"}
 
 
@@ -5816,6 +7629,7 @@ class DUMB_MB_OT_export_pdf(bpy.types.Operator):
                     "h": ih,
                     "strokes": list(fdata.get("strokes", ())),
                     "texts": list(fdata.get("texts", ())),
+                    "stamps": list(fdata.get("stamps", ())),
                 })
 
         if not pages:
@@ -5853,9 +7667,14 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
     fps: bpy.props.IntProperty(name="FPS", min=1, max=120, default=24)
     image_hold_sec: bpy.props.FloatProperty(name="Still Duration (s)", min=0.1, max=60.0, default=3.0)
     include_audio: bpy.props.BoolProperty(name="Include Audio", default=True)
+    include_stamps: bpy.props.BoolProperty(
+        name="Burn-In Stamps & Annotations",
+        default=True,
+        description="Composite any stamps and annotations onto exported video/image strips",
+    )
 
     def invoke(self, context, event):
-        items = STATE.get_selected_items()
+        items = STATE.get_selected_items_in_order()
         if not items:
             self.report({"WARNING"}, "No files selected")
             return {"CANCELLED"}
@@ -5871,15 +7690,16 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
-        items = STATE.get_selected_items()
+        items = STATE.get_selected_items_in_order()
         layout.label(text=f"Export {len(items)} item(s) to MP4", icon="RENDER_ANIMATION")
         layout.prop(self, "quality")
         layout.prop(self, "fps")
         layout.prop(self, "image_hold_sec")
         layout.prop(self, "include_audio")
+        layout.prop(self, "include_stamps")
 
     def execute(self, context):
-        items = STATE.get_selected_items()
+        items = STATE.get_selected_items_in_order()
         if not items:
             self.report({"WARNING"}, "No files selected")
             return {"CANCELLED"}
@@ -5894,6 +7714,7 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
 
         w, h = _probe_item_resolution(items[0])
         tmp_scene = bpy.data.scenes.new("__mb_mp4_export__")
+        temp_files = []
         try:
             r = tmp_scene.render
             r.resolution_x = w
@@ -5963,7 +7784,40 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                     )
                     strip.frame_final_duration = max(1, int(round(self.fps * self.image_hold_sec)))
 
-                cursor = int(getattr(strip, "frame_final_end", cursor + 50))
+                strip_start = cursor
+                strip_end = int(getattr(strip, "frame_final_end", cursor + 50))
+                strip_dur = max(1, strip_end - strip_start)
+
+                if getattr(self, "include_stamps", True):
+                    an_ranges = [
+                        (sf, ef, fd)
+                        for sf, ef, fd in STATE.get_annot_ranges(item["name"])
+                        if fd.get("stamps") or fd.get("strokes") or fd.get("texts")
+                    ]
+                    for idx, (sf, ef, fd_ov) in enumerate(an_ranges):
+                        fd_tmp, tmp_png = tempfile.mkstemp(prefix="mb_stamp_", suffix=".png")
+                        os.close(fd_tmp)
+                        temp_files.append(tmp_png)
+                        if _render_annot_overlay_png(fd_ov, w, h, tmp_png):
+                            if not item.get("is_video") and not item.get("is_sequence"):
+                                ov_start = strip_start
+                                ov_dur = strip_dur
+                            else:
+                                s_clamp = max(0, min(strip_dur - 1, sf))
+                                e_clamp = max(s_clamp, min(strip_dur - 1, ef))
+                                ov_start = strip_start + s_clamp
+                                ov_dur = max(1, (e_clamp - s_clamp) + 1)
+                            ov = strips.new_image(
+                                name=f"{item['name']}_stamp_{idx}",
+                                filepath=tmp_png,
+                                channel=3 + idx,
+                                frame_start=ov_start,
+                            )
+                            ov.frame_final_duration = ov_dur
+                            if hasattr(ov, "blend_type"):
+                                ov.blend_type = "ALPHA_OVER"
+
+                cursor = strip_end
 
             tmp_scene.frame_start = 1
             tmp_scene.frame_end = max(1, cursor - 1)
@@ -5973,6 +7827,12 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                 bpy.data.scenes.remove(tmp_scene)
             except Exception:
                 pass
+            for tf in temp_files:
+                try:
+                    if os.path.isfile(tf):
+                        os.remove(tf)
+                except Exception:
+                    pass
 
         self.report({"INFO"}, f"Saved MP4: {out_path}")
         return {"FINISHED"}
@@ -6155,6 +8015,13 @@ _CLASSES = (
     DUMB_MB_OT_add_to_sequencer,
     DUMB_MB_OT_save_as_mp4,
     DUMB_MB_OT_clear_media_annots,
+    DUMB_MB_StampFieldItem,
+    DUMB_MB_OT_add_stamp,
+    DUMB_MB_OT_stamp_field_preset,
+    DUMB_MB_OT_stamp_field_renumber,
+    DUMB_MB_OT_stamp_preset_pos,
+    DUMB_MB_OT_edit_stamp,
+    DUMB_MB_OT_save_stamped,
     DUMB_MB_OT_export_pdf,
     DUMB_MB_OT_refresh,
     DUMB_MB_OT_install_opencv,
@@ -6240,7 +8107,7 @@ def _register_keymaps():
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True, shift=True)
     _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS", head=True)
     _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS", head=True, keymap=km_view2d)
-    _add("dumb_mb.click", "RIGHTMOUSE", "PRESS")
+    _add("dumb_mb.click", "RIGHTMOUSE", "PRESS", head=True)
     _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", head=True, direction=1)
     _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", head=True, direction=-1)
     _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, head=True, direction=1)
@@ -6269,8 +8136,8 @@ def _register_keymaps():
     _add("dumb_mb.key", "COMMA", "PRESS", head=True, keymap=km_frames, action="PREV_MARKER")
     _add("dumb_mb.key", "PERIOD", "PRESS", head=True, action="NEXT_MARKER")
     _add("dumb_mb.key", "PERIOD", "PRESS", head=True, keymap=km_frames, action="NEXT_MARKER")
-    _add("dumb_mb.key", "DEL", "PRESS", action="DEL_TEXT")
-    _add("dumb_mb.key", "BACK_SPACE", "PRESS", action="DEL_TEXT")
+    _add("dumb_mb.key", "DEL", "PRESS", head=True, action="DEL_TEXT")
+    _add("dumb_mb.key", "BACK_SPACE", "PRESS", head=True, action="DEL_TEXT")
     _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
     _add("dumb_mb.key", "HOME", "PRESS", head=True, action="RESET_VIEW")
     _add("dumb_mb.key", "N", "PRESS", head=True, action="NOOP")
@@ -6324,6 +8191,8 @@ def register():
         description="Target scene for Add to Sequencer",
         items=_vse_scene_items,
     )
+    if hasattr(bpy.props, "CollectionProperty"):
+        wm_t.dumb_mb_stamp_fields = bpy.props.CollectionProperty(type=DUMB_MB_StampFieldItem)
 
     if hasattr(bpy.types, "Scene"):
         bpy.types.Scene.dumb_mb_folder = bpy.props.StringProperty(
@@ -6398,7 +8267,7 @@ def unregister():
     for prop in (
         "dumb_mb_folder", "dumb_mb_min_rating", "dumb_mb_media_type",
         "dumb_mb_thumb_size", "dumb_mb_search",
-        "dumb_mb_collapse_seq", "dumb_mb_vse_scene",
+        "dumb_mb_collapse_seq", "dumb_mb_vse_scene", "dumb_mb_stamp_fields",
     ):
         if hasattr(wm_t, prop):
             try:

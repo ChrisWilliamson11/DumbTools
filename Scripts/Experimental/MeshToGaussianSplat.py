@@ -1332,5 +1332,5 @@ def unregister():
 
 register()
 
-if __name__ == "__main__" and not bpy.app.background:
-    bpy.ops.dumbtools.mesh_to_gaussian_splat('INVOKE_DEFAULT')
+
+bpy.ops.dumbtools.mesh_to_gaussian_splat('INVOKE_DEFAULT')

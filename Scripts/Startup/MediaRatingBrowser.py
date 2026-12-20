@@ -670,7 +670,7 @@ def _load_stamp_asset(path):
         rgba_f32, w, h, fields = _parse_layered_tiff(norm_p)
     tex = None
     if rgba_f32 is not None and w > 0 and h > 0:
-        tex = _make_gpu_texture_from_rgba(rgba_f32.ravel().tobytes(), w, h)
+        tex = _make_gpu_texture_from_rgba(rgba_f32, w, h)
     else:
         # Load flat image with alpha (PNG/TIFF) via cv2 if available, else _load_image_tex
         if _cv2 is not None and _np is not None and os.path.isfile(norm_p):
@@ -690,7 +690,7 @@ def _load_stamp_asset(path):
                     else:
                         rgba = _cv2.cvtColor(frm, _cv2.COLOR_BGRA2RGBA)
                     rgba_f32 = _np.ascontiguousarray(rgba[::-1, :, :].astype(_np.float32) / 255.0)
-                    tex = _make_gpu_texture_from_rgba(rgba_f32.ravel().tobytes(), w, h)
+                    tex = _make_gpu_texture_from_rgba(rgba_f32, w, h)
             except Exception:
                 pass
         if tex is None:
@@ -1284,7 +1284,9 @@ class UI:
 
 def _make_gpu_texture_from_rgba(rgba_data, w, h):
     if _np is not None:
-        if isinstance(rgba_data, (bytes, bytearray, memoryview)):
+        if isinstance(rgba_data, _np.ndarray) and _np.issubdtype(rgba_data.dtype, _np.floating):
+            arr = _np.ascontiguousarray(rgba_data.ravel(), dtype=_np.float32)
+        elif isinstance(rgba_data, (bytes, bytearray, memoryview)):
             arr = _np.frombuffer(rgba_data, dtype=_np.uint8).astype(_np.float32) * (1.0 / 255.0)
         else:
             arr = rgba_data.astype(_np.float32).ravel() * (1.0 / 255.0)

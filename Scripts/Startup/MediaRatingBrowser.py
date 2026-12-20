@@ -48,6 +48,12 @@ ANNOT_COLORS = [
     ("Cyan", [0.20, 0.80, 0.98, 0.95]),
     ("White", [0.98, 0.98, 0.98, 0.95]),
 ]
+ANNOT_BRUSH_SIZES = (
+    (1.5, 11.0, 2.0),   # (stroke_width, text_size, dot_radius_u)
+    (3.0, 14.0, 3.2),
+    (5.5, 20.0, 4.6),
+    (9.0, 28.0, 6.0),
+)
 
 
 def _frame_to_timecode(frame_idx, fps=24.0):
@@ -59,6 +65,165 @@ def _frame_to_timecode(frame_idx, fps=24.0):
     mm = (total_sec // 60) % 60
     hh = total_sec // 3600
     return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
+def _dist_point_to_seg(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale, editing_id="", edit_cursor=0):
+    tid = tobj.get("id", "")
+    tx_px = dx0 + float(tobj.get("u", 0.5)) * dw
+    ty_px = dy0 + float(tobj.get("v", 0.5)) * dh
+    tstr = tobj.get("text", "")
+    if tid and tid == editing_id:
+        cur_i = max(0, min(len(tstr), edit_cursor))
+        disp_str = tstr[:cur_i] + "|" + tstr[cur_i:]
+    else:
+        disp_str = tstr if tstr else "Type..."
+    tsize = max(8, int(round(float(tobj.get("size", 14)) * u_scale)))
+    blf.size(0, tsize)
+    tw_px, th_px = blf.dimensions(0, disp_str)
+    tw_px = max(tw_px, 28.0 * u_scale)
+    th_px = max(th_px, 14.0 * u_scale)
+    bx0 = tx_px - 6.0 * u_scale
+    by0 = ty_px - th_px * 0.5 - 4.0 * u_scale
+    bx1 = tx_px + tw_px + 6.0 * u_scale
+    by1 = ty_px + th_px * 0.5 + 4.0 * u_scale
+    return bx0, by0, bx1, by1, disp_str, tsize, tx_px
+
+
+def _stroke_pixel_rect(st, dx0, dy0, dw, dh, pad_px=4.0):
+    pts = st.get("pts", ())
+    if not pts:
+        return None
+    xs = [dx0 + p[0] * dw for p in pts]
+    ys = [dy0 + p[1] * dh for p in pts]
+    return min(xs) - pad_px, min(ys) - pad_px, max(xs) + pad_px, max(ys) + pad_px
+
+
+def _hit_test_stroke(st, mx, my, dx0, dy0, dw, dh, u_scale):
+    pts = st.get("pts", ())
+    if not pts:
+        return False
+    tol = max(8.0 * u_scale, float(st.get("width", 3.0)) * u_scale * 0.5 + 5.0 * u_scale)
+    spts = [(dx0 + p[0] * dw, dy0 + p[1] * dh) for p in pts]
+    stype = st.get("type", "PEN")
+    if stype == "RECT" and len(spts) >= 2:
+        rx0 = min(spts[0][0], spts[-1][0]) - tol
+        rx1 = max(spts[0][0], spts[-1][0]) + tol
+        ry0 = min(spts[0][1], spts[-1][1]) - tol
+        ry1 = max(spts[0][1], spts[-1][1]) + tol
+        return rx0 <= mx <= rx1 and ry0 <= my <= ry1
+    if len(spts) == 1:
+        return math.hypot(mx - spts[0][0], my - spts[0][1]) <= tol
+    if stype == "ARROW":
+        return _dist_point_to_seg(mx, my, spts[0][0], spts[0][1], spts[-1][0], spts[-1][1]) <= tol
+    for i in range(len(spts) - 1):
+        if _dist_point_to_seg(mx, my, spts[i][0], spts[i][1], spts[i + 1][0], spts[i + 1][1]) <= tol:
+            return True
+    return False
+
+
+def _pick_annot_at(fdata, mx, my, dx0, dy0, dw, dh, u_scale):
+    if not fdata:
+        return None
+    for tobj in reversed(fdata.get("texts", ())):
+        bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
+        if bx0 <= mx <= bx1 and by0 <= my <= by1:
+            return ("text", tobj.get("id", ""))
+    for st in reversed(fdata.get("strokes", ())):
+        if _hit_test_stroke(st, mx, my, dx0, dy0, dw, dh, u_scale):
+            return ("stroke", st.get("id", ""))
+    return None
+
+
+def _rects_intersect(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1):
+    return not (ax1 < bx0 or ax0 > bx1 or ay1 < by0 or ay0 > by1)
+
+
+def _annots_in_rect(fdata, rx0, ry0, rx1, ry1, dx0, dy0, dw, dh, u_scale):
+    if not fdata:
+        return set()
+    xa, xb = min(rx0, rx1), max(rx0, rx1)
+    ya, yb = min(ry0, ry1), max(ry0, ry1)
+    res = set()
+    for tobj in fdata.get("texts", ()):
+        bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
+        if _rects_intersect(xa, ya, xb, yb, bx0, by0, bx1, by1):
+            res.add(("text", tobj.get("id", "")))
+    for st in fdata.get("strokes", ()):
+        pad = max(4.0 * u_scale, float(st.get("width", 3.0)) * u_scale * 0.5)
+        r = _stroke_pixel_rect(st, dx0, dy0, dw, dh, pad_px=pad)
+        if r is not None and _rects_intersect(xa, ya, xb, yb, r[0], r[1], r[2], r[3]):
+            res.add(("stroke", st.get("id", "")))
+    return res
+
+
+def _compute_selection_bounds_px(fdata, sel_ids, dx0, dy0, dw, dh, u_scale):
+    if not fdata or not sel_ids:
+        return None
+    rects = []
+    for st in fdata.get("strokes", ()):
+        if ("stroke", st.get("id", "")) in sel_ids:
+            pad = max(4.0 * u_scale, float(st.get("width", 3.0)) * u_scale * 0.5)
+            r = _stroke_pixel_rect(st, dx0, dy0, dw, dh, pad_px=pad)
+            if r is not None:
+                rects.append(r)
+    for tobj in fdata.get("texts", ()):
+        if ("text", tobj.get("id", "")) in sel_ids:
+            bx0, by0, bx1, by1, *_ = _text_pixel_rect(tobj, dx0, dy0, dw, dh, u_scale)
+            rects.append((bx0, by0, bx1, by1))
+    if not rects:
+        return None
+    sx0 = min(r[0] for r in rects)
+    sy0 = min(r[1] for r in rects)
+    sx1 = max(r[2] for r in rects)
+    sy1 = max(r[3] for r in rects)
+    min_dim = 12.0 * u_scale
+    if sx1 - sx0 < min_dim:
+        cx = (sx0 + sx1) * 0.5
+        sx0, sx1 = cx - min_dim * 0.5, cx + min_dim * 0.5
+    if sy1 - sy0 < min_dim:
+        cy = (sy0 + sy1) * 0.5
+        sy0, sy1 = cy - min_dim * 0.5, cy + min_dim * 0.5
+    return sx0, sy0, sx1, sy1
+
+
+def _snapshot_selected_annots(fdata, sel_ids):
+    snap = {"strokes": {}, "texts": {}}
+    if not fdata or not sel_ids:
+        return snap
+    for st in fdata.get("strokes", ()):
+        sid = st.get("id", "")
+        if ("stroke", sid) in sel_ids:
+            snap["strokes"][sid] = [list(p) for p in st.get("pts", ())]
+    for tobj in fdata.get("texts", ()):
+        tid = tobj.get("id", "")
+        if ("text", tid) in sel_ids:
+            snap["texts"][tid] = (float(tobj.get("u", 0.5)), float(tobj.get("v", 0.5)), float(tobj.get("size", 14.0)))
+    return snap
+
+
+def _restore_selected_annots(fdata, snap):
+    if not fdata or not snap:
+        return
+    s_map = snap.get("strokes", {})
+    for st in fdata.get("strokes", ()):
+        sid = st.get("id", "")
+        if sid in s_map:
+            st["pts"] = [list(p) for p in s_map[sid]]
+    t_map = snap.get("texts", {})
+    for tobj in fdata.get("texts", ()):
+        tid = tobj.get("id", "")
+        if tid in t_map:
+            u0, v0, sz0 = t_map[tid]
+            tobj["u"], tobj["v"], tobj["size"] = u0, v0, sz0
 
 MAX_THUMB_TEX = 150
 MAX_SCRUB_TEX = 120
@@ -337,15 +502,38 @@ class UI:
             pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
         self.poly(pts, color)
 
+    def circle_aa(self, cx, cy, r, color, segs=16, aa=1.15):
+        """Draw a filled circle with a soft anti-aliased outer edge."""
+        r_in = max(0.5, r)
+        r_out = r_in + max(0.5, aa)
+        c = tuple(color)
+        c_zero = (c[0], c[1], c[2], 0.0)
+        center = (cx, cy)
+        in_pts = []
+        out_pts = []
+        for i in range(segs):
+            ang = (2.0 * math.pi * i) / segs
+            ca, sa = math.cos(ang), math.sin(ang)
+            in_pts.append((cx + ca * r_in, cy + sa * r_in))
+            out_pts.append((cx + ca * r_out, cy + sa * r_out))
+        for i in range(segs):
+            j = (i + 1) % segs
+            p0, p1 = in_pts[i], in_pts[j]
+            q0, q1 = out_pts[i], out_pts[j]
+            self._tri_pos.extend((center, p0, p1, p0, q0, q1, p0, q1, p1))
+            self._tri_col.extend((c, c, c, c, c_zero, c_zero, c, c_zero, c))
+
     def ribbon(self, pts, width, color):
-        """Draw a thick polyline using triangle quads + round joints (works on GL & Vulkan)."""
+        """Draw an anti-aliased thick polyline using triangle quads + round joints."""
         if not pts:
             return
-        hw = max(0.75, width * 0.5)
+        hw = max(0.65, width * 0.5)
         if len(pts) == 1:
-            self.circle(pts[0][0], pts[0][1], hw, color, segs=10)
+            self.circle_aa(pts[0][0], pts[0][1], hw, color, segs=14)
             return
         c = tuple(color)
+        c_zero = (c[0], c[1], c[2], 0.0)
+        aa = 1.15
         for i in range(len(pts) - 1):
             x0, y0 = pts[i]
             x1, y1 = pts[i + 1]
@@ -353,41 +541,73 @@ class UI:
             ln = math.hypot(dx, dy)
             if ln < 1e-4:
                 continue
-            nx = (-dy / ln) * hw
-            ny = (dx / ln) * hw
+            ux, uy = -dy / ln, dx / ln
+            nx, ny = ux * hw, uy * hw
+            fx, fy = ux * (hw + aa), uy * (hw + aa)
             a = (x0 + nx, y0 + ny)
             b = (x0 - nx, y0 - ny)
             d = (x1 - nx, y1 - ny)
             e = (x1 + nx, y1 + ny)
-            self._tri_pos.extend((a, b, d, a, d, e))
-            self._tri_col.extend((c, c, c, c, c, c))
+            af = (x0 + fx, y0 + fy)
+            bf = (x0 - fx, y0 - fy)
+            df = (x1 - fx, y1 - fy)
+            ef = (x1 + fx, y1 + fy)
+            self._tri_pos.extend((
+                a, b, d, a, d, e,
+                af, a, e, af, e, ef,
+                b, bf, df, b, df, d,
+            ))
+            self._tri_col.extend((
+                c, c, c, c, c, c,
+                c_zero, c, c, c_zero, c, c_zero,
+                c, c_zero, c_zero, c, c_zero, c,
+            ))
         for p in pts:
-            self.circle(p[0], p[1], hw, color, segs=8)
+            self.circle_aa(p[0], p[1], hw, color, segs=12)
 
     def arrow(self, p0, p1, width, color):
-        self.ribbon((p0, p1), width, color)
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
         ln = math.hypot(dx, dy)
         if ln < 1e-4:
+            self.circle_aa(p0[0], p0[1], max(0.65, width * 0.5), color, segs=12)
             return
         ux, uy = dx / ln, dy / ln
         px, py = -uy, ux
         head_len = max(10.0, width * 3.8)
         head_w = max(5.5, width * 2.1)
+        shaft_len = max(0.0, ln - head_len * 0.85)
+        if shaft_len > 0.5:
+            shaft_end = (p0[0] + ux * shaft_len, p0[1] + uy * shaft_len)
+            self.ribbon((p0, shaft_end), width, color)
         tip = p1
         base_x, base_y = p1[0] - ux * head_len, p1[1] - uy * head_len
         left = (base_x + px * head_w, base_y + py * head_w)
         right = (base_x - px * head_w, base_y - py * head_w)
         self.tri(tip, left, right, color)
+        # Anti-aliased outer edge fringe along arrowhead edges
+        c = tuple(color)
+        c_zero = (c[0], c[1], c[2], 0.0)
+        aa = 1.05
+        cx_h = (tip[0] + left[0] + right[0]) / 3.0
+        cy_h = (tip[1] + left[1] + right[1]) / 3.0
+        for e0, e1 in ((tip, left), (left, right), (right, tip)):
+            ex, ey = e1[0] - e0[0], e1[1] - e0[1]
+            eln = math.hypot(ex, ey)
+            if eln < 1e-4:
+                continue
+            ox, oy = -ey / eln, ex / eln
+            if ox * (cx_h - e0[0]) + oy * (cy_h - e0[1]) > 0.0:
+                ox, oy = -ox, -oy
+            f0 = (e0[0] + ox * aa, e0[1] + oy * aa)
+            f1 = (e1[0] + ox * aa, e1[1] + oy * aa)
+            self._tri_pos.extend((e0, f0, f1, e0, f1, e1))
+            self._tri_col.extend((c, c_zero, c_zero, c, c_zero, c))
 
     def thick_box(self, x0, y0, x1, y1, width, color):
         xa, xb = min(x0, x1), max(x0, x1)
         ya, yb = min(y0, y1), max(y0, y1)
         t = max(1.0, width)
-        self.rect(xa, ya, xb, ya + t, color)
-        self.rect(xa, yb - t, xb, yb, color)
-        self.rect(xa, ya, xa + t, yb, color)
-        self.rect(xb - t, ya, xb, yb, color)
+        self.ribbon(((xa, ya), (xb, ya), (xb, yb), (xa, yb), (xa, ya)), t, color)
 
     def star(self, cx, cy, r_outer, color, outline=None):
         """Draw a 5-point star centered at (cx, cy)."""
@@ -1029,6 +1249,8 @@ class BrowserState:
         self.area_panes = {}      # area_ptr -> [show_grid, show_preview]
         self.splitter_ratio = 0.62
         self.dragging_splitter = False
+        self.grid_view_rects = {}  # region_ptr -> (gx0, gy0, gx1, gy1)
+        self.dragging_scrollbar = False
 
         # Hover & interaction
         self.mouse_x = -1.0
@@ -1078,15 +1300,19 @@ class BrowserState:
 
         # Vector & text annotations
         self.annotations = {}
-        self.annot_tool = "SCRUB"  # SCRUB, PEN, ARROW, RECT, TEXT
+        self.annot_tool = "SCRUB"  # SCRUB, SELECT, PEN, ARROW, RECT, TEXT
         self.annot_color_idx = 0
         self.annot_width = 3.0
+        self.annot_text_size = 14.0
         self.active_stroke = None
+        self.selected_annot_ids = set()  # {("stroke", id), ("text", id)}
+        self.annot_marquee = None        # (x0, y0, x1, y1) in region px
         self.selected_text_id = ""
         self.editing_text_id = ""
         self.edit_cursor = 0
         self._last_text_click = (0.0, "")
         self._text_seq = 0
+        self._stroke_seq = 0
 
         # Recent & Starred folders
         self.recent_folders = []
@@ -1112,6 +1338,15 @@ class BrowserState:
         if region is None:
             return False
         rect = self.preview_view_rects.get(region.as_pointer())
+        if rect is not None:
+            rx0, ry0, rx1, ry1 = rect
+            return rx0 <= mx <= rx1 and ry0 <= my <= ry1
+        return False
+
+    def is_in_grid(self, region, mx, my):
+        if region is None:
+            return False
+        rect = self.grid_view_rects.get(region.as_pointer())
         if rect is not None:
             rx0, ry0, rx1, ry1 = rect
             return rx0 <= mx <= rx1 and ry0 <= my <= ry1
@@ -1278,7 +1513,21 @@ class BrowserState:
                 "texts": [],
             }
             frames[fkey] = fdata
+        if fdata is not None:
+            self.ensure_annot_ids(fdata)
         return fdata
+
+    def ensure_annot_ids(self, fdata):
+        if not fdata:
+            return
+        for st in fdata.get("strokes", ()):
+            if not st.get("id"):
+                self._stroke_seq += 1
+                st["id"] = f"s_{int(time.time() * 1000)}_{self._stroke_seq}"
+        for tobj in fdata.get("texts", ()):
+            if not tobj.get("id"):
+                self._text_seq += 1
+                tobj["id"] = f"t_{int(time.time() * 1000)}_{self._text_seq}"
 
     def get_annotated_frames(self, filename):
         mdata = self.annotations.get(filename)
@@ -1296,6 +1545,9 @@ class BrowserState:
 
     def add_stroke(self, filename, frame_idx, fps, stroke_dict):
         fdata = self.get_frame_annot(filename, frame_idx, create=True, fps=fps)
+        if not stroke_dict.get("id"):
+            self._stroke_seq += 1
+            stroke_dict["id"] = f"s_{int(time.time() * 1000)}_{self._stroke_seq}"
         fdata["strokes"].append(stroke_dict)
         self.save_annotations()
 
@@ -1303,7 +1555,7 @@ class BrowserState:
         self._text_seq += 1
         tid = f"t_{int(time.time() * 1000)}_{self._text_seq}"
         col = list(ANNOT_COLORS[self.annot_color_idx % len(ANNOT_COLORS)][1])
-        obj = {"id": tid, "u": _clamp01(u), "v": _clamp01(v), "text": text, "color": col, "size": 14}
+        obj = {"id": tid, "u": _clamp01(u), "v": _clamp01(v), "text": text, "color": col, "size": float(self.annot_text_size)}
         fdata = self.get_frame_annot(filename, frame_idx, create=True, fps=fps)
         fdata["texts"].append(obj)
         return obj
@@ -1315,6 +1567,7 @@ class BrowserState:
         before = len(fdata.get("texts", []))
         fdata["texts"] = [t for t in fdata.get("texts", []) if t.get("id") != tid]
         if len(fdata["texts"]) != before:
+            self.selected_annot_ids.discard(("text", tid))
             if self.selected_text_id == tid:
                 self.selected_text_id = ""
             if self.editing_text_id == tid:
@@ -1323,11 +1576,96 @@ class BrowserState:
             return True
         return False
 
+    def delete_selected_annots(self, filename, frame_idx):
+        if not self.selected_annot_ids:
+            return False
+        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        if not fdata:
+            self.selected_annot_ids.clear()
+            return False
+        before_s = len(fdata.get("strokes", []))
+        before_t = len(fdata.get("texts", []))
+        fdata["strokes"] = [
+            st for st in fdata.get("strokes", [])
+            if ("stroke", st.get("id", "")) not in self.selected_annot_ids
+        ]
+        fdata["texts"] = [
+            t for t in fdata.get("texts", [])
+            if ("text", t.get("id", "")) not in self.selected_annot_ids
+        ]
+        changed = (len(fdata["strokes"]) != before_s) or (len(fdata["texts"]) != before_t)
+        self.selected_annot_ids.clear()
+        self.selected_text_id = ""
+        self.editing_text_id = ""
+        if changed:
+            self.save_annotations()
+        return changed
+
+    def recolor_selected_annots(self, filename, frame_idx, rgba):
+        target_ids = set(self.selected_annot_ids)
+        if not target_ids and self.selected_text_id:
+            target_ids.add(("text", self.selected_text_id))
+        if not target_ids:
+            return False
+        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        if not fdata:
+            return False
+        col = list(rgba)
+        changed = False
+        for st in fdata.get("strokes", ()):
+            if ("stroke", st.get("id", "")) in target_ids:
+                st["color"] = col
+                changed = True
+        for tobj in fdata.get("texts", ()):
+            if ("text", tobj.get("id", "")) in target_ids:
+                tobj["color"] = col
+                changed = True
+        if changed:
+            self.save_annotations()
+        return changed
+
+    def resize_selected_annots(self, filename, frame_idx, width, text_size=None):
+        target_ids = set(self.selected_annot_ids)
+        if not target_ids and self.selected_text_id:
+            target_ids.add(("text", self.selected_text_id))
+        if not target_ids:
+            return False
+        fdata = self.get_frame_annot(filename, frame_idx, create=False)
+        if not fdata:
+            return False
+        w_val = float(width)
+        t_val = float(text_size) if text_size is not None else None
+        changed = False
+        for st in fdata.get("strokes", ()):
+            if ("stroke", st.get("id", "")) in target_ids:
+                st["width"] = w_val
+                changed = True
+        if t_val is not None:
+            for tobj in fdata.get("texts", ()):
+                if ("text", tobj.get("id", "")) in target_ids:
+                    tobj["size"] = t_val
+                    changed = True
+        if changed:
+            self.save_annotations()
+        return changed
+
     def clear_frame_annot(self, filename, frame_idx):
         mdata = self.annotations.get(filename)
         if not mdata:
             return False
         if mdata.get("frames", {}).pop(str(int(frame_idx)), None) is not None:
+            self.selected_annot_ids.clear()
+            self.annot_marquee = None
+            self.selected_text_id = ""
+            self.editing_text_id = ""
+            self.save_annotations()
+            return True
+        return False
+
+    def clear_media_annots(self, filename):
+        if self.annotations.pop(filename, None) is not None:
+            self.selected_annot_ids.clear()
+            self.annot_marquee = None
             self.selected_text_id = ""
             self.editing_text_id = ""
             self.save_annotations()
@@ -1567,6 +1905,8 @@ class BrowserState:
         self.preview_key = None
         self.compare_entry = None
         self.compare_key = None
+        self.selected_annot_ids.clear()
+        self.annot_marquee = None
 
     def get_compare_pair(self):
         if not self.compare_mode:
@@ -1698,6 +2038,8 @@ class BrowserState:
         if not playable:
             return False
         self.preview_playing = False
+        self.selected_annot_ids.clear()
+        self.annot_marquee = None
         fc = max(1, self.preview_total_frames)
         new_frame = max(0, min(fc - 1, self.preview_frame + int(delta_frames)))
         self.preview_frame = new_frame
@@ -2119,6 +2461,12 @@ def _format_bytes(num):
 
 def _on_folder_change(self, context):
     STATE.scan_folder(self.dumb_mb_folder)
+    try:
+        sc = getattr(context, "scene", None) or getattr(bpy.context, "scene", None)
+        if sc is not None and getattr(sc, "dumb_mb_folder", None) != self.dumb_mb_folder:
+            sc.dumb_mb_folder = self.dumb_mb_folder
+    except Exception:
+        pass
     _tag_redraw_all()
 
 
@@ -2194,6 +2542,7 @@ def _draw_stars(ui, cx_start, cy, star_r, step, rating, hover_star, path):
 
 def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
     u = ui.u
+    STATE.grid_view_rects[ui.region.as_pointer()] = (gx0, gy0, gx1, gy1)
     items = STATE.filtered_items
     if not items:
         msg = "Select a folder in the header to browse images and videos"
@@ -2207,7 +2556,8 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
 
     pad = 10.0 * u
     gap = 10.0 * u
-    avail_w = max(80.0, gx1 - gx0 - pad * 2.0)
+    sb_margin = 12.0 * u
+    avail_w = max(80.0, gx1 - gx0 - pad * 2.0 - sb_margin)
     target_w = float(getattr(wm, "dumb_mb_thumb_size", 190)) * u
     cols = max(1, int((avail_w + gap) // (target_w + gap)))
     card_w = (avail_w - gap * (cols - 1)) / cols
@@ -2346,6 +2696,32 @@ def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
     if need_queue:
         _ensure_loader_timer()
 
+    if STATE.max_scroll > 0.5:
+        sb_x0 = gx1 - 10.0 * u
+        sb_x1 = gx1 - 2.0 * u
+        sb_y0 = gy0 + 4.0 * u
+        sb_y1 = gy1 - 4.0 * u
+        track_h = max(1.0, sb_y1 - sb_y0)
+        thumb_h = min(track_h, max(24.0 * u, track_h * (vis_h / max(1.0, total_h))))
+        travel = max(1.0, track_h - thumb_h)
+        frac = _clamp01(STATE.scroll_y / max(1.0, STATE.max_scroll))
+        th_y1 = sb_y1 - frac * travel
+        th_y0 = th_y1 - thumb_h
+        ui.rrect(sb_x0, sb_y0, sb_x1, sb_y1, (0.0, 0.0, 0.0, 0.25), r=4.0 * u)
+        if STATE.dragging_scrollbar:
+            th_col = THEME["SEL_YELLOW"]
+        elif STATE.hover_kind == "mb_grid_scrollbar":
+            th_col = (0.58, 0.58, 0.62, 0.92)
+        else:
+            th_col = (0.40, 0.40, 0.44, 0.80)
+        ui.rrect(sb_x0, th_y0, sb_x1, th_y1, th_col, r=4.0 * u)
+        ui.hit(
+            sb_x0 - 3.0 * u, sb_y0, sb_x1 + 3.0 * u, sb_y1,
+            "mb_grid_scrollbar",
+            track_y0=sb_y0, track_y1=sb_y1, thumb_h=thumb_h,
+            th_y0=th_y0, th_y1=th_y1,
+        )
+
 
 def _draw_preview_pane(ui, px0, py0, px1, py1):
     u = ui.u
@@ -2376,7 +2752,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     ay0 = ay1 - 24.0 * u
     arx = ix1
     sc_lbl = "Fit ▾" if STATE.view_zoom <= 0.0 else f"{int(round(STATE.view_zoom * 100))}% ▾"
-    sc_w = 64.0 * u
+    sc_w = 56.0 * u
     if arx - sc_w > ix0:
         ui.button(
             arx - sc_w, ay0, arx, ay1,
@@ -2384,16 +2760,17 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             active=(STATE.view_zoom > 0.0),
             hover=(STATE.hover_kind == "mb_pick_scale"), size=9,
         )
-        arx -= sc_w + 4.0 * u
+        arx -= sc_w + 3.0 * u
 
     if annot_enabled:
         ax = ix0
         for tool_id, tool_lbl, tw in (
-            ("SCRUB", "Scrub", 44.0 * u),
-            ("PEN", "Pen", 36.0 * u),
-            ("ARROW", "Arrow", 44.0 * u),
-            ("RECT", "Box", 36.0 * u),
-            ("TEXT", "Text", 38.0 * u),
+            ("SCRUB", "Scrub", 40.0 * u),
+            ("SELECT", "Select", 42.0 * u),
+            ("PEN", "Pen", 32.0 * u),
+            ("ARROW", "Arrow", 40.0 * u),
+            ("RECT", "Box", 32.0 * u),
+            ("TEXT", "Text", 34.0 * u),
         ):
             if ax + tw > arx - 4.0 * u:
                 break
@@ -2404,30 +2781,64 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 hover=(STATE.hover_kind == f"mb_annot_tool:{tool_id}"),
                 tool=tool_id, size=10,
             )
-            ax += tw + 3.0 * u
+            ax += tw + 2.0 * u
 
-        ax += 6.0 * u
-        sw_sz = 16.0 * u
+        ax += 4.0 * u
+        sw_sz = 14.0 * u
         for c_idx, (_cname, c_rgba) in enumerate(ANNOT_COLORS):
-            if ax + sw_sz > arx - 92.0 * u:
+            if ax + sw_sz > arx - 230.0 * u:
                 break
-            sy0 = ay0 + 4.0 * u
+            sy0 = ay0 + 5.0 * u
             sy1 = sy0 + sw_sz
-            sw_out = THEME["TEXT_HI"] if STATE.annot_color_idx == c_idx else THEME["LINE"]
+            sw_out = THEME["SEL_YELLOW"] if STATE.annot_color_idx == c_idx else THEME["LINE"]
             ui.rrect(ax, sy0, ax + sw_sz, sy1, c_rgba, r=3.0 * u, outline=sw_out)
             ui.hit(ax, sy0, ax + sw_sz, sy1, "mb_annot_color", idx=c_idx)
-            ax += sw_sz + 3.0 * u
+            ax += sw_sz + 2.0 * u
 
-        # Right-aligned Undo / Clear on annotation bar (left of Scale dropdown)
-        clr_w = 42.0 * u
+        ax += 4.0 * u
+        bw_dot = 16.0 * u
+        for b_idx, (w_val, t_val, dot_r) in enumerate(ANNOT_BRUSH_SIZES):
+            if ax + bw_dot > arx - 158.0 * u:
+                break
+            is_act_w = abs(STATE.annot_width - w_val) < 0.25
+            is_hov_w = (STATE.hover_kind == f"mb_annot_width:{b_idx}")
+            b_bg = THEME["HOVER"] if is_hov_w else THEME["BTN"]
+            b_out = THEME["SEL_YELLOW"] if is_act_w else (THEME["ACCENT"] if is_hov_w else THEME["BTN_OUT"])
+            ui.rrect(ax, ay0 + 2.0 * u, ax + bw_dot, ay1 - 2.0 * u, b_bg, r=3.0 * u, outline=b_out)
+            dot_col = THEME["SEL_YELLOW"] if is_act_w else THEME["TEXT_HI"]
+            ui.circle_aa(ax + bw_dot * 0.5, (ay0 + ay1) * 0.5, dot_r * u, dot_col, segs=14)
+            ui.hit(ax, ay0 + 2.0 * u, ax + bw_dot, ay1 - 2.0 * u, "mb_annot_width", idx=b_idx, width=w_val, text_size=t_val)
+            ax += bw_dot + 2.0 * u
+
+        # Right-aligned Del All / Clear / Del / Undo on annotation bar (left of Scale dropdown)
+        da_w = 44.0 * u
+        if arx - da_w > ax:
+            ui.button(
+                arx - da_w, ay0, arx, ay1,
+                "Del All", kind="mb_annot_clear_all",
+                color=THEME["DANGER"] if STATE.hover_kind == "mb_annot_clear_all" else THEME["BTN"],
+                hover=(STATE.hover_kind == "mb_annot_clear_all"), size=9,
+            )
+            arx -= da_w + 2.0 * u
+        clr_w = 36.0 * u
         if arx - clr_w > ax:
             ui.button(
                 arx - clr_w, ay0, arx, ay1,
                 "Clear", kind="mb_annot_clear",
                 hover=(STATE.hover_kind == "mb_annot_clear"), size=9,
             )
-            arx -= clr_w + 4.0 * u
-        und_w = 42.0 * u
+            arx -= clr_w + 2.0 * u
+        has_sel_ann = bool(STATE.selected_annot_ids or STATE.selected_text_id)
+        del_w = 30.0 * u
+        if arx - del_w > ax:
+            ui.button(
+                arx - del_w, ay0, arx, ay1,
+                "Del", kind="mb_annot_del",
+                color=THEME["DANGER"] if (has_sel_ann and STATE.hover_kind == "mb_annot_del") else THEME["BTN"],
+                hover=(STATE.hover_kind == "mb_annot_del"), size=9,
+            )
+            arx -= del_w + 2.0 * u
+        und_w = 36.0 * u
         if arx - und_w > ax:
             ui.button(
                 arx - und_w, ay0, arx, ay1,
@@ -2540,11 +2951,22 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             if STATE.active_stroke is not None:
                 strokes.append(STATE.active_stroke)
 
+            sel_y = THEME["SEL_YELLOW"]
             for st in strokes:
                 stype = st.get("type", "PEN")
                 scol = st.get("color", active_col)
                 sw = float(st.get("width", 3.0)) * u
                 spts = [(dx0 + p[0] * dw, dy0 + p[1] * dh) for p in st.get("pts", ())]
+                is_st_sel = (STATE.annot_tool == "SELECT") and (("stroke", st.get("id", "")) in STATE.selected_annot_ids)
+                if is_st_sel and spts:
+                    halo_col = (sel_y[0], sel_y[1], sel_y[2], 0.30)
+                    halo_w = sw + 4.5 * u
+                    if stype == "PEN":
+                        ui.ribbon(spts, halo_w, halo_col)
+                    elif stype == "ARROW" and len(spts) >= 2:
+                        ui.arrow(spts[0], spts[-1], halo_w, halo_col)
+                    elif stype == "RECT" and len(spts) >= 2:
+                        ui.thick_box(spts[0][0], spts[0][1], spts[-1][0], spts[-1][1], halo_w, halo_col)
                 if stype == "PEN" and spts:
                     ui.ribbon(spts, sw, scol)
                 elif stype == "ARROW" and len(spts) >= 2:
@@ -2555,25 +2977,13 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             texts = fdata.get("texts", []) if fdata else []
             for tobj in texts:
                 tid = tobj.get("id", "")
-                tx_px = dx0 + float(tobj.get("u", 0.5)) * dw
-                ty_px = dy0 + float(tobj.get("v", 0.5)) * dh
-                tstr = tobj.get("text", "")
+                bx0, by0, bx1, by1, disp_str, tsize, tx_px = _text_pixel_rect(
+                    tobj, dx0, dy0, dw, dh, u,
+                    editing_id=STATE.editing_text_id,
+                    edit_cursor=STATE.edit_cursor,
+                )
                 is_edit = (tid == STATE.editing_text_id)
-                is_tsel = (tid == STATE.selected_text_id) or is_edit
-                if is_edit:
-                    cur_i = max(0, min(len(tstr), STATE.edit_cursor))
-                    disp_str = tstr[:cur_i] + "|" + tstr[cur_i:]
-                else:
-                    disp_str = tstr if tstr else "Type..."
-                tsize = max(10, int(round(float(tobj.get("size", 14)) * u)))
-                blf.size(0, tsize)
-                tw_px, th_px = blf.dimensions(0, disp_str)
-                tw_px = max(tw_px, 28.0 * u)
-                th_px = max(th_px, 14.0 * u)
-                bx0 = tx_px - 6.0 * u
-                by0 = ty_px - th_px * 0.5 - 4.0 * u
-                bx1 = tx_px + tw_px + 6.0 * u
-                by1 = ty_px + th_px * 0.5 + 4.0 * u
+                is_tsel = (tid == STATE.selected_text_id) or is_edit or (("text", tid) in STATE.selected_annot_ids)
                 if bx1 < vx0 or bx0 > vx1 or by1 < vy0 or by0 > vy1:
                     continue
                 tcol = tobj.get("color", active_col)
@@ -2581,6 +2991,58 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
                 ui.text(tx_px, by0, by1, disp_str, tcol, size=tsize, align="LEFT")
                 ui.hit(bx0, by0, bx1, by1, "mb_annot_text", tid=tid, img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+
+            if STATE.annot_tool == "SELECT" and fdata and STATE.selected_annot_ids:
+                bounds = _compute_selection_bounds_px(fdata, STATE.selected_annot_ids, dx0, dy0, dw, dh, u)
+                if bounds is not None:
+                    sx0, sy0, sx1, sy1 = bounds
+                    sel_y = THEME["SEL_YELLOW"]
+                    ui.thick_box(sx0, sy0, sx1, sy1, 2.6 * u, (0.0, 0.0, 0.0, 0.55))
+                    ui.thick_box(sx0, sy0, sx1, sy1, 1.4 * u, sel_y)
+                    ui.hit(
+                        sx0, sy0, sx1, sy1, "mb_annot_xform_move",
+                        img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh,
+                        bx0=sx0, by0=sy0, bx1=sx1, by1=sy1,
+                    )
+                    smx, smy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
+                    hr_c = 4.5 * u
+                    h_pad = 6.5 * u
+                    handles = (
+                        ("TL", sx0, sy1), ("T", smx, sy1), ("TR", sx1, sy1), ("R", sx1, smy),
+                        ("BR", sx1, sy0), ("B", smx, sy0), ("BL", sx0, sy0), ("L", sx0, smy),
+                    )
+                    for h_id, hx, hy in handles:
+                        is_hhov = (STATE.hover_kind == f"mb_annot_xform_handle:{h_id}")
+                        hfill = sel_y if is_hhov else (0.98, 0.98, 0.99, 0.96)
+                        if h_id in ("T", "B"):
+                            hw_x, hw_y = 5.5 * u, 2.8 * u
+                        elif h_id in ("L", "R"):
+                            hw_x, hw_y = 2.8 * u, 5.5 * u
+                        else:
+                            hw_x, hw_y = hr_c, hr_c
+                        ui.rrect(
+                            hx - hw_x - 1.0 * u, hy - hw_y - 1.0 * u,
+                            hx + hw_x + 1.0 * u, hy + hw_y + 1.0 * u,
+                            (0.0, 0.0, 0.0, 0.65), r=2.0 * u,
+                        )
+                        ui.rrect(
+                            hx - hw_x, hy - hw_y, hx + hw_x, hy + hw_y,
+                            hfill, r=1.5 * u, outline=sel_y,
+                        )
+                        ui.hit(
+                            hx - h_pad, hy - h_pad, hx + h_pad, hy + h_pad,
+                            "mb_annot_xform_handle", handle=h_id,
+                            img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh,
+                            bx0=sx0, by0=sy0, bx1=sx1, by1=sy1,
+                        )
+
+            if STATE.annot_marquee is not None:
+                mx0, my0, mx1, my1 = STATE.annot_marquee
+                rx0, rx1 = min(mx0, mx1), max(mx0, mx1)
+                ry0, ry1 = min(my0, my1), max(my0, my1)
+                sel_y = THEME["SEL_YELLOW"]
+                ui.rect(rx0, ry0, rx1, ry1, (sel_y[0], sel_y[1], sel_y[2], 0.14))
+                ui.thick_box(rx0, ry0, rx1, ry1, 1.3 * u, sel_y)
 
             try:
                 gpu.state.scissor_test_set(True)
@@ -2721,6 +3183,10 @@ def _draw_callback():
         _schedule_hide_regions()
 
     wm = ctx.window_manager
+    if not getattr(wm, "dumb_mb_folder", "") and not STATE.folder:
+        sc_folder = (getattr(getattr(ctx, "scene", None), "dumb_mb_folder", "") or "").strip()
+        if sc_folder and not _RESTORE_FOLDER_PENDING:
+            _schedule_restore_folder()
     ui = UI(ctx.region)
     u = ui.u
     W, H = ui.w, ui.h
@@ -2732,6 +3198,7 @@ def _draw_callback():
 
     ui.rect(0, 0, W, H, THEME["BG"])
     STATE.preview_view_rects.pop(ctx.region.as_pointer(), None)
+    STATE.grid_view_rects.pop(ctx.region.as_pointer(), None)
 
     # Compute pane layout for this area
     show_grid, show_preview = STATE.get_area_panes(getattr(ctx, "area", None))
@@ -2860,7 +3327,15 @@ def _draw_callback():
         "Save MP4", kind="mb_save_mp4",
         hover=(STATE.hover_kind == "mb_save_mp4"), size=10,
     )
-    tx += mp4_w + 8.0 * u
+    tx += mp4_w + 4.0 * u
+
+    pdf_w = 74.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + pdf_w, ty1 - 5.0 * u,
+        "Export PDF", kind="mb_export_pdf",
+        hover=(STATE.hover_kind == "mb_export_pdf"), size=10,
+    )
+    tx += pdf_w + 8.0 * u
 
     if STATE.undo_stack:
         uw = 58.0 * u
@@ -2958,6 +3433,10 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
                 STATE.hover_kind = f"mb_filter_star:{data['stars']}"
             elif kind == "mb_annot_tool":
                 STATE.hover_kind = f"mb_annot_tool:{data['tool']}"
+            elif kind == "mb_annot_width":
+                STATE.hover_kind = f"mb_annot_width:{data['idx']}"
+            elif kind == "mb_annot_xform_handle":
+                STATE.hover_kind = f"mb_annot_xform_handle:{data['handle']}"
             else:
                 STATE.hover_kind = kind
 
@@ -2997,15 +3476,25 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
         else:
             STATE.hover_scrub_slot = -1
 
-        resize_kinds = ("mb_splitter", "mb_compare_wipe")
-        if STATE.hover_kind in resize_kinds and old_kind not in resize_kinds:
+        def _cursor_for_hover(hk):
+            if hk in ("mb_splitter", "mb_compare_wipe"):
+                return "MOVE_X"
+            if hk.startswith("mb_annot_xform_handle:"):
+                hid = hk.split(":", 1)[1]
+                if hid in ("L", "R"):
+                    return "MOVE_X"
+                if hid in ("T", "B"):
+                    return "MOVE_Y"
+                return "SCROLL_XY"
+            if hk == "mb_annot_xform_move":
+                return "SCROLL_XY"
+            return "DEFAULT"
+
+        new_cur = _cursor_for_hover(STATE.hover_kind)
+        old_cur = _cursor_for_hover(old_kind)
+        if new_cur != old_cur and not STATE.dragging_splitter and not STATE.dragging_compare:
             try:
-                context.window.cursor_set("MOVE_X")
-            except Exception:
-                pass
-        elif old_kind in resize_kinds and STATE.hover_kind not in resize_kinds and not STATE.dragging_splitter and not STATE.dragging_compare:
-            try:
-                context.window.cursor_set("DEFAULT")
+                context.window.cursor_set(new_cur)
             except Exception:
                 pass
 
@@ -3023,7 +3512,8 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
 
 _PREVIEW_HIT_KINDS = (
     "mb_preview_bg", "mb_preview_image", "mb_annot_canvas",
-    "mb_annot_text", "mb_compare_wipe",
+    "mb_annot_text", "mb_annot_xform_move", "mb_annot_xform_handle",
+    "mb_compare_wipe",
 )
 
 
@@ -3049,7 +3539,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
         hit = find_hit(context.region, mx, my)
 
-        # Middle-mouse drag -> Pan preview viewport (disables Fit to Window if active)
+        # Middle-mouse drag -> Pan preview viewport OR scroll Explorer grid
         if event.type == "MIDDLEMOUSE":
             if STATE.is_in_preview(context.region, mx, my) or (hit and hit[0] in _PREVIEW_HIT_KINDS):
                 self._mode = "PAN_VIEW"
@@ -3061,6 +3551,17 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if STATE.view_zoom <= 0.0:
                     STATE.view_zoom = max(0.1, min(8.0, STATE.last_fit_scale))
                 STATE.dragging_pan = True
+                try:
+                    context.window.cursor_modal_set("HAND")
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+            if STATE.is_in_grid(context.region, mx, my):
+                self._mode = "SCROLL_GRID"
+                self._pan_start_y = my
+                self._sb_orig_scroll = STATE.scroll_y
                 try:
                     context.window.cursor_modal_set("HAND")
                 except Exception:
@@ -3154,6 +3655,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 bpy.ops.dumb_mb.save_as_mp4("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
+            if kind == "mb_export_pdf":
+                bpy.ops.dumb_mb.export_pdf("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_undo":
                 STATE.undo_rating(wm=wm)
                 _tag_redraw_all()
@@ -3229,6 +3734,28 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
+            if kind == "mb_grid_scrollbar":
+                ty0_sb = float(data["track_y0"])
+                ty1_sb = float(data["track_y1"])
+                th_h = float(data["thumb_h"])
+                th_y0 = float(data["th_y0"])
+                th_y1 = float(data["th_y1"])
+                travel = max(1.0, (ty1_sb - ty0_sb) - th_h)
+                if my < th_y0 or my > th_y1:
+                    STATE.scroll_y = _clamp01((ty1_sb - my - th_h * 0.5) / travel) * STATE.max_scroll
+                self._mode = "SCROLLBAR"
+                self._sb_grab_y = my
+                self._sb_orig_scroll = STATE.scroll_y
+                self._sb_travel = travel
+                STATE.dragging_scrollbar = True
+                try:
+                    context.window.cursor_modal_set("MOVE_Y")
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
             if kind == "mb_preview_scrub":
                 self._mode = "SCRUB"
                 self._scrub_x0 = float(data["bar_x0"])
@@ -3280,6 +3807,24 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_annot_color":
                 STATE.annot_color_idx = int(data["idx"])
+                if STATE.selected_annot_ids or STATE.selected_text_id:
+                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    if item:
+                        col = ANNOT_COLORS[STATE.annot_color_idx % len(ANNOT_COLORS)][1]
+                        STATE.recolor_selected_annots(item["name"], STATE.preview_frame, col)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_width":
+                STATE.annot_width = float(data["width"])
+                STATE.annot_text_size = float(data["text_size"])
+                if STATE.selected_annot_ids or STATE.selected_text_id:
+                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    if item:
+                        STATE.resize_selected_annots(
+                            item["name"], STATE.preview_frame,
+                            STATE.annot_width, STATE.annot_text_size,
+                        )
                 _tag_redraw_all()
                 return {"FINISHED"}
 
@@ -3295,6 +3840,22 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     _tag_redraw_all()
                 return {"FINISHED"}
 
+            if kind == "mb_annot_del":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item:
+                    changed = False
+                    if STATE.selected_annot_ids:
+                        changed = STATE.delete_selected_annots(item["name"], STATE.preview_frame)
+                    elif STATE.selected_text_id:
+                        changed = STATE.delete_text(item["name"], STATE.preview_frame, STATE.selected_text_id)
+                    if changed:
+                        _tag_redraw_all()
+                return {"FINISHED"}
+
+            if kind == "mb_annot_clear_all":
+                bpy.ops.dumb_mb.clear_media_annots("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_annot_marker":
                 STATE.preview_playing = False
                 fc = max(1, STATE.preview_total_frames)
@@ -3307,6 +3868,70 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _ensure_prefetch_timer()
                 _tag_redraw_all()
                 return {"FINISHED"}
+
+            if kind == "mb_annot_xform_handle":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                if not item or not fdata or not STATE.selected_annot_ids:
+                    return {"FINISHED"}
+                STATE.preview_playing = False
+                h_id = data["handle"]
+                bx0, by0, bx1, by1 = float(data["bx0"]), float(data["by0"]), float(data["bx1"]), float(data["by1"])
+                ix0_c, iy0_c = float(data["img_x0"]), float(data["img_y0"])
+                iw_c, ih_c = max(1.0, float(data["img_w"])), max(1.0, float(data["img_h"]))
+                ax = bx1 if "L" in h_id else (bx0 if "R" in h_id else (bx0 + bx1) * 0.5)
+                ay = by0 if "T" in h_id else (by1 if "B" in h_id else (by0 + by1) * 0.5)
+                self._mode = "XFORM_SCALE"
+                self._xform_handle = h_id
+                self._xform_snap = _snapshot_selected_annots(fdata, STATE.selected_annot_ids)
+                self._img_x0, self._img_y0 = ix0_c, iy0_c
+                self._img_w, self._img_h = iw_c, ih_c
+                self._xform_ax, self._xform_ay = ax, ay
+                self._xform_au = (ax - ix0_c) / iw_c
+                self._xform_av = (ay - iy0_c) / ih_c
+                self._xform_orig_w = max(1.0, bx1 - bx0)
+                self._xform_orig_h = max(1.0, by1 - by0)
+                self._xform_bx0, self._xform_by0 = bx0, by0
+                self._xform_bx1, self._xform_by1 = bx1, by1
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+            if kind == "mb_annot_xform_move":
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                if not item or not fdata:
+                    return {"FINISHED"}
+                ix0_c, iy0_c = float(data["img_x0"]), float(data["img_y0"])
+                iw_c, ih_c = max(1.0, float(data["img_w"])), max(1.0, float(data["img_h"]))
+                u_scale = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
+                if event.ctrl or event.shift:
+                    obj_key = _pick_annot_at(fdata, mx, my, ix0_c, iy0_c, iw_c, ih_c, u_scale)
+                    if obj_key is not None:
+                        if event.ctrl:
+                            if obj_key in STATE.selected_annot_ids:
+                                STATE.selected_annot_ids.discard(obj_key)
+                            else:
+                                STATE.selected_annot_ids.add(obj_key)
+                        else:
+                            STATE.selected_annot_ids.add(obj_key)
+                        _tag_redraw_all()
+                    return {"FINISHED"}
+                if not STATE.selected_annot_ids:
+                    return {"FINISHED"}
+                STATE.preview_playing = False
+                self._mode = "XFORM_MOVE"
+                self._drag_start_x = mx
+                self._drag_start_y = my
+                self._img_w, self._img_h = iw_c, ih_c
+                self._xform_snap = _snapshot_selected_annots(fdata, STATE.selected_annot_ids)
+                try:
+                    context.window.cursor_modal_set("SCROLL_XY")
+                except Exception:
+                    pass
+                context.region.tag_redraw()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
 
             if kind == "mb_annot_text":
                 tid = data["tid"]
@@ -3324,6 +3949,39 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         context.region.tag_redraw()
                         bpy.ops.dumb_mb.type_text("INVOKE_DEFAULT")
                     return {"FINISHED"}
+                if STATE.annot_tool == "SELECT":
+                    obj_key = ("text", tid)
+                    if event.ctrl:
+                        if obj_key in STATE.selected_annot_ids:
+                            STATE.selected_annot_ids.discard(obj_key)
+                        else:
+                            STATE.selected_annot_ids.add(obj_key)
+                        _tag_redraw_all()
+                        return {"FINISHED"}
+                    if event.shift:
+                        STATE.selected_annot_ids.add(obj_key)
+                        _tag_redraw_all()
+                        return {"FINISHED"}
+                    if obj_key not in STATE.selected_annot_ids:
+                        STATE.selected_annot_ids = {obj_key}
+                    item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                    if not fdata:
+                        return {"FINISHED"}
+                    STATE.preview_playing = False
+                    self._mode = "XFORM_MOVE"
+                    self._drag_start_x = mx
+                    self._drag_start_y = my
+                    self._img_w = max(1.0, float(data["img_w"]))
+                    self._img_h = max(1.0, float(data["img_h"]))
+                    self._xform_snap = _snapshot_selected_annots(fdata, STATE.selected_annot_ids)
+                    try:
+                        context.window.cursor_modal_set("SCROLL_XY")
+                    except Exception:
+                        pass
+                    _tag_redraw_all()
+                    context.window_manager.modal_handler_add(self)
+                    return {"RUNNING_MODAL"}
                 self._mode = "DRAG_TEXT"
                 self._drag_tid = tid
                 self._img_x0 = float(data["img_x0"])
@@ -3350,6 +4008,50 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 ih_c = max(1.0, float(data["img_h"]))
                 u_pt = _clamp01((mx - ix0_c) / iw_c)
                 v_pt = _clamp01((my - iy0_c) / ih_c)
+                if STATE.annot_tool == "SELECT":
+                    fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
+                    u_scale = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
+                    obj_key = _pick_annot_at(fdata, mx, my, ix0_c, iy0_c, iw_c, ih_c, u_scale)
+                    if obj_key is not None:
+                        if event.ctrl:
+                            if obj_key in STATE.selected_annot_ids:
+                                STATE.selected_annot_ids.discard(obj_key)
+                            else:
+                                STATE.selected_annot_ids.add(obj_key)
+                            _tag_redraw_all()
+                            return {"FINISHED"}
+                        if event.shift:
+                            STATE.selected_annot_ids.add(obj_key)
+                            _tag_redraw_all()
+                            return {"FINISHED"}
+                        if obj_key not in STATE.selected_annot_ids:
+                            STATE.selected_annot_ids = {obj_key}
+                        self._mode = "XFORM_MOVE"
+                        self._drag_start_x = mx
+                        self._drag_start_y = my
+                        self._img_w = iw_c
+                        self._img_h = ih_c
+                        self._xform_snap = _snapshot_selected_annots(fdata, STATE.selected_annot_ids)
+                        try:
+                            context.window.cursor_modal_set("SCROLL_XY")
+                        except Exception:
+                            pass
+                        _tag_redraw_all()
+                        context.window_manager.modal_handler_add(self)
+                        return {"RUNNING_MODAL"}
+                    self._mode = "MARQUEE_SELECT"
+                    self._marquee_orig_sel = set(STATE.selected_annot_ids)
+                    self._marquee_mode = "TOGGLE" if event.ctrl else ("ADD" if event.shift else "REPLACE")
+                    if self._marquee_mode == "REPLACE":
+                        STATE.selected_annot_ids.clear()
+                    self._drag_start_x = mx
+                    self._drag_start_y = my
+                    self._img_x0, self._img_y0 = ix0_c, iy0_c
+                    self._img_w, self._img_h = iw_c, ih_c
+                    STATE.annot_marquee = (mx, my, mx, my)
+                    _tag_redraw_all()
+                    context.window_manager.modal_handler_add(self)
+                    return {"RUNNING_MODAL"}
                 if STATE.annot_tool == "TEXT":
                     tobj = STATE.add_text(item["name"], STATE.preview_frame, STATE.preview_fps, u_pt, v_pt, text="")
                     STATE.selected_text_id = tobj["id"]
@@ -3419,6 +4121,93 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.view_pan_x = self._pan_orig_x + (mx - self._pan_start_x)
                 STATE.view_pan_y = self._pan_orig_y + (my - self._pan_start_y)
                 _tag_redraw_all()
+            elif self._mode == "SCROLL_GRID":
+                my = float(event.mouse_region_y)
+                STATE.scroll_y = max(0.0, min(STATE.max_scroll, self._sb_orig_scroll + (my - self._pan_start_y)))
+                _tag_redraw_all()
+            elif self._mode == "SCROLLBAR":
+                my = float(event.mouse_region_y)
+                delta_y = my - self._sb_grab_y
+                STATE.scroll_y = max(0.0, min(STATE.max_scroll, self._sb_orig_scroll - delta_y * (STATE.max_scroll / max(1.0, self._sb_travel))))
+                _tag_redraw_all()
+            elif self._mode == "XFORM_MOVE":
+                my = float(event.mouse_region_y)
+                du = (mx - self._drag_start_x) / self._img_w
+                dv = (my - self._drag_start_y) / self._img_h
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                if fdata:
+                    s_map = self._xform_snap.get("strokes", {})
+                    for st in fdata.get("strokes", ()):
+                        sid = st.get("id", "")
+                        if sid in s_map:
+                            st["pts"] = [[p[0] + du, p[1] + dv] for p in s_map[sid]]
+                    t_map = self._xform_snap.get("texts", {})
+                    for tobj in fdata.get("texts", ()):
+                        tid = tobj.get("id", "")
+                        if tid in t_map:
+                            u0, v0, _sz0 = t_map[tid]
+                            tobj["u"] = max(0.01, min(0.99, u0 + du))
+                            tobj["v"] = max(0.01, min(0.99, v0 + dv))
+                _tag_redraw_all()
+            elif self._mode == "XFORM_SCALE":
+                my = float(event.mouse_region_y)
+                h_id = self._xform_handle
+                sx = 1.0
+                sy = 1.0
+                if "L" in h_id:
+                    sx = (self._xform_ax - mx) / self._xform_orig_w
+                elif "R" in h_id:
+                    sx = (mx - self._xform_ax) / self._xform_orig_w
+                if "T" in h_id:
+                    sy = (my - self._xform_ay) / self._xform_orig_h
+                elif "B" in h_id:
+                    sy = (self._xform_ay - my) / self._xform_orig_h
+                if event.shift and (("L" in h_id or "R" in h_id) and ("T" in h_id or "B" in h_id)):
+                    uni = sx if abs(sx - 1.0) >= abs(sy - 1.0) else sy
+                    sx = math.copysign(max(0.05, abs(uni)), sx if sx != 0.0 else 1.0)
+                    sy = math.copysign(max(0.05, abs(uni)), sy if sy != 0.0 else 1.0)
+                else:
+                    if "L" in h_id or "R" in h_id:
+                        sx = math.copysign(max(0.05, abs(sx)), sx if sx != 0.0 else 1.0)
+                    if "T" in h_id or "B" in h_id:
+                        sy = math.copysign(max(0.05, abs(sy)), sy if sy != 0.0 else 1.0)
+                au, av = self._xform_au, self._xform_av
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                if fdata:
+                    s_map = self._xform_snap.get("strokes", {})
+                    for st in fdata.get("strokes", ()):
+                        sid = st.get("id", "")
+                        if sid in s_map:
+                            st["pts"] = [[au + (p[0] - au) * sx, av + (p[1] - av) * sy] for p in s_map[sid]]
+                    t_map = self._xform_snap.get("texts", {})
+                    t_scale = (abs(sx) + abs(sy)) * 0.5
+                    for tobj in fdata.get("texts", ()):
+                        tid = tobj.get("id", "")
+                        if tid in t_map:
+                            u0, v0, sz0 = t_map[tid]
+                            tobj["u"] = max(0.01, min(0.99, au + (u0 - au) * sx))
+                            tobj["v"] = max(0.01, min(0.99, av + (v0 - av) * sy))
+                            tobj["size"] = max(8.0, min(96.0, sz0 * t_scale))
+                _tag_redraw_all()
+            elif self._mode == "MARQUEE_SELECT":
+                my = float(event.mouse_region_y)
+                STATE.annot_marquee = (self._drag_start_x, self._drag_start_y, mx, my)
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                u_scale = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
+                hits = _annots_in_rect(
+                    fdata, self._drag_start_x, self._drag_start_y, mx, my,
+                    self._img_x0, self._img_y0, self._img_w, self._img_h, u_scale,
+                )
+                if self._marquee_mode == "ADD":
+                    STATE.selected_annot_ids = set(self._marquee_orig_sel) | hits
+                elif self._marquee_mode == "TOGGLE":
+                    STATE.selected_annot_ids = set(self._marquee_orig_sel) ^ hits
+                else:
+                    STATE.selected_annot_ids = hits
+                _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 my = float(event.mouse_region_y)
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
@@ -3429,7 +4218,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     tobj["v"] = max(0.02, min(0.98, (my - self._img_y0) / self._img_h + self._text_off_v))
                 _tag_redraw_all()
             return {"RUNNING_MODAL"}
-        if event.type == "MIDDLEMOUSE" and event.value == "RELEASE" and self._mode == "PAN_VIEW":
+        if event.type == "MIDDLEMOUSE" and event.value == "RELEASE" and self._mode in ("PAN_VIEW", "SCROLL_GRID"):
             STATE.dragging_pan = False
             try:
                 context.window.cursor_modal_restore()
@@ -3438,7 +4227,14 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             _tag_redraw_all()
             return {"FINISHED"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
-            if self._mode == "DRAW_STROKE":
+            if self._mode == "SCROLLBAR":
+                STATE.dragging_scrollbar = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
+            elif self._mode == "DRAW_STROKE":
                 st = STATE.active_stroke
                 STATE.active_stroke = None
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
@@ -3446,10 +4242,15 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     if st["type"] == "PEN" or len(st["pts"]) >= 2:
                         STATE.add_stroke(item["name"], STATE.preview_frame, STATE.preview_fps, st)
                 _tag_redraw_all()
-            elif self._mode == "PAN_VIEW":
-                my = float(event.mouse_region_y)
-                STATE.view_pan_x = self._pan_orig_x + (mx - self._pan_start_x)
-                STATE.view_pan_y = self._pan_orig_y + (my - self._pan_start_y)
+            elif self._mode in ("XFORM_MOVE", "XFORM_SCALE"):
+                STATE.save_annotations()
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
+            elif self._mode == "MARQUEE_SELECT":
+                STATE.annot_marquee = None
                 _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 STATE.save_annotations()
@@ -3472,6 +4273,27 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.active_stroke = None
                 if context.region:
                     context.region.tag_redraw()
+            elif self._mode in ("XFORM_MOVE", "XFORM_SCALE"):
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False) if item else None
+                _restore_selected_annots(fdata, getattr(self, "_xform_snap", None))
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
+            elif self._mode == "MARQUEE_SELECT":
+                STATE.selected_annot_ids = set(getattr(self, "_marquee_orig_sel", set()))
+                STATE.annot_marquee = None
+                _tag_redraw_all()
+            elif self._mode in ("SCROLL_GRID", "SCROLLBAR"):
+                STATE.scroll_y = self._sb_orig_scroll
+                STATE.dragging_scrollbar = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
             elif self._mode == "PAN_VIEW":
                 STATE.view_pan_x = self._pan_orig_x
                 STATE.view_pan_y = self._pan_orig_y
@@ -3538,7 +4360,7 @@ class DUMB_MB_OT_wheel(bpy.types.Operator):
         if not show_grid:
             return {"PASS_THROUGH"}
 
-        scroll_step = 48.0 * getattr(context.preferences.system, "ui_scale", 1.0)
+        scroll_step = 48.0 * float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
         delta = -scroll_step if self.direction > 0 else scroll_step
         STATE.scroll_y = max(0.0, min(STATE.max_scroll, STATE.scroll_y + delta))
         _tag_redraw_all()
@@ -3596,6 +4418,11 @@ class DUMB_MB_OT_key(bpy.types.Operator):
             return {"FINISHED"}
 
         if act == "DEL_TEXT":
+            if STATE.selected_annot_ids and not STATE.editing_text_id:
+                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+                if item and STATE.delete_selected_annots(item["name"], STATE.preview_frame):
+                    _tag_redraw_all()
+                    return {"FINISHED"}
             if STATE.selected_text_id and not STATE.editing_text_id:
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
                 if item and STATE.delete_text(item["name"], STATE.preview_frame, STATE.selected_text_id):
@@ -3669,7 +4496,7 @@ class DUMB_MB_OT_key(bpy.types.Operator):
             elif act == "RIGHT":
                 idx = min(len(items) - 1, idx + 1)
             else:
-                u = getattr(context.preferences.system, "ui_scale", 1.0)
+                u = float(getattr(getattr(getattr(context, "preferences", None), "system", None), "ui_scale", 1.0))
                 sg, sp = STATE.get_area_panes(getattr(context, "area", None))
                 grid_w = context.region.width * (STATE.splitter_ratio if (sg and sp) else 1.0)
                 avail_w = max(80.0, grid_w - 20.0 * u)
@@ -4101,6 +4928,406 @@ def _probe_item_resolution(item):
     return max(2, w + (w % 2)), max(2, h + (h % 2))
 
 
+def _pdf_escape(text):
+    raw = str(text or "").encode("latin-1", errors="replace").decode("latin-1")
+    return raw.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _jpeg_dimensions(jpeg_bytes):
+    if not jpeg_bytes or len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+        return 1920, 1080
+    i = 2
+    n = len(jpeg_bytes)
+    while i + 4 < n:
+        if jpeg_bytes[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and jpeg_bytes[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = jpeg_bytes[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(jpeg_bytes[i:i + 2], "big")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 7 <= n:
+            h = int.from_bytes(jpeg_bytes[i + 3:i + 5], "big")
+            w = int.from_bytes(jpeg_bytes[i + 5:i + 7], "big")
+            if w > 0 and h > 0:
+                return w, h
+        i += max(2, seg_len)
+    return 1920, 1080
+
+
+def _extract_frame_jpeg(item, frame_idx, max_dim=1920, quality=88):
+    path = item["path"]
+    if _cv2 is not None and _np is not None:
+        bgr = None
+        if item.get("is_video"):
+            fc, _, _, _ = STATE.decoder.get_meta(path)
+            f_clamped = max(0, min(max(0, fc - 1), int(frame_idx)))
+            t = (f_clamped / (fc - 1)) if fc > 1 else 0.0
+            res = STATE.decoder.decode_frame_bgr(path, t, max_dim=max_dim, frame_idx=f_clamped)
+            if res is not None:
+                bgr = res[0]
+        else:
+            frames = item.get("frames") or (path,)
+            f_clamped = max(0, min(len(frames) - 1, int(frame_idx)))
+            f_path = frames[f_clamped]
+            f_ext = os.path.splitext(f_path)[1].lower()
+            if f_ext in HDR_EXTS:
+                res = _read_hdr_tonemapped_rgba(f_path, max_dim=max_dim)
+                if res is not None:
+                    mapped, _, _ = res
+                    bgr = (_np.clip(mapped[::-1, :, 2::-1], 0.0, 1.0) * 255.0).astype(_np.uint8)
+            else:
+                try:
+                    data = _np.fromfile(f_path, dtype=_np.uint8)
+                    frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
+                    if frm is not None:
+                        sh, sw = frm.shape[:2]
+                        if max(sw, sh) > max_dim:
+                            sc = max_dim / float(max(sw, sh))
+                            frm = _cv2.resize(frm, (max(1, int(sw * sc)), max(1, int(sh * sc))), interpolation=_cv2.INTER_AREA)
+                        if frm.ndim == 2:
+                            bgr = _cv2.cvtColor(frm, _cv2.COLOR_GRAY2BGR)
+                        elif frm.shape[2] == 4:
+                            bgr = _cv2.cvtColor(frm, _cv2.COLOR_BGRA2BGR)
+                        else:
+                            bgr = frm
+                except Exception:
+                    pass
+        if bgr is not None:
+            jbytes = _encode_bgr_jpeg(bgr, quality=quality)
+            if jbytes is not None:
+                h, w = bgr.shape[:2]
+                return jbytes, w, h
+
+    if not item.get("is_video"):
+        frames = item.get("frames") or (path,)
+        f_clamped = max(0, min(len(frames) - 1, int(frame_idx)))
+        f_path = frames[f_clamped]
+        if os.path.splitext(f_path)[1].lower() in (".jpg", ".jpeg") and os.path.isfile(f_path):
+            try:
+                with open(f_path, "rb") as f:
+                    jbytes = f.read()
+                w, h = _jpeg_dimensions(jbytes)
+                return jbytes, w, h
+            except Exception:
+                pass
+    return None, 1920, 1080
+
+
+def _write_annotated_pdf(out_path, pages, include_notes=True):
+    page_w, page_h = 842.0, 595.0  # Landscape A4 in points
+    hdr_h = 37.0
+    foot_h = 44.0 if include_notes else 16.0
+    margin = 20.0
+    body_x0 = margin
+    body_x1 = page_w - margin
+    body_y0 = foot_h + 8.0
+    body_y1 = page_h - hdr_h - 10.0
+    bw = max(1.0, body_x1 - body_x0)
+    bh = max(1.0, body_y1 - body_y0)
+
+    objs = {}
+    objs[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objs[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    objs[4] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"
+    next_id = 5
+    page_ids = []
+    total_pages = max(1, len(pages))
+
+    for p_idx, pg in enumerate(pages, start=1):
+        jbytes = pg.get("jpeg")
+        iw = max(1, int(pg.get("w", 1920)))
+        ih = max(1, int(pg.get("h", 1080)))
+        scale = min(bw / iw, bh / ih)
+        dw = iw * scale
+        dh = ih * scale
+        dx0 = body_x0 + (bw - dw) * 0.5
+        dy0 = body_y0 + (bh - dh) * 0.5
+
+        im_id = None
+        if jbytes:
+            im_id = next_id
+            next_id += 1
+            im_hdr = (
+                f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} "
+                f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jbytes)} >>\nstream\n"
+            ).encode("ascii")
+            objs[im_id] = im_hdr + jbytes + b"\nendstream"
+
+        cmds = []
+        # Page background & dark header bar
+        cmds.append("0.08 0.08 0.09 rg")
+        cmds.append(f"0 0 {page_w:.2f} {page_h:.2f} re f")
+        cmds.append("0.12 0.12 0.14 rg")
+        cmds.append(f"0 {page_h - hdr_h:.2f} {page_w:.2f} {hdr_h:.2f} re f")
+        cmds.append("0.28 0.28 0.32 RG 0.75 w")
+        cmds.append(f"0 {page_h - hdr_h:.2f} m {page_w:.2f} {page_h - hdr_h:.2f} l S")
+
+        title_s = _pdf_escape(pg.get("title", ""))
+        meta_s = _pdf_escape(
+            f"Frame {int(pg.get('frame', 0)) + 1}  |  {pg.get('timecode', '00:00:00:00')}  |  "
+            f"Rating: {int(pg.get('rating', 0))}/5  |  Page {p_idx}/{total_pages}"
+        )
+        cmds.append("0.94 0.94 0.96 rg")
+        cmds.append(f"BT /F2 12 Tf {margin:.2f} {page_h - 23.0:.2f} Td ({title_s}) Tj ET")
+        cmds.append("0.72 0.74 0.78 rg")
+        cmds.append(f"BT /F1 10 Tf {page_w - margin - 270.0:.2f} {page_h - 22.0:.2f} Td ({meta_s}) Tj ET")
+
+        # Frame image (or placeholder)
+        if im_id is not None:
+            cmds.append(f"q {dw:.2f} 0 0 {dh:.2f} {dx0:.2f} {dy0:.2f} cm /Im0 Do Q")
+        else:
+            cmds.append("0.16 0.16 0.18 rg")
+            cmds.append(f"{dx0:.2f} {dy0:.2f} {dw:.2f} {dh:.2f} re f")
+
+        # Clipped vector annotations in Y-up PDF space
+        cmds.append(f"q {dx0:.2f} {dy0:.2f} {dw:.2f} {dh:.2f} re W n")
+        pt_scale = dw / 900.0
+        for st in pg.get("strokes", ()):
+            pts = st.get("pts", ())
+            if not pts:
+                continue
+            col = st.get("color", (0.96, 0.24, 0.24, 1.0))
+            r, g, b = float(col[0]), float(col[1]), float(col[2])
+            lw = max(0.8, float(st.get("width", 3.0)) * pt_scale)
+            stype = st.get("type", "PEN")
+            spts = [(dx0 + float(p[0]) * dw, dy0 + float(p[1]) * dh) for p in pts]
+            cmds.append(f"{r:.3f} {g:.3f} {b:.3f} RG {r:.3f} {g:.3f} {b:.3f} rg {lw:.2f} w 1 J 1 j")
+            if stype == "RECT" and len(spts) >= 2:
+                xa, xb = min(spts[0][0], spts[-1][0]), max(spts[0][0], spts[-1][0])
+                ya, yb = min(spts[0][1], spts[-1][1]), max(spts[0][1], spts[-1][1])
+                cmds.append(f"{xa:.2f} {ya:.2f} {xb - xa:.2f} {yb - ya:.2f} re S")
+            elif stype == "ARROW" and len(spts) >= 2:
+                p0, p1 = spts[0], spts[-1]
+                cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m {p1[0]:.2f} {p1[1]:.2f} l S")
+                adx, ady = p1[0] - p0[0], p1[1] - p0[1]
+                aln = math.hypot(adx, ady)
+                if aln > 1e-3:
+                    ux, uy = adx / aln, ady / aln
+                    px, py = -uy, ux
+                    hlen = max(6.0, lw * 3.8)
+                    hw = max(3.2, lw * 2.1)
+                    bx, by = p1[0] - ux * hlen, p1[1] - uy * hlen
+                    cmds.append(
+                        f"{p1[0]:.2f} {p1[1]:.2f} m "
+                        f"{bx + px * hw:.2f} {by + py * hw:.2f} l "
+                        f"{bx - px * hw:.2f} {by - py * hw:.2f} l h f"
+                    )
+            else:
+                if len(spts) == 1:
+                    cmds.append(f"{spts[0][0]:.2f} {spts[0][1]:.2f} m {spts[0][0] + 0.1:.2f} {spts[0][1]:.2f} l S")
+                else:
+                    cmds.append(f"{spts[0][0]:.2f} {spts[0][1]:.2f} m")
+                    for px, py in spts[1:]:
+                        cmds.append(f"{px:.2f} {py:.2f} l")
+                    cmds.append("S")
+
+        notes_list = []
+        for tobj in pg.get("texts", ()):
+            tstr = str(tobj.get("text", "")).strip()
+            if not tstr:
+                continue
+            notes_list.append(tstr)
+            col = tobj.get("color", (0.98, 0.82, 0.18, 1.0))
+            r, g, b = float(col[0]), float(col[1]), float(col[2])
+            fsize = max(7.0, float(tobj.get("size", 14.0)) * pt_scale * 0.95)
+            tx = dx0 + float(tobj.get("u", 0.5)) * dw
+            ty = dy0 + float(tobj.get("v", 0.5)) * dh
+            est_w = max(24.0, len(tstr) * fsize * 0.56)
+            pad_x, pad_y = 4.0, 3.0
+            cmds.append("0.04 0.04 0.05 rg")
+            cmds.append(f"{r:.3f} {g:.3f} {b:.3f} RG 0.8 w")
+            cmds.append(f"{tx - pad_x:.2f} {ty - fsize * 0.4 - pad_y:.2f} {est_w + pad_x * 2:.2f} {fsize + pad_y * 2:.2f} re B")
+            cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
+            cmds.append(f"BT /F1 {fsize:.2f} Tf {tx:.2f} {ty - fsize * 0.3:.2f} Td ({_pdf_escape(tstr)}) Tj ET")
+
+        cmds.append("Q")
+
+        if include_notes and notes_list:
+            joined = _pdf_escape("Notes: " + "  |  ".join(notes_list))
+            if len(joined) > 130:
+                joined = joined[:127] + "..."
+            cmds.append("0.82 0.84 0.88 rg")
+            cmds.append(f"BT /F1 9 Tf {margin:.2f} 18.00 Td ({joined}) Tj ET")
+
+        stream_bytes = "\n".join(cmds).encode("latin-1", errors="replace")
+        cnt_id = next_id
+        next_id += 1
+        objs[cnt_id] = f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream"
+
+        pg_id = next_id
+        next_id += 1
+        xobj_part = f" /XObject << /Im0 {im_id} 0 R >>" if im_id is not None else ""
+        objs[pg_id] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobj_part} >> /Contents {cnt_id} 0 R >>"
+        ).encode("ascii")
+        page_ids.append(pg_id)
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objs[2] = f"<< /Type /Pages /Kids [{kids_str}] /Count {len(page_ids)} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+    for oid in range(1, next_id):
+        offsets[oid] = len(buf)
+        buf.extend(f"{oid} 0 obj\n".encode("ascii"))
+        buf.extend(objs[oid])
+        buf.extend(b"\nendobj\n")
+
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {next_id}\n0000000000 65535 f \n".encode("ascii"))
+    for oid in range(1, next_id):
+        buf.extend(f"{offsets[oid]:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {next_id} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    _atomic_write_bytes(out_path, bytes(buf))
+
+
+class DUMB_MB_OT_clear_media_annots(bpy.types.Operator):
+    bl_idname = "dumb_mb.clear_media_annots"
+    bl_label = "Delete All Annotations"
+    bl_description = "Delete all annotations across all frames for the current media item"
+
+    def invoke(self, context, event):
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        if not item or not STATE.get_annotated_frames(item["name"]):
+            self.report({"INFO"}, "No annotations on this media item")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        layout = self.layout
+        if item:
+            cnt = len(STATE.get_annotated_frames(item["name"]))
+            disp = item.get("display_name", item["name"])
+            layout.label(text=f"Delete all annotations on '{disp}' ({cnt} annotated frame(s))?", icon="ERROR")
+
+    def execute(self, context):
+        item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
+        if not item:
+            return {"CANCELLED"}
+        if STATE.clear_media_annots(item["name"]):
+            _tag_redraw_all()
+            self.report({"INFO"}, f"Deleted all annotations on {item.get('display_name', item['name'])}")
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_export_pdf(bpy.types.Operator):
+    bl_idname = "dumb_mb.export_pdf"
+    bl_label = "Export PDF"
+    bl_description = "Export annotated frames with vector drawings and notes to a PDF"
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.pdf", options={"HIDDEN"})
+    scope: bpy.props.EnumProperty(
+        name="Scope",
+        items=[
+            ("SELECTED", "Selected Item(s)", "Export annotated frames from selected item(s)"),
+            ("FOLDER", "Entire Folder", "Export all annotated frames in the current folder"),
+        ],
+        default="SELECTED",
+    )
+    max_dim: bpy.props.EnumProperty(
+        name="Image Resolution",
+        items=[
+            ("1280", "1280 px", "Compact file size"),
+            ("1920", "1920 px", "Full HD (recommended)"),
+            ("2560", "2560 px", "High resolution"),
+        ],
+        default="1920",
+    )
+    jpeg_quality: bpy.props.IntProperty(name="JPEG Quality", min=50, max=98, default=88)
+    include_notes: bpy.props.BoolProperty(name="Include Notes Footer", default=True)
+
+    def invoke(self, context, event):
+        if not STATE.annotations:
+            self.report({"WARNING"}, "No annotations found in this folder")
+            return {"CANCELLED"}
+        base_dir = STATE.folder or os.path.expanduser("~")
+        sel = STATE.get_selected_items()
+        if len(sel) == 1:
+            stem = os.path.splitext(sel[0]["name"])[0].rstrip("#._-") or "review"
+            fname = f"{stem}_notes.pdf"
+        else:
+            fname = "review_notes.pdf"
+        self.filepath = os.path.join(base_dir, fname)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "scope")
+        layout.prop(self, "max_dim")
+        layout.prop(self, "jpeg_quality")
+        layout.prop(self, "include_notes")
+
+    def execute(self, context):
+        out_path = bpy.path.abspath(self.filepath or "").strip()
+        if not out_path:
+            self.report({"WARNING"}, "No output PDF path specified")
+            return {"CANCELLED"}
+        if not out_path.lower().endswith(".pdf"):
+            out_path += ".pdf"
+
+        if self.scope == "SELECTED":
+            targets = STATE.get_selected_items()
+            if not targets:
+                targets = list(STATE.filtered_items)
+        else:
+            targets = list(STATE.all_items)
+
+        pages = []
+        max_dim = int(self.max_dim)
+        for item in targets:
+            mname = item["name"]
+            frames = STATE.get_annotated_frames(mname)
+            if not frames:
+                continue
+            fps = float((STATE.annotations.get(mname) or {}).get("fps") or 24.0)
+            rating = STATE.get_rating(mname)
+            title = item.get("display_name", mname)
+            for f_idx in frames:
+                fdata = STATE.get_frame_annot(mname, f_idx, create=False)
+                if not fdata:
+                    continue
+                jbytes, iw, ih = _extract_frame_jpeg(item, f_idx, max_dim=max_dim, quality=self.jpeg_quality)
+                pages.append({
+                    "title": title,
+                    "frame": f_idx,
+                    "timecode": fdata.get("timecode") or _frame_to_timecode(f_idx, fps),
+                    "rating": rating,
+                    "jpeg": jbytes,
+                    "w": iw,
+                    "h": ih,
+                    "strokes": list(fdata.get("strokes", ())),
+                    "texts": list(fdata.get("texts", ())),
+                })
+
+        if not pages:
+            self.report({"WARNING"}, "No annotated frames found to export")
+            return {"CANCELLED"}
+
+        try:
+            _write_annotated_pdf(out_path, pages, include_notes=self.include_notes)
+        except Exception as e:
+            self.report({"ERROR"}, f"PDF export failed: {e}")
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Exported {len(pages)} annotated frame(s) to {os.path.basename(out_path)}")
+        return {"FINISHED"}
+
+
 class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
     bl_idname = "dumb_mb.save_as_mp4"
     bl_label = "Save as MP4"
@@ -4420,6 +5647,8 @@ _CLASSES = (
     DUMB_MB_OT_pick_vse_scene,
     DUMB_MB_OT_add_to_sequencer,
     DUMB_MB_OT_save_as_mp4,
+    DUMB_MB_OT_clear_media_annots,
+    DUMB_MB_OT_export_pdf,
     DUMB_MB_OT_refresh,
     DUMB_MB_OT_install_opencv,
 )
@@ -4427,14 +5656,58 @@ _CLASSES = (
 _KEYMAP_ITEMS = []
 
 
+_RESTORE_FOLDER_PENDING = False
+
+
+def _restore_folder_from_scene():
+    global _RESTORE_FOLDER_PENDING
+    _RESTORE_FOLDER_PENDING = False
+    try:
+        ctx = bpy.context
+        sc = getattr(ctx, "scene", None)
+        wm = getattr(ctx, "window_manager", None)
+        if sc is None or wm is None:
+            return None
+        sc_folder = (getattr(sc, "dumb_mb_folder", "") or "").strip()
+        if sc_folder:
+            if getattr(wm, "dumb_mb_folder", "") != sc_folder:
+                wm.dumb_mb_folder = sc_folder
+            elif STATE.folder != os.path.normpath(bpy.path.abspath(sc_folder)):
+                STATE.scan_folder(sc_folder)
+                _tag_redraw_all()
+    except Exception:
+        pass
+    return None
+
+
+def _schedule_restore_folder():
+    global _RESTORE_FOLDER_PENDING
+    if _RESTORE_FOLDER_PENDING:
+        return
+    _RESTORE_FOLDER_PENDING = True
+    try:
+        bpy.app.timers.register(_restore_folder_from_scene, first_interval=0.0)
+    except Exception:
+        _RESTORE_FOLDER_PENDING = False
+
+
 @persistent
 def _on_load_pre(_dummy):
+    STATE.folder = ""
+    STATE.all_items.clear()
+    STATE.filtered_items.clear()
+    STATE.item_by_path.clear()
     STATE.thumb_cache.clear()
     STATE.scrub_cache.clear()
     STATE.preview_cache.clear()
     STATE.ram_jpeg_cache.clear()
     STATE.clear_preview()
     _cleanup_all_temp_images()
+
+
+@persistent
+def _on_load_post(_dummy):
+    _restore_folder_from_scene()
 
 
 def _register_keymaps():
@@ -4541,15 +5814,23 @@ def register():
         items=_vse_scene_items,
     )
 
+    if hasattr(bpy.types, "Scene"):
+        bpy.types.Scene.dumb_mb_folder = bpy.props.StringProperty(
+            name="Media Browser Folder", subtype="DIR_PATH", default=""
+        )
+
     bpy.types.NODE_HT_header.append(_draw_header)
     _DRAW_HANDLE = bpy.types.SpaceNodeEditor.draw_handler_add(
         _draw_callback, (), "WINDOW", "POST_PIXEL"
     )
     _register_keymaps()
-    if _on_load_pre not in bpy.app.handlers.load_pre:
+    if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
+    if hasattr(bpy.app.handlers, "load_post") and _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
 
     bpy.app.driver_namespace["_dumb_mb_unregister"] = unregister
+    _restore_folder_from_scene()
 
 
 def unregister():
@@ -4565,7 +5846,7 @@ def unregister():
     STATE.decoder.close_all()
     _cleanup_all_temp_images()
 
-    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick, _hide_regions_tick):
+    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick, _hide_regions_tick, _restore_folder_from_scene):
         try:
             if bpy.app.timers.is_registered(timer_fn):
                 bpy.app.timers.unregister(timer_fn)
@@ -4591,8 +5872,16 @@ def unregister():
     except Exception:
         pass
 
-    if _on_load_pre in bpy.app.handlers.load_pre:
+    if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
+    if hasattr(bpy.app.handlers, "load_post") and _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+
+    if hasattr(bpy.types, "Scene") and hasattr(bpy.types.Scene, "dumb_mb_folder"):
+        try:
+            delattr(bpy.types.Scene, "dumb_mb_folder")
+        except Exception:
+            pass
 
     wm_t = bpy.types.WindowManager
     for prop in (

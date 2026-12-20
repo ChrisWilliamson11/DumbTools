@@ -193,6 +193,7 @@ def _extract_mesh_samples(
     splat_scale: float,
     flatness: float,
     seed: int = 42,
+    uv_layer_name: str | None = None,
 ) -> dict:
     """Evaluate mesh and sample world-space positions, normals, scales, rotations, UVs, vcols, and mat_idx."""
     eval_obj = obj.evaluated_get(depsgraph)
@@ -233,8 +234,8 @@ def _extract_mesh_samples(
 
         norm_mat = np.array(obj.matrix_world.to_3x3().inverted_safe().transposed(), dtype=np.float32)
 
-        # Active UV layer
-        uv_layer = mesh.uv_layers.active
+        # Active (or named) UV layer
+        uv_layer = mesh.uv_layers.get(uv_layer_name) if uv_layer_name else mesh.uv_layers.active
         loop_uvs = None
         if uv_layer is not None and len(uv_layer.data) == n_loops:
             uvs = np.empty(n_loops * 2, dtype=np.float32)
@@ -409,6 +410,7 @@ def _extract_mesh_samples(
         return {
             'pos_w': pos_w.astype(np.float32),
             'normals_w': n_w.astype(np.float32),
+            'tangents_w': t_w.astype(np.float32) if sampling_mode == 'TRIANGLES' else None,
             'scales': scales.astype(np.float32),
             'rots': rots.astype(np.float32),
             'uvs': None if sampled_uvs is None else sampled_uvs.astype(np.float32),
@@ -576,7 +578,7 @@ def _eval_socket(
 
 def _find_surface_shader(mat: bpy.types.Material):
     """Find Principled BSDF (or Emission / Diffuse BSDF) connected to Material Output."""
-    if mat is None or not mat.use_nodes or mat.node_tree is None:
+    if mat is None or mat.node_tree is None:
         return None
     nodes = mat.node_tree.nodes
     for n in nodes:
@@ -701,6 +703,360 @@ def _extract_materials(obj: bpy.types.Object, samples: dict) -> dict:
     }
 
 
+def _reroute_mac_pass(mat: bpy.types.Material) -> bool:
+    """Temporarily wire Metallic (R), Alpha (G), Coat Weight (B) into Emission -> Material Output.
+
+    Returns True if a known shader node was wired, False if a generic Mix/unknown shader was found.
+    """
+    nt = mat.node_tree
+    if nt is None:
+        return False
+    out_node = None
+    for n in nt.nodes:
+        if n.type == 'OUTPUT_MATERIAL' and n.is_active_output:
+            out_node = n
+            break
+    if out_node is None:
+        for n in nt.nodes:
+            if n.type == 'OUTPUT_MATERIAL':
+                out_node = n
+                break
+    if out_node is None:
+        return False
+
+    surf_in = out_node.inputs.get('Surface')
+    src_node = surf_in.links[0].from_node if (surf_in and surf_in.is_linked) else None
+
+    comb = nt.nodes.new('ShaderNodeCombineColor')
+    comb.mode = 'RGB'
+    emit = nt.nodes.new('ShaderNodeEmission')
+    emit.inputs['Strength'].default_value = 1.0
+    nt.links.new(comb.outputs['Color'], emit.inputs['Color'])
+    for lk in list(surf_in.links):
+        nt.links.remove(lk)
+    nt.links.new(emit.outputs['Emission'], surf_in)
+
+    if src_node is not None and src_node.type == 'BSDF_PRINCIPLED':
+        pairs = [
+            ('Metallic', 'Red', 0.0),
+            ('Alpha', 'Green', 1.0),
+            ('Coat Weight', 'Blue', 0.0),
+        ]
+        for bsdf_name, comb_name, fallback in pairs:
+            bsdf_sock = src_node.inputs.get(bsdf_name)
+            comb_sock = comb.inputs[comb_name]
+            if bsdf_sock is not None:
+                if bsdf_sock.is_linked:
+                    lk = bsdf_sock.links[0]
+                    nt.links.new(lk.from_socket, comb_sock)
+                else:
+                    comb_sock.default_value = float(bsdf_sock.default_value)
+            else:
+                comb_sock.default_value = fallback
+        return True
+
+    if src_node is not None and src_node.type == 'BSDF_GLOSSY':
+        comb.inputs['Red'].default_value = 1.0
+        comb.inputs['Green'].default_value = 1.0
+        comb.inputs['Blue'].default_value = 0.0
+        return True
+
+    if src_node is not None and src_node.type in ('BSDF_DIFFUSE', 'EMISSION'):
+        comb.inputs['Red'].default_value = 0.0
+        comb.inputs['Green'].default_value = 1.0
+        comb.inputs['Blue'].default_value = 0.0
+        return True
+
+    # Complex / Mix Shader: signal fallback (-1.0) in Red so metallic can be inferred
+    comb.inputs['Red'].default_value = -1.0
+    comb.inputs['Green'].default_value = 1.0
+    comb.inputs['Blue'].default_value = 0.0
+    return False
+
+
+def _bake_full_materials(
+    obj: bpy.types.Object,
+    context: bpy.types.Context,
+    depsgraph: bpy.types.Depsgraph,
+    sampling_mode: str,
+    splat_count: int,
+    splat_scale: float,
+    flatness: float,
+    bake_resolution: int,
+    auto_uv_unwrap: bool,
+    use_baked_normals: bool,
+    bake_gi: bool,
+    bake_gi_samples: int,
+) -> tuple[dict, dict]:
+    """Non-destructively bake full Blender shader node graphs into an atlas and sample splats."""
+    scene = context.scene
+    render = scene.render
+    bake_settings = render.bake
+    cycles_settings = scene.cycles
+
+    orig_hide_render = obj.hide_render
+    orig_active = context.view_layer.objects.active
+    orig_selected = list(context.selected_objects)
+    orig_mode = orig_active.mode if orig_active else 'OBJECT'
+    orig_engine = render.engine
+    orig_samples = cycles_settings.samples
+    orig_denoise = cycles_settings.use_denoising
+    orig_bake_target = bake_settings.target
+    orig_bake_clear = bake_settings.use_clear
+    orig_bake_margin = bake_settings.margin
+    orig_bake_margin_type = bake_settings.margin_type
+    orig_bake_norm_space = bake_settings.normal_space
+    orig_pass_direct = bake_settings.use_pass_direct
+    orig_pass_indirect = bake_settings.use_pass_indirect
+    orig_pass_color = bake_settings.use_pass_color
+
+    temp_mesh = None
+    temp_obj = None
+    temp_mats = []
+    bake_img = None
+
+    try:
+        if orig_active and orig_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        eval_obj = obj.evaluated_get(depsgraph)
+        temp_mesh = bpy.data.meshes.new_from_object(
+            eval_obj, preserve_all_data_layers=True, depsgraph=depsgraph
+        )
+        temp_obj = bpy.data.objects.new("__MGS_TempBake__", temp_mesh)
+        temp_obj.matrix_world = obj.matrix_world.copy()
+        scene.collection.objects.link(temp_obj)
+
+        obj.hide_render = True
+
+        # Build non-overlapping bake UV atlas on temp_obj without touching original UVs
+        if auto_uv_unwrap or len(temp_mesh.uv_layers) == 0:
+            had_uv = len(temp_mesh.uv_layers) > 0
+            bake_uv = temp_mesh.uv_layers.new(name="__MGS_BakeUV__")
+            bake_uv_name = bake_uv.name
+            temp_mesh.uv_layers.active = bake_uv
+            if had_uv:
+                bake_uv.active_render = False
+            bpy.ops.object.select_all(action='DESELECT')
+            temp_obj.select_set(True)
+            context.view_layer.objects.active = temp_obj
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.005)
+            bpy.ops.object.mode_set(mode='OBJECT')
+        else:
+            bake_uv = temp_mesh.uv_layers.active
+            bake_uv_name = bake_uv.name
+            bpy.ops.object.select_all(action='DESELECT')
+            temp_obj.select_set(True)
+            context.view_layer.objects.active = temp_obj
+
+        bake_img = bpy.data.images.new(
+            "__MGS_BakeAtlas__",
+            width=bake_resolution,
+            height=bake_resolution,
+            alpha=True,
+            float_buffer=True,
+        )
+        bake_img.colorspace_settings.name = 'Non-Color'
+
+        # Duplicate material slots so original materials are never modified
+        if len(temp_obj.material_slots) == 0:
+            dmat = bpy.data.materials.new("__MGS_DefaultMat__")
+            if dmat.node_tree is None:
+                dmat.use_nodes = True
+            temp_obj.data.materials.append(dmat)
+            temp_mats.append(dmat)
+        else:
+            for slot in temp_obj.material_slots:
+                if slot.material is not None:
+                    m_copy = slot.material.copy()
+                else:
+                    m_copy = bpy.data.materials.new("__MGS_DefaultMat__")
+                if m_copy.node_tree is None:
+                    m_copy.use_nodes = True
+                slot.material = m_copy
+                temp_mats.append(m_copy)
+
+        # Add unlinked active Image Texture target node to every temp material
+        for m in temp_mats:
+            nt = m.node_tree
+            for n in nt.nodes:
+                n.select = False
+            tex_n = nt.nodes.new('ShaderNodeTexImage')
+            tex_n.name = "__MGS_BakeTarget__"
+            tex_n.image = bake_img
+            tex_n.select = True
+            nt.nodes.active = tex_n
+
+        render.engine = 'CYCLES'
+        cycles_settings.use_denoising = False
+        bake_settings.target = 'IMAGE_TEXTURES'
+        bake_settings.use_clear = True
+        bake_settings.margin = max(4, bake_resolution // 128)
+        bake_settings.margin_type = 'EXTEND'
+
+        def _read_atlas() -> np.ndarray:
+            arr = np.empty(bake_resolution * bake_resolution * 4, dtype=np.float32)
+            bake_img.pixels.foreach_get(arr)
+            return arr.reshape(bake_resolution, bake_resolution, 4)
+
+        # 1. Diffuse Color (1 sample)
+        cycles_settings.samples = 1
+        bake_settings.use_pass_color = True
+        bake_settings.use_pass_direct = False
+        bake_settings.use_pass_indirect = False
+        bpy.ops.object.bake(type='DIFFUSE')
+        diff_col_atlas = _read_atlas()
+
+        # 2. Glossy Color (1 sample)
+        bpy.ops.object.bake(type='GLOSSY')
+        glossy_col_atlas = _read_atlas()
+
+        # 3. Roughness (1 sample)
+        bpy.ops.object.bake(type='ROUGHNESS')
+        rough_atlas = _read_atlas()
+
+        # 4. Emission (1 sample)
+        bpy.ops.object.bake(type='EMIT')
+        emit_atlas = _read_atlas()
+
+        # 5. Object-space Normals (1 sample)
+        norm_atlas = None
+        if use_baked_normals:
+            bake_settings.normal_space = 'OBJECT'
+            bpy.ops.object.bake(type='NORMAL')
+            norm_atlas = _read_atlas()
+
+        # 6. Optional Baked Cycles GI (Direct + Indirect Diffuse)
+        diff_lit_atlas = None
+        if bake_gi:
+            cycles_settings.samples = bake_gi_samples
+            cycles_settings.use_denoising = True
+            bake_settings.use_pass_color = True
+            bake_settings.use_pass_direct = True
+            bake_settings.use_pass_indirect = True
+            bpy.ops.object.bake(type='DIFFUSE')
+            diff_lit_atlas = _read_atlas()
+            cycles_settings.use_denoising = False
+
+        # 7. Metallic / Alpha / Coat pass (1-sample EMIT reroute)
+        cycles_settings.samples = 1
+        for m in temp_mats:
+            _reroute_mac_pass(m)
+        bpy.ops.object.bake(type='EMIT')
+        mac_atlas = _read_atlas()
+
+        # Sample splats from temp_obj using bake_uv
+        fresh_deps = context.evaluated_depsgraph_get()
+        samples = _extract_mesh_samples(
+            obj=temp_obj,
+            depsgraph=fresh_deps,
+            sampling_mode=sampling_mode,
+            splat_count=splat_count,
+            splat_scale=splat_scale,
+            flatness=flatness,
+            uv_layer_name=bake_uv_name,
+        )
+
+        uvs = samples['uvs']
+        m_pts = samples['pos_w'].shape[0]
+        diff_col = _sample_image_uv(diff_col_atlas, uvs, 'CLIP')[:, :3]
+        glossy_col = _sample_image_uv(glossy_col_atlas, uvs, 'CLIP')[:, :3]
+        rough_val = _sample_image_uv(rough_atlas, uvs, 'CLIP')[:, 0]
+        emit_col = _sample_image_uv(emit_atlas, uvs, 'CLIP')[:, :3]
+        mac_val = _sample_image_uv(mac_atlas, uvs, 'CLIP')[:, :3]
+
+        # Infer metallic for complex Mix/unknown shaders where mac_val[:, 0] < 0
+        raw_met = mac_val[:, 0]
+        diff_lum = 0.2126 * diff_col[:, 0] + 0.7152 * diff_col[:, 1] + 0.0722 * diff_col[:, 2]
+        gloss_lum = 0.2126 * glossy_col[:, 0] + 0.7152 * glossy_col[:, 1] + 0.0722 * glossy_col[:, 2]
+        inferred_met = np.clip(gloss_lum / np.maximum(diff_lum + gloss_lum, 1e-4), 0.0, 1.0)
+        metallic = np.where(raw_met < -0.5, inferred_met, np.clip(raw_met, 0.0, 1.0)).astype(np.float32)
+
+        roughness = np.clip(rough_val, 0.04, 1.0).astype(np.float32)
+        f0 = (0.04 * (1.0 - metallic)[:, None] + np.maximum(glossy_col, 0.0) * metallic[:, None]).astype(np.float32)
+        coat_weight = np.clip(mac_val[:, 2], 0.0, 1.0).astype(np.float32)
+        coat_roughness = np.full(m_pts, 0.05, dtype=np.float32)
+        emission = np.maximum(emit_col, 0.0).astype(np.float32)
+        alpha = np.clip(mac_val[:, 1], 0.0, 1.0).astype(np.float32)
+
+        if use_baked_normals and norm_atlas is not None:
+            n_enc = _sample_image_uv(norm_atlas, uvs, 'CLIP')[:, :3]
+            n_obj = 2.0 * n_enc - 1.0
+            n_obj_len = np.linalg.norm(n_obj, axis=-1, keepdims=True)
+            norm_mat = np.array(obj.matrix_world.to_3x3().inverted_safe().transposed(), dtype=np.float32)
+            n_world = n_obj @ norm_mat.T
+            n_w_len = np.linalg.norm(n_world, axis=-1, keepdims=True)
+            valid_n = (n_obj_len[:, 0] > 0.1) & (n_w_len[:, 0] > 1e-6)
+            n_world = np.where(valid_n[:, None], n_world / np.maximum(n_w_len, 1e-8), samples['normals_w'])
+            samples['normals_w'] = n_world.astype(np.float32)
+            if sampling_mode == 'TRIANGLES' and samples['tangents_w'] is not None:
+                t_w = samples['tangents_w']
+                t_w = t_w - np.sum(t_w * n_world, axis=-1, keepdims=True) * n_world
+                t_len = np.linalg.norm(t_w, axis=-1, keepdims=True)
+                t_fb, _ = duff_tangent_frames(n_world)
+                t_w = np.where(t_len > 1e-6, t_w / np.maximum(t_len, 1e-8), t_fb)
+                b_w = np.cross(n_world, t_w)
+                b_w /= np.maximum(np.linalg.norm(b_w, axis=-1, keepdims=True), 1e-8)
+                samples['rots'] = mat3_to_quat_wxyz(t_w, b_w, n_world)
+            else:
+                t_w, b_w = duff_tangent_frames(n_world)
+                samples['rots'] = mat3_to_quat_wxyz(t_w, b_w, n_world)
+
+        mats = {
+            'base_color': np.maximum(diff_col, 0.0).astype(np.float32),
+            'kd_override': np.maximum(diff_col, 0.0).astype(np.float32),
+            'metallic': metallic,
+            'roughness': roughness,
+            'f0': f0,
+            'coat_weight': coat_weight,
+            'coat_roughness': coat_roughness,
+            'emission': emission,
+            'alpha': alpha,
+        }
+        if bake_gi and diff_lit_atlas is not None:
+            diff_lit = _sample_image_uv(diff_lit_atlas, uvs, 'CLIP')[:, :3]
+            mats['baked_diffuse_lit'] = np.maximum(diff_lit, 0.0).astype(np.float32)
+
+        return samples, mats
+    finally:
+        obj.hide_render = orig_hide_render
+        render.engine = orig_engine
+        cycles_settings.samples = orig_samples
+        cycles_settings.use_denoising = orig_denoise
+        bake_settings.target = orig_bake_target
+        bake_settings.use_clear = orig_bake_clear
+        bake_settings.margin = orig_bake_margin
+        bake_settings.margin_type = orig_bake_margin_type
+        bake_settings.normal_space = orig_bake_norm_space
+        bake_settings.use_pass_direct = orig_pass_direct
+        bake_settings.use_pass_indirect = orig_pass_indirect
+        bake_settings.use_pass_color = orig_pass_color
+
+        if temp_obj is not None:
+            bpy.data.objects.remove(temp_obj, do_unlink=True)
+        if temp_mesh is not None:
+            bpy.data.meshes.remove(temp_mesh)
+        for m in temp_mats:
+            if m is not None and m.users == 0:
+                bpy.data.materials.remove(m)
+        if bake_img is not None:
+            bpy.data.images.remove(bake_img)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for o in orig_selected:
+            if o and o.name in bpy.data.objects:
+                o.select_set(True)
+        if orig_active and orig_active.name in bpy.data.objects:
+            context.view_layer.objects.active = orig_active
+            if orig_mode != 'OBJECT':
+                try:
+                    bpy.ops.object.mode_set(mode=orig_mode)
+                except RuntimeError:
+                    pass
+
+
 # ---------------------------------------------------------------------------
 # Scene Lights & World Environment
 # ---------------------------------------------------------------------------
@@ -771,7 +1127,7 @@ class WorldEnvironment:
         if world is None:
             return
 
-        if not world.use_nodes or world.node_tree is None:
+        if world.node_tree is None:
             self.solid_color = np.array(world.color, dtype=np.float32)
             self.diffuse_irradiance = self.solid_color.copy()
             return
@@ -945,14 +1301,20 @@ def _compute_sh_coefficients(
     eff_rough = np.maximum(roughness, 0.20)
     eff_coat_r = np.maximum(coat_r, 0.20)
 
-    # Pre-evaluate diffuse irradiance at each splat normal
-    if env.is_hdri:
-        env_diff = env.sample(normals_w, np.ones(m_total, dtype=np.float32))
-    else:
-        env_diff = np.broadcast_to(env.diffuse_irradiance, (m_total, 3)).copy()
+    kd_override = mats.get('kd_override')
+    baked_diffuse_lit = mats.get('baked_diffuse_lit')
 
-    if fallback_ambient > 0.0:
-        env_diff = env_diff + fallback_ambient
+    # Pre-evaluate diffuse irradiance at each splat normal
+    if baked_diffuse_lit is None:
+        if env.is_hdri:
+            env_diff = env.sample(normals_w, np.ones(m_total, dtype=np.float32))
+        else:
+            env_diff = np.broadcast_to(env.diffuse_irradiance, (m_total, 3)).copy()
+
+        if fallback_ambient > 0.0:
+            env_diff = env_diff + fallback_ambient
+    else:
+        env_diff = None
 
     chunk_size = 4096
     ray_cast = scene.ray_cast
@@ -971,8 +1333,11 @@ def _compute_sh_coefficients(
         cr_c = eff_coat_r[start:end]
         em_c = emission[start:end]
 
-        kd = (1.0 - met_c)[:, None] * bc_c
-        diffuse_total = kd * env_diff[start:end] + em_c
+        kd = kd_override[start:end] if kd_override is not None else (1.0 - met_c)[:, None] * bc_c
+        if baked_diffuse_lit is not None:
+            diffuse_total = baked_diffuse_lit[start:end] + em_c
+        else:
+            diffuse_total = kd * env_diff[start:end] + em_c
 
         # Per-light direct data for this chunk
         light_evals = []
@@ -1016,7 +1381,8 @@ def _compute_sh_coefficients(
                             vis[i_pt] = 0.0
 
             l_radiance = rad[None, :] * (atten * n_dot_l * vis)[:, None]
-            diffuse_total += (kd / math.pi) * l_radiance * math.pi
+            if baked_diffuse_lit is None:
+                diffuse_total += (kd / math.pi) * l_radiance * math.pi
             light_evals.append((l_dir, l_radiance, n_dot_l))
 
         if sh_degree == 0:
@@ -1098,7 +1464,33 @@ def _compute_sh_coefficients(
 # Native Blender 5.3 PointCloud Writer & Public API
 # ---------------------------------------------------------------------------
 
-def convert_mesh_to_splat(
+def _compute_mesh_world_area(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> float:
+    """Return total world-space triangulated surface area of a MESH object."""
+    eval_obj = obj.evaluated_get(depsgraph)
+    mesh = eval_obj.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        n_verts = len(mesh.vertices)
+        n_tris = len(mesh.loop_triangles)
+        if n_verts == 0 or n_tris == 0:
+            return 0.0
+        verts = np.empty(n_verts * 3, dtype=np.float32)
+        mesh.vertices.foreach_get('co', verts)
+        verts = verts.reshape(n_verts, 3)
+        tri_verts = np.empty(n_tris * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get('vertices', tri_verts)
+        tri_verts = tri_verts.reshape(n_tris, 3)
+        mat_world = np.array(obj.matrix_world, dtype=np.float32)
+        verts_w = verts @ mat_world[:3, :3].T + mat_world[:3, 3]
+        v0 = verts_w[tri_verts[:, 0]]
+        v1 = verts_w[tri_verts[:, 1]]
+        v2 = verts_w[tri_verts[:, 2]]
+        return float(0.5 * np.sum(np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=-1)))
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+def _evaluate_single_mesh_splat_data(
     obj: bpy.types.Object,
     context: bpy.types.Context,
     sampling_mode: str = 'SURFACE',
@@ -1113,25 +1505,46 @@ def convert_mesh_to_splat(
     cast_shadows: bool = True,
     exposure: float = 1.0,
     tonemap: str = 'ACES',
-    hide_source: bool = False,
-) -> bpy.types.Object:
-    """Convert a Blender MESH object into a native 5.3 GAUSSIAN_SPLAT PointCloud object."""
-    t0 = time.perf_counter()
+    material_mode: str = 'FAST',
+    bake_resolution: int = 1024,
+    auto_uv_unwrap: bool = True,
+    use_baked_normals: bool = True,
+    bake_gi: bool = False,
+    bake_gi_samples: int = 8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate one MESH object and return (pos_w, scales, rots, f_dc, sh_rest, alpha)."""
     if obj is None or obj.type != 'MESH':
         raise ValueError("Source object must be a MESH.")
 
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
 
-    samples = _extract_mesh_samples(
-        obj=obj,
-        depsgraph=depsgraph,
-        sampling_mode=sampling_mode,
-        splat_count=splat_count,
-        splat_scale=splat_scale,
-        flatness=flatness,
-    )
-    mats = _extract_materials(obj, samples)
+    if material_mode == 'FULL_BAKE':
+        samples, mats = _bake_full_materials(
+            obj=obj,
+            context=context,
+            depsgraph=depsgraph,
+            sampling_mode=sampling_mode,
+            splat_count=splat_count,
+            splat_scale=splat_scale,
+            flatness=flatness,
+            bake_resolution=bake_resolution,
+            auto_uv_unwrap=auto_uv_unwrap,
+            use_baked_normals=use_baked_normals,
+            bake_gi=bake_gi,
+            bake_gi_samples=bake_gi_samples,
+        )
+        depsgraph = context.evaluated_depsgraph_get()
+    else:
+        samples = _extract_mesh_samples(
+            obj=obj,
+            depsgraph=depsgraph,
+            sampling_mode=sampling_mode,
+            splat_count=splat_count,
+            splat_scale=splat_scale,
+            flatness=flatness,
+        )
+        mats = _extract_materials(obj, samples)
 
     lights = _collect_scene_lights(scene) if use_scene_lights else []
     env = WorldEnvironment(scene) if use_world_env else WorldEnvironment.__new__(WorldEnvironment)
@@ -1154,50 +1567,264 @@ def convert_mesh_to_splat(
         exposure=exposure,
         tonemap_mode=tonemap,
     )
+    alpha_pts = np.clip(mats['alpha'] * opacity, 0.0, 1.0).astype(np.float32)
+    return (
+        samples['pos_w'],
+        samples['scales'],
+        samples['rots'],
+        f_dc,
+        sh_rest,
+        alpha_pts,
+    )
 
-    m_pts = samples['pos_w'].shape[0]
-    origin = np.array(obj.matrix_world.translation, dtype=np.float32)
-    pos_local = np.ascontiguousarray(samples['pos_w'] - origin[None, :], dtype=np.float32)
 
-    pc_name = f"{obj.name}_Splat"
-    pc = bpy.data.pointclouds.new(pc_name)
+def _create_splat_pointcloud_object(
+    name: str,
+    pos_w: np.ndarray,
+    scales: np.ndarray,
+    rots: np.ndarray,
+    f_dc: np.ndarray,
+    sh_rest: np.ndarray,
+    alpha: np.ndarray,
+    origin: np.ndarray,
+    collections,
+    scene: bpy.types.Scene,
+) -> bpy.types.Object:
+    """Create a native Blender 5.3 GAUSSIAN_SPLAT PointCloud object from arrays."""
+    m_pts = pos_w.shape[0]
+    pos_local = np.ascontiguousarray(pos_w - origin[None, :], dtype=np.float32)
+
+    pc = bpy.data.pointclouds.new(name)
     pc.type = 'GAUSSIAN_SPLAT'
     pc.resize(m_pts)
 
     pc.points.foreach_set('co', pos_local.ravel())
 
-    alpha_pts = np.clip(mats['alpha'] * opacity, 0.0, 1.0).astype(np.float32)
-    radiance_base = np.ascontiguousarray(np.column_stack((f_dc, alpha_pts)), dtype=np.float32)
+    radiance_base = np.ascontiguousarray(np.column_stack((f_dc, alpha)), dtype=np.float32)
     a_base = pc.attributes.new('radiance:base', 'FLOAT4', 'POINT')
     a_base.data.foreach_set('vector', radiance_base.ravel())
 
     a_scale = pc.attributes.new('scale', 'FLOAT_VECTOR', 'POINT')
-    a_scale.data.foreach_set('vector', np.ascontiguousarray(samples['scales']).ravel())
+    a_scale.data.foreach_set('vector', np.ascontiguousarray(scales).ravel())
 
     a_rot = pc.attributes.new('rotation', 'QUATERNION', 'POINT')
-    a_rot.data.foreach_set('value', np.ascontiguousarray(samples['rots']).ravel())
+    a_rot.data.foreach_set('value', np.ascontiguousarray(rots).ravel())
 
     for k in range(sh_rest.shape[1]):
         a_sh = pc.attributes.new(f'radiance:sh_{k}', 'FLOAT_VECTOR', 'POINT')
         a_sh.data.foreach_set('vector', np.ascontiguousarray(sh_rest[:, k, :]).ravel())
 
-    splat_obj = bpy.data.objects.new(pc_name, pc)
+    splat_obj = bpy.data.objects.new(name, pc)
     splat_obj.location = Vector(origin)
     splat_obj.rotation_euler = (0.0, 0.0, 0.0)
     splat_obj.scale = (1.0, 1.0, 1.0)
 
-    if obj.users_collection:
-        for col in obj.users_collection:
+    if collections:
+        for col in collections:
             col.objects.link(splat_obj)
     else:
         scene.collection.objects.link(splat_obj)
+    return splat_obj
+
+
+def convert_mesh_to_splat(
+    obj: bpy.types.Object,
+    context: bpy.types.Context,
+    sampling_mode: str = 'SURFACE',
+    splat_count: int = 25000,
+    splat_scale: float = 1.25,
+    flatness: float = 0.08,
+    opacity: float = 0.95,
+    sh_degree: int = 3,
+    sh_samples: int = 48,
+    use_scene_lights: bool = True,
+    use_world_env: bool = True,
+    cast_shadows: bool = True,
+    exposure: float = 1.0,
+    tonemap: str = 'ACES',
+    hide_source: bool = False,
+    material_mode: str = 'FAST',
+    bake_resolution: int = 1024,
+    auto_uv_unwrap: bool = True,
+    use_baked_normals: bool = True,
+    bake_gi: bool = False,
+    bake_gi_samples: int = 8,
+) -> bpy.types.Object:
+    """Convert a Blender MESH object into a native 5.3 GAUSSIAN_SPLAT PointCloud object."""
+    t0 = time.perf_counter()
+    pos_w, scales, rots, f_dc, sh_rest, alpha_pts = _evaluate_single_mesh_splat_data(
+        obj=obj,
+        context=context,
+        sampling_mode=sampling_mode,
+        splat_count=splat_count,
+        splat_scale=splat_scale,
+        flatness=flatness,
+        opacity=opacity,
+        sh_degree=sh_degree,
+        sh_samples=sh_samples,
+        use_scene_lights=use_scene_lights,
+        use_world_env=use_world_env,
+        cast_shadows=cast_shadows,
+        exposure=exposure,
+        tonemap=tonemap,
+        material_mode=material_mode,
+        bake_resolution=bake_resolution,
+        auto_uv_unwrap=auto_uv_unwrap,
+        use_baked_normals=use_baked_normals,
+        bake_gi=bake_gi,
+        bake_gi_samples=bake_gi_samples,
+    )
+    origin = np.array(obj.matrix_world.translation, dtype=np.float32)
+    splat_obj = _create_splat_pointcloud_object(
+        name=f"{obj.name}_Splat",
+        pos_w=pos_w,
+        scales=scales,
+        rots=rots,
+        f_dc=f_dc,
+        sh_rest=sh_rest,
+        alpha=alpha_pts,
+        origin=origin,
+        collections=obj.users_collection,
+        scene=context.scene,
+    )
 
     if hide_source:
         obj.hide_set(True)
         obj.hide_render = True
 
     dt = time.perf_counter() - t0
-    print(f"[MeshToGaussianSplat] Converted '{obj.name}' -> '{splat_obj.name}' ({m_pts} splats, SH degree {sh_degree}) in {dt:.3f}s")
+    print(f"[MeshToGaussianSplat] Converted '{obj.name}' -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
+    return splat_obj
+
+
+def convert_meshes_to_merged_splat(
+    objs: list[bpy.types.Object],
+    context: bpy.types.Context,
+    sampling_mode: str = 'SURFACE',
+    splat_count: int = 25000,
+    splat_scale: float = 1.25,
+    flatness: float = 0.08,
+    opacity: float = 0.95,
+    sh_degree: int = 3,
+    sh_samples: int = 48,
+    use_scene_lights: bool = True,
+    use_world_env: bool = True,
+    cast_shadows: bool = True,
+    exposure: float = 1.0,
+    tonemap: str = 'ACES',
+    hide_source: bool = False,
+    material_mode: str = 'FAST',
+    bake_resolution: int = 1024,
+    auto_uv_unwrap: bool = True,
+    use_baked_normals: bool = True,
+    bake_gi: bool = False,
+    bake_gi_samples: int = 8,
+) -> bpy.types.Object:
+    """Convert multiple MESH objects into one merged native 5.3 GAUSSIAN_SPLAT PointCloud."""
+    t0 = time.perf_counter()
+    depsgraph = context.evaluated_depsgraph_get()
+    valid_objs = []
+    areas = []
+    for o in objs:
+        if o is None or o.type != 'MESH':
+            continue
+        area = _compute_mesh_world_area(o, depsgraph)
+        if area > 1e-12:
+            valid_objs.append(o)
+            areas.append(area)
+
+    if not valid_objs:
+        raise ValueError("No non-empty MESH objects to convert.")
+
+    if sampling_mode == 'SURFACE':
+        total_area = sum(areas)
+        raw_counts = [splat_count * (a / total_area) for a in areas]
+        counts = [int(math.floor(c)) for c in raw_counts]
+        if splat_count >= len(valid_objs):
+            for i in range(len(counts)):
+                if counts[i] == 0:
+                    counts[i] = 1
+        diff = splat_count - sum(counts)
+        order = sorted(range(len(valid_objs)), key=lambda i: areas[i], reverse=True)
+        idx_r = 0
+        while diff > 0:
+            counts[order[idx_r % len(order)]] += 1
+            diff -= 1
+            idx_r += 1
+        while diff < 0:
+            for i in reversed(order):
+                if counts[i] > 1:
+                    counts[i] -= 1
+                    diff += 1
+                    if diff == 0:
+                        break
+            else:
+                break
+    else:
+        counts = [splat_count] * len(valid_objs)
+
+    pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list = [], [], [], [], [], []
+    for o, cnt in zip(valid_objs, counts):
+        p, sc, r, dc, sh, al = _evaluate_single_mesh_splat_data(
+            obj=o,
+            context=context,
+            sampling_mode=sampling_mode,
+            splat_count=cnt,
+            splat_scale=splat_scale,
+            flatness=flatness,
+            opacity=opacity,
+            sh_degree=sh_degree,
+            sh_samples=sh_samples,
+            use_scene_lights=use_scene_lights,
+            use_world_env=use_world_env,
+            cast_shadows=cast_shadows,
+            exposure=exposure,
+            tonemap=tonemap,
+            material_mode=material_mode,
+            bake_resolution=bake_resolution,
+            auto_uv_unwrap=auto_uv_unwrap,
+            use_baked_normals=use_baked_normals,
+            bake_gi=bake_gi,
+            bake_gi_samples=bake_gi_samples,
+        )
+        pos_list.append(p)
+        scale_list.append(sc)
+        rot_list.append(r)
+        dc_list.append(dc)
+        sh_list.append(sh)
+        alpha_list.append(al)
+
+    pos_w = np.concatenate(pos_list, axis=0)
+    scales = np.concatenate(scale_list, axis=0)
+    rots = np.concatenate(rot_list, axis=0)
+    f_dc = np.concatenate(dc_list, axis=0)
+    sh_rest = np.concatenate(sh_list, axis=0)
+    alpha_pts = np.concatenate(alpha_list, axis=0)
+
+    origin = (0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))).astype(np.float32)
+    active = context.view_layer.objects.active
+    base_obj = active if (active in valid_objs) else valid_objs[0]
+
+    splat_obj = _create_splat_pointcloud_object(
+        name=f"{base_obj.name}_Merged_Splat",
+        pos_w=pos_w,
+        scales=scales,
+        rots=rots,
+        f_dc=f_dc,
+        sh_rest=sh_rest,
+        alpha=alpha_pts,
+        origin=origin,
+        collections=base_obj.users_collection,
+        scene=context.scene,
+    )
+
+    if hide_source:
+        for o in valid_objs:
+            o.hide_set(True)
+            o.hide_render = True
+
+    dt = time.perf_counter() - t0
+    print(f"[MeshToGaussianSplat] Merged {len(valid_objs)} meshes -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
     return splat_obj
 
 
@@ -1273,7 +1900,78 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
         ],
         default='ACES',
     )
+    material_mode: bpy.props.EnumProperty(
+        name="Material Mode",
+        items=[
+            ('FULL_BAKE', "Full Material Bake (Cycles)", "1-sample Cycles bake of full shader node graphs, multi-materials, and bump/normal maps"),
+            ('FAST', "Fast Direct (No Bake)", "Instant Principled BSDF & image texture lookup without baking"),
+        ],
+        default='FULL_BAKE',
+    )
+    bake_resolution: bpy.props.IntProperty(
+        name="Bake Resolution",
+        description="Resolution of temporary Cycles material atlas",
+        default=1024,
+        min=128,
+        max=4096,
+    )
+    auto_uv_unwrap: bpy.props.BoolProperty(
+        name="Auto UV Atlas (Non-Destructive)",
+        description="Create a temporary Smart UV Project atlas so multi-materials and missing/overlapping UVs bake cleanly",
+        default=True,
+    )
+    use_baked_normals: bpy.props.BoolProperty(
+        name="Use Baked Normals / Bump",
+        description="Apply baked Normal/Bump/Bevel maps to splat orientations and SH highlights",
+        default=True,
+    )
+    bake_gi: bpy.props.BoolProperty(
+        name="Bake Cycles GI & Soft Shadows",
+        description="Bake Cycles direct+indirect diffuse lighting into the diffuse radiance term",
+        default=False,
+    )
+    bake_gi_samples: bpy.props.IntProperty(
+        name="GI Bake Samples",
+        default=8,
+        min=1,
+        max=128,
+    )
+    merge_selected: bpy.props.BoolProperty(
+        name="Merge Selected into Single Splat",
+        description="Combine all selected meshes into one Gaussian Splat object (distributing splat count by surface area)",
+        default=False,
+    )
     hide_source: bpy.props.BoolProperty(name="Hide Source Mesh", default=False)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "sampling_mode")
+        layout.prop(self, "merge_selected")
+        if self.sampling_mode == 'SURFACE':
+            layout.prop(self, "splat_count")
+        layout.prop(self, "splat_scale")
+        layout.prop(self, "flatness")
+        layout.prop(self, "opacity")
+        layout.separator()
+        layout.prop(self, "material_mode")
+        if self.material_mode == 'FULL_BAKE':
+            box = layout.box()
+            box.prop(self, "bake_resolution")
+            box.prop(self, "auto_uv_unwrap")
+            box.prop(self, "use_baked_normals")
+            box.prop(self, "bake_gi")
+            if self.bake_gi:
+                box.prop(self, "bake_gi_samples")
+        layout.separator()
+        layout.prop(self, "sh_degree")
+        if self.sh_degree > 0:
+            layout.prop(self, "sh_samples")
+        layout.prop(self, "use_scene_lights")
+        layout.prop(self, "use_world_env")
+        layout.prop(self, "cast_shadows")
+        layout.prop(self, "exposure")
+        layout.prop(self, "tonemap")
+        layout.prop(self, "hide_source")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
@@ -1286,26 +1984,59 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
             self.report({'ERROR'}, "Select at least one MESH object.")
             return {'CANCELLED'}
 
-        created = []
-        for obj in meshes:
-            sp = convert_mesh_to_splat(
-                obj=obj,
-                context=context,
-                sampling_mode=self.sampling_mode,
-                splat_count=self.splat_count,
-                splat_scale=self.splat_scale,
-                flatness=self.flatness,
-                opacity=self.opacity,
-                sh_degree=self.sh_degree,
-                sh_samples=self.sh_samples,
-                use_scene_lights=self.use_scene_lights,
-                use_world_env=self.use_world_env,
-                cast_shadows=self.cast_shadows,
-                exposure=self.exposure,
-                tonemap=self.tonemap,
-                hide_source=self.hide_source,
-            )
-            created.append(sp)
+        if self.merge_selected and len(meshes) > 1:
+            created = [
+                convert_meshes_to_merged_splat(
+                    objs=meshes,
+                    context=context,
+                    sampling_mode=self.sampling_mode,
+                    splat_count=self.splat_count,
+                    splat_scale=self.splat_scale,
+                    flatness=self.flatness,
+                    opacity=self.opacity,
+                    sh_degree=self.sh_degree,
+                    sh_samples=self.sh_samples,
+                    use_scene_lights=self.use_scene_lights,
+                    use_world_env=self.use_world_env,
+                    cast_shadows=self.cast_shadows,
+                    exposure=self.exposure,
+                    tonemap=self.tonemap,
+                    hide_source=self.hide_source,
+                    material_mode=self.material_mode,
+                    bake_resolution=self.bake_resolution,
+                    auto_uv_unwrap=self.auto_uv_unwrap,
+                    use_baked_normals=self.use_baked_normals,
+                    bake_gi=self.bake_gi,
+                    bake_gi_samples=self.bake_gi_samples,
+                )
+            ]
+        else:
+            created = []
+            for obj in meshes:
+                sp = convert_mesh_to_splat(
+                    obj=obj,
+                    context=context,
+                    sampling_mode=self.sampling_mode,
+                    splat_count=self.splat_count,
+                    splat_scale=self.splat_scale,
+                    flatness=self.flatness,
+                    opacity=self.opacity,
+                    sh_degree=self.sh_degree,
+                    sh_samples=self.sh_samples,
+                    use_scene_lights=self.use_scene_lights,
+                    use_world_env=self.use_world_env,
+                    cast_shadows=self.cast_shadows,
+                    exposure=self.exposure,
+                    tonemap=self.tonemap,
+                    hide_source=self.hide_source,
+                    material_mode=self.material_mode,
+                    bake_resolution=self.bake_resolution,
+                    auto_uv_unwrap=self.auto_uv_unwrap,
+                    use_baked_normals=self.use_baked_normals,
+                    bake_gi=self.bake_gi,
+                    bake_gi_samples=self.bake_gi_samples,
+                )
+                created.append(sp)
 
         bpy.ops.object.select_all(action='DESELECT')
         for sp in created:
@@ -1333,4 +2064,5 @@ def unregister():
 register()
 
 
-bpy.ops.dumbtools.mesh_to_gaussian_splat('INVOKE_DEFAULT')
+if __name__ == "__main__" and not bpy.app.background:
+    bpy.ops.dumbtools.mesh_to_gaussian_splat('INVOKE_DEFAULT')

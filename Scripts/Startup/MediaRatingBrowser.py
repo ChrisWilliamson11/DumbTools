@@ -76,6 +76,14 @@ PLAY_CACHE_JPEG_QUALITY = 82
 LOCAL_PLAY_CACHE_DIR = os.path.join(tempfile.gettempdir(), "dumb_mb_play_cache")
 PROGRESSIVE_BATCH = 5
 SCRUB_THROTTLE_SEC = 0.03
+PREVIEW_SCALES = (
+    (0.0, "Fit to Window"),
+    (0.25, "25%"),
+    (0.5, "50%"),
+    (1.0, "100%"),
+    (2.0, "200%"),
+    (4.0, "400%"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1042,6 +1050,11 @@ class BrowserState:
         self.preview_frame = 0
         self.preview_total_frames = 1
         self.preview_fps = 24.0
+        self.view_zoom = 0.0        # 0.0 = Fit to Window; > 0.0 = explicit scale factor
+        self.view_pan_x = 0.0
+        self.view_pan_y = 0.0
+        self.last_fit_scale = 1.0
+        self.dragging_pan = False
 
         # Compare mode state
         self.compare_mode = False
@@ -1081,6 +1094,18 @@ class BrowserState:
 
     def get_rating(self, filename):
         return int(self.ratings.get(filename, 1))
+
+    def set_view_zoom(self, zoom):
+        z = float(zoom)
+        if z <= 0.0:
+            self.view_zoom = 0.0
+            self.view_pan_x = 0.0
+            self.view_pan_y = 0.0
+        else:
+            self.view_zoom = max(0.1, min(8.0, z))
+
+    def reset_view(self):
+        self.set_view_zoom(0.0)
 
     def load_sidecar(self, folder):
         self.ratings = {}
@@ -2294,13 +2319,25 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     annot_enabled = (pair is None)
     playable = any(_item_is_playable(it) for it in pair) if pair else _item_is_playable(item)
     meta_h = 112.0 * u if playable else 82.0 * u
-    annot_bar_h = (24.0 * u + 4.0 * u) if annot_enabled else 0.0
+    top_bar_h = 24.0 * u + 4.0 * u
     iy0 = py0 + pad + meta_h
-    iy1 = py1 - pad - annot_bar_h
+    iy1 = py1 - pad - top_bar_h
+
+    ay1 = py1 - pad
+    ay0 = ay1 - 24.0 * u
+    arx = ix1
+    sc_lbl = "Fit ▾" if STATE.view_zoom <= 0.0 else f"{int(round(STATE.view_zoom * 100))}% ▾"
+    sc_w = 64.0 * u
+    if arx - sc_w > ix0:
+        ui.button(
+            arx - sc_w, ay0, arx, ay1,
+            sc_lbl, kind="mb_pick_scale",
+            active=(STATE.view_zoom > 0.0),
+            hover=(STATE.hover_kind == "mb_pick_scale"), size=9,
+        )
+        arx -= sc_w + 4.0 * u
 
     if annot_enabled:
-        ay1 = py1 - pad
-        ay0 = ay1 - 24.0 * u
         ax = ix0
         for tool_id, tool_lbl, tw in (
             ("SCRUB", "Scrub", 44.0 * u),
@@ -2309,7 +2346,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             ("RECT", "Box", 36.0 * u),
             ("TEXT", "Text", 38.0 * u),
         ):
-            if ax + tw > ix1:
+            if ax + tw > arx - 4.0 * u:
                 break
             ui.button(
                 ax, ay0, ax + tw, ay1,
@@ -2323,7 +2360,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         ax += 6.0 * u
         sw_sz = 16.0 * u
         for c_idx, (_cname, c_rgba) in enumerate(ANNOT_COLORS):
-            if ax + sw_sz > ix1 - 92.0 * u:
+            if ax + sw_sz > arx - 92.0 * u:
                 break
             sy0 = ay0 + 4.0 * u
             sy1 = sy0 + sw_sz
@@ -2332,8 +2369,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             ui.hit(ax, sy0, ax + sw_sz, sy1, "mb_annot_color", idx=c_idx)
             ax += sw_sz + 3.0 * u
 
-        # Right-aligned Undo / Clear on annotation bar
-        arx = ix1
+        # Right-aligned Undo / Clear on annotation bar (left of Scale dropdown)
         clr_w = 42.0 * u
         if arx - clr_w > ax:
             ui.button(
@@ -2349,6 +2385,9 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 "Undo", kind="mb_annot_undo",
                 hover=(STATE.hover_kind == "mb_annot_undo"), size=9,
             )
+    else:
+        if arx - 8.0 * u > ix0:
+            ui.text(ix0, ay0, ay1, "Compare (A | B)", THEME["TEXT_DIM"], size=10 * u, x1=arx - 6.0 * u, align="LEFT")
 
     active_col = ANNOT_COLORS[STATE.annot_color_idx % len(ANNOT_COLORS)][1]
     box_outline = active_col if (annot_enabled and STATE.annot_tool != "SCRUB") else THEME["LINE"]
@@ -2360,13 +2399,33 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         bw = max(1.0, ix1 - ix0 - 8.0 * u)
         bh = max(1.0, iy1 - iy0 - 8.0 * u)
         if sw > 0 and sh > 0:
-            scale = min(bw / sw, bh / sh)
+            fit_scale = min(bw / sw, bh / sh)
+            STATE.last_fit_scale = fit_scale
+            scale = fit_scale if STATE.view_zoom <= 0.0 else STATE.view_zoom
             dw, dh = sw * scale, sh * scale
         else:
             dw, dh = bw, bh
-        dx0 = ix0 + 4.0 * u + (bw - dw) * 0.5
-        dy0 = iy0 + 4.0 * u + (bh - dh) * 0.5
+        dx0 = ix0 + 4.0 * u + (bw - dw) * 0.5 + STATE.view_pan_x
+        dy0 = iy0 + 4.0 * u + (bh - dh) * 0.5 + STATE.view_pan_y
         return dx0, dy0, dx0 + dw, dy0 + dh, dw
+
+    def _draw_clipped_image(tex, dx0, dy0, dx1, dy1, cx0, cy0, cx1, cy1):
+        rx0 = max(dx0, cx0)
+        ry0 = max(dy0, cy0)
+        rx1 = min(dx1, cx1)
+        ry1 = min(dy1, cy1)
+        if rx1 <= rx0 or ry1 <= ry0:
+            return
+        dw = max(1e-6, dx1 - dx0)
+        dh = max(1e-6, dy1 - dy0)
+        u0 = _clamp01((rx0 - dx0) / dw)
+        u1 = _clamp01((rx1 - dx0) / dw)
+        v0 = _clamp01((ry0 - dy0) / dh)
+        v1 = _clamp01((ry1 - dy0) / dh)
+        ui.image(tex, rx0, ry0, rx1, ry1, uv=(u0, v0, u1, v1))
+
+    vx0, vy0 = ix0 + 2.0 * u, iy0 + 2.0 * u
+    vx1, vy1 = max(vx0 + 1.0, ix1 - 2.0 * u), max(vy0 + 1.0, iy1 - 2.0 * u)
 
     entry = STATE.preview_entry
     src_w, src_h = 0, 0
@@ -2374,20 +2433,14 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         wipe_x = ix0 + STATE.compare_split * (ix1 - ix0)
         if entry is not None:
             tex_a, src_w, src_h, _ = entry
-            ax0, ay0, ax1, ay1, aw = _fit_box(src_w, src_h)
-            clip_x1 = min(ax1, wipe_x)
-            if clip_x1 > ax0:
-                u1 = _clamp01((clip_x1 - ax0) / max(1.0, aw))
-                ui.image(tex_a, ax0, ay0, clip_x1, ay1, uv=(0.0, 0.0, u1, 1.0))
+            ax0, ay0, ax1, ay1, _aw = _fit_box(src_w, src_h)
+            _draw_clipped_image(tex_a, ax0, ay0, ax1, ay1, vx0, vy0, min(vx1, wipe_x), vy1)
 
         entry_b = STATE.compare_entry
         if entry_b is not None:
             tex_b, bw_s, bh_s, _ = entry_b
-            bx0, by0, bx1, by1, bw_d = _fit_box(bw_s, bh_s)
-            clip_x0 = max(bx0, wipe_x)
-            if bx1 > clip_x0:
-                u0 = _clamp01((clip_x0 - bx0) / max(1.0, bw_d))
-                ui.image(tex_b, clip_x0, by0, bx1, by1, uv=(u0, 0.0, 1.0, 1.0))
+            bx0, by0, bx1, by1, _bw_d = _fit_box(bw_s, bh_s)
+            _draw_clipped_image(tex_b, bx0, by0, bx1, by1, max(vx0, wipe_x), vy0, vx1, vy1)
 
         # A / B labels
         lbl_a = f"A: {pair[0].get('display_name', pair[0]['name'])}"
@@ -2409,13 +2462,16 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     elif entry is not None:
         tex, src_w, src_h, _ = entry
         dx0, dy0, dx1, dy1, _ = _fit_box(src_w, src_h)
-        ui.image(tex, dx0, dy0, dx1, dy1)
+        _draw_clipped_image(tex, dx0, dy0, dx1, dy1, vx0, vy0, vx1, vy1)
 
         if annot_enabled:
             dw = max(1.0, dx1 - dx0)
             dh = max(1.0, dy1 - dy0)
             if STATE.annot_tool != "SCRUB":
-                ui.hit(dx0, dy0, dx1, dy1, "mb_annot_canvas", img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+                hx0, hy0 = max(vx0, dx0), max(vy0, dy0)
+                hx1, hy1 = min(vx1, dx1), min(vy1, dy1)
+                if hx1 > hx0 and hy1 > hy0:
+                    ui.hit(hx0, hy0, hx1, hy1, "mb_annot_canvas", img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
 
             fdata = STATE.get_frame_annot(item["name"], STATE.preview_frame, create=False)
             strokes = list(fdata.get("strokes", [])) if fdata else []
@@ -2456,6 +2512,8 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 by0 = ty_px - th_px * 0.5 - 4.0 * u
                 bx1 = tx_px + tw_px + 6.0 * u
                 by1 = ty_px + th_px * 0.5 + 4.0 * u
+                if bx1 < vx0 or bx0 > vx1 or by1 < vy0 or by0 > vy1:
+                    continue
                 tcol = tobj.get("color", active_col)
                 tout = THEME["SEL_YELLOW"] if is_tsel else tcol
                 ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
@@ -2885,6 +2943,12 @@ class DUMB_MB_OT_hover(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
 
+_PREVIEW_HIT_KINDS = (
+    "mb_preview_bg", "mb_preview_image", "mb_annot_canvas",
+    "mb_annot_text", "mb_compare_wipe",
+)
+
+
 class DUMB_MB_OT_click(bpy.types.Operator):
     bl_idname = "dumb_mb.click"
     bl_label = "Media Browser Click"
@@ -2910,6 +2974,23 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             return {"RUNNING_MODAL"} if False else {"FINISHED"}
 
         wm = context.window_manager
+
+        # Middle-mouse drag -> Pan preview viewport
+        if event.type == "MIDDLEMOUSE":
+            if kind in _PREVIEW_HIT_KINDS:
+                self._mode = "PAN_VIEW"
+                self._pan_start_x = mx
+                self._pan_start_y = my
+                self._pan_orig_x = STATE.view_pan_x
+                self._pan_orig_y = STATE.view_pan_y
+                STATE.dragging_pan = True
+                try:
+                    context.window.cursor_modal_set("HAND")
+                except Exception:
+                    pass
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+            return {"PASS_THROUGH"}
 
         # Right-click on card or star -> No Star (0), immediately disappears
         if event.type == "RIGHTMOUSE":
@@ -2976,6 +3057,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_pick_vse_scene":
                 context.window_manager.popup_menu(_draw_vse_scene_menu, title="Target VSE Scene")
+                return {"FINISHED"}
+
+            if kind == "mb_pick_scale":
+                context.window_manager.popup_menu(_draw_scale_menu, title="Preview Scale")
                 return {"FINISHED"}
 
             if kind == "mb_save_mp4":
@@ -3248,6 +3333,11 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     else:
                         pts[1] = [u_pt, v_pt]
                 _tag_redraw_all()
+            elif self._mode == "PAN_VIEW":
+                my = float(event.mouse_region_y)
+                STATE.view_pan_x = self._pan_orig_x + (mx - self._pan_start_x)
+                STATE.view_pan_y = self._pan_orig_y + (my - self._pan_start_y)
+                _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 my = float(event.mouse_region_y)
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
@@ -3258,6 +3348,14 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     tobj["v"] = max(0.02, min(0.98, (my - self._img_y0) / self._img_h + self._text_off_v))
                 _tag_redraw_all()
             return {"RUNNING_MODAL"}
+        if event.type == "MIDDLEMOUSE" and event.value == "RELEASE" and self._mode == "PAN_VIEW":
+            STATE.dragging_pan = False
+            try:
+                context.window.cursor_modal_restore()
+            except Exception:
+                pass
+            _tag_redraw_all()
+            return {"FINISHED"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
             if self._mode == "DRAW_STROKE":
                 st = STATE.active_stroke
@@ -3267,8 +3365,22 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     if st["type"] == "PEN" or len(st["pts"]) >= 2:
                         STATE.add_stroke(item["name"], STATE.preview_frame, STATE.preview_fps, st)
                 _tag_redraw_all()
+            elif self._mode == "PAN_VIEW":
+                my = float(event.mouse_region_y)
+                STATE.view_pan_x = self._pan_orig_x + (mx - self._pan_start_x)
+                STATE.view_pan_y = self._pan_orig_y + (my - self._pan_start_y)
+                _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 STATE.save_annotations()
+                _tag_redraw_all()
+            elif self._mode == "PAN_VIEW":
+                STATE.view_pan_x = self._pan_orig_x
+                STATE.view_pan_y = self._pan_orig_y
+                STATE.dragging_pan = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
                 _tag_redraw_all()
             elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
@@ -3288,6 +3400,15 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.active_stroke = None
                 if context.region:
                     context.region.tag_redraw()
+            elif self._mode == "PAN_VIEW":
+                STATE.view_pan_x = self._pan_orig_x
+                STATE.view_pan_y = self._pan_orig_y
+                STATE.dragging_pan = False
+                try:
+                    context.window.cursor_modal_restore()
+                except Exception:
+                    pass
+                _tag_redraw_all()
             elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
@@ -3316,6 +3437,18 @@ class DUMB_MB_OT_wheel(bpy.types.Operator):
         mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
         if mx < 0 or my < 0 or mx > context.region.width or my > context.region.height:
             return {"PASS_THROUGH"}
+
+        hit = find_hit(context.region, mx, my)
+        if hit and hit[0] in _PREVIEW_HIT_KINDS:
+            cur_scale = STATE.last_fit_scale if STATE.view_zoom <= 0.0 else STATE.view_zoom
+            factor = 1.25 if self.direction > 0 else (1.0 / 1.25)
+            new_scale = max(0.1, min(8.0, cur_scale * factor))
+            ratio = new_scale / max(1e-6, cur_scale)
+            STATE.view_pan_x *= ratio
+            STATE.view_pan_y *= ratio
+            STATE.view_zoom = new_scale
+            _tag_redraw_all()
+            return {"FINISHED"}
 
         wm = context.window_manager
         if event.ctrl:
@@ -3374,6 +3507,11 @@ class DUMB_MB_OT_key(bpy.types.Operator):
             STATE.preview_norm_t = (nxt / (fc - 1)) if fc > 1 else 0.0
             STATE.load_preview_texture(item)
             _ensure_prefetch_timer()
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+        if act == "RESET_VIEW":
+            STATE.reset_view()
             _tag_redraw_all()
             return {"FINISHED"}
 
@@ -3727,6 +3865,46 @@ def _find_free_vse_channel(strips, frame_start):
         if not busy:
             return ch
         ch += 1
+
+
+def _draw_scale_menu(self, context):
+    layout = self.layout
+    for val, lbl in PREVIEW_SCALES:
+        is_cur = (
+            (val == 0.0 and STATE.view_zoom <= 0.0)
+            or (val > 0.0 and abs(STATE.view_zoom - val) < 0.01)
+        )
+        op = layout.operator(
+            "dumb_mb.set_scale",
+            text=lbl,
+            icon="RADIOBUT_ON" if is_cur else "RADIOBUT_OFF",
+        )
+        op.scale = val
+        op.reset_pan = False
+        if val == 0.0:
+            layout.separator()
+    layout.separator()
+    op = layout.operator("dumb_mb.set_scale", text="Reset Pan", icon="VIEW_PAN")
+    op.scale = STATE.view_zoom
+    op.reset_pan = True
+
+
+class DUMB_MB_OT_set_scale(bpy.types.Operator):
+    bl_idname = "dumb_mb.set_scale"
+    bl_label = "Set Preview Scale"
+    bl_options = {"INTERNAL"}
+
+    scale: bpy.props.FloatProperty(default=0.0)
+    reset_pan: bpy.props.BoolProperty(default=False)
+
+    def execute(self, context):
+        if self.reset_pan:
+            STATE.view_pan_x = 0.0
+            STATE.view_pan_y = 0.0
+        else:
+            STATE.set_view_zoom(self.scale)
+        _tag_redraw_all()
+        return {"FINISHED"}
 
 
 class DUMB_MB_OT_pick_vse_scene(bpy.types.Operator):
@@ -4158,6 +4336,7 @@ _CLASSES = (
     DUMB_MB_OT_copy_selects,
     DUMB_MB_OT_delete_selected,
     DUMB_MB_OT_open_selected,
+    DUMB_MB_OT_set_scale,
     DUMB_MB_OT_pick_vse_scene,
     DUMB_MB_OT_add_to_sequencer,
     DUMB_MB_OT_save_as_mp4,
@@ -4198,6 +4377,7 @@ def _register_keymaps():
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", shift=True)
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True)
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True, shift=True)
+    _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS")
     _add("dumb_mb.click", "RIGHTMOUSE", "PRESS")
     _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", direction=1)
     _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", direction=-1)
@@ -4226,6 +4406,7 @@ def _register_keymaps():
     _add("dumb_mb.key", "DEL", "PRESS", action="DEL_TEXT")
     _add("dumb_mb.key", "BACK_SPACE", "PRESS", action="DEL_TEXT")
     _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
+    _add("dumb_mb.key", "HOME", "PRESS", head=True, action="RESET_VIEW")
 
 
 def register():

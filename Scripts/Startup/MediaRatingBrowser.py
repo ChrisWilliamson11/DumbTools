@@ -1055,6 +1055,7 @@ class BrowserState:
         self.view_pan_y = 0.0
         self.last_fit_scale = 1.0
         self.dragging_pan = False
+        self.preview_view_rects = {}  # region_ptr -> (px0, py0, px1, py1)
 
         # Compare mode state
         self.compare_mode = False
@@ -1106,6 +1107,15 @@ class BrowserState:
 
     def reset_view(self):
         self.set_view_zoom(0.0)
+
+    def is_in_preview(self, region, mx, my):
+        if region is None:
+            return False
+        rect = self.preview_view_rects.get(region.as_pointer())
+        if rect is not None:
+            rx0, ry0, rx1, ry1 = rect
+            return rx0 <= mx <= rx1 and ry0 <= my <= ry1
+        return False
 
     def load_sidecar(self, folder):
         self.ratings = {}
@@ -1919,6 +1929,44 @@ def _tag_redraw_all():
         pass
 
 
+_HIDE_REGIONS_PENDING = False
+
+
+def _hide_regions_tick():
+    global _HIDE_REGIONS_PENDING
+    _HIDE_REGIONS_PENDING = False
+    try:
+        wm = bpy.context.window_manager
+        for win in wm.windows:
+            for area in win.screen.areas:
+                if area.type == "NODE_EDITOR":
+                    sp = area.spaces.active
+                    if getattr(sp, "tree_type", None) == TREE_ID:
+                        changed = False
+                        if getattr(sp, "show_region_ui", False):
+                            sp.show_region_ui = False
+                            changed = True
+                        if getattr(sp, "show_region_toolbar", False):
+                            sp.show_region_toolbar = False
+                            changed = True
+                        if changed:
+                            area.tag_redraw()
+    except Exception:
+        pass
+    return None
+
+
+def _schedule_hide_regions():
+    global _HIDE_REGIONS_PENDING
+    if _HIDE_REGIONS_PENDING:
+        return
+    _HIDE_REGIONS_PENDING = True
+    try:
+        bpy.app.timers.register(_hide_regions_tick, first_interval=0.0)
+    except Exception:
+        _HIDE_REGIONS_PENDING = False
+
+
 def _ensure_loader_timer():
     if STATE._loader_timer_active:
         return
@@ -2303,6 +2351,7 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     u = ui.u
     ui.rect(px0, py0, px1, py1, THEME["BG_DARK"])
     ui.hit(px0, py0, px1, py1, "mb_preview_bg")
+    STATE.preview_view_rects[ui.region.as_pointer()] = (px0, py0, px1, py1)
 
     item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
     if not item:
@@ -2392,8 +2441,6 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     active_col = ANNOT_COLORS[STATE.annot_color_idx % len(ANNOT_COLORS)][1]
     box_outline = active_col if (annot_enabled and STATE.annot_tool != "SCRUB") else THEME["LINE"]
     ui.rrect(ix0, iy0, ix1, iy1, (0.07, 0.07, 0.07, 1.0), r=4.0 * u, outline=box_outline)
-    if playable and (not annot_enabled or STATE.annot_tool == "SCRUB"):
-        ui.hit(ix0, iy0, ix1, iy1, "mb_preview_image", img_w=max(1.0, ix1 - ix0))
 
     def _fit_box(sw, sh):
         bw = max(1.0, ix1 - ix0 - 8.0 * u)
@@ -2431,16 +2478,26 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     src_w, src_h = 0, 0
     if pair is not None:
         wipe_x = ix0 + STATE.compare_split * (ix1 - ix0)
+        cmp_x0, cmp_x1 = vx1, vx0
         if entry is not None:
             tex_a, src_w, src_h, _ = entry
             ax0, ay0, ax1, ay1, _aw = _fit_box(src_w, src_h)
             _draw_clipped_image(tex_a, ax0, ay0, ax1, ay1, vx0, vy0, min(vx1, wipe_x), vy1)
+            cmp_x0 = min(cmp_x0, max(vx0, ax0))
+            cmp_x1 = max(cmp_x1, min(vx1, ax1))
 
         entry_b = STATE.compare_entry
         if entry_b is not None:
             tex_b, bw_s, bh_s, _ = entry_b
             bx0, by0, bx1, by1, _bw_d = _fit_box(bw_s, bh_s)
             _draw_clipped_image(tex_b, bx0, by0, bx1, by1, max(vx0, wipe_x), vy0, vx1, vy1)
+            cmp_x0 = min(cmp_x0, max(vx0, bx0))
+            cmp_x1 = max(cmp_x1, min(vx1, bx1))
+
+        if playable and cmp_x1 > cmp_x0:
+            ui.hit(cmp_x0, vy0, cmp_x1, vy1, "mb_preview_image", bar_x0=cmp_x0, bar_x1=cmp_x1)
+
+        ui.flush()
 
         # A / B labels
         lbl_a = f"A: {pair[0].get('display_name', pair[0]['name'])}"
@@ -2463,6 +2520,11 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         tex, src_w, src_h, _ = entry
         dx0, dy0, dx1, dy1, _ = _fit_box(src_w, src_h)
         _draw_clipped_image(tex, dx0, dy0, dx1, dy1, vx0, vy0, vx1, vy1)
+        hx0, hy0 = max(vx0, dx0), max(vy0, dy0)
+        hx1, hy1 = min(vx1, dx1), min(vy1, dy1)
+        if playable and (not annot_enabled or STATE.annot_tool == "SCRUB") and hx1 > hx0 and hy1 > hy0:
+            ui.hit(hx0, hy0, hx1, hy1, "mb_preview_image", bar_x0=hx0, bar_x1=hx1)
+        ui.flush()
 
         if annot_enabled:
             dw = max(1.0, dx1 - dx0)
@@ -2519,6 +2581,17 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 ui.rrect(bx0, by0, bx1, by1, (0.04, 0.04, 0.05, 0.78), r=4.0 * u, outline=tout)
                 ui.text(tx_px, by0, by1, disp_str, tcol, size=tsize, align="LEFT")
                 ui.hit(bx0, by0, bx1, by1, "mb_annot_text", tid=tid, img_x0=dx0, img_y0=dy0, img_w=dw, img_h=dh)
+
+            try:
+                gpu.state.scissor_test_set(True)
+                gpu.state.scissor_set(int(vx0), int(vy0), max(1, int(vx1 - vx0)), max(1, int(vy1 - vy0)))
+            except Exception:
+                pass
+            ui.flush()
+            try:
+                gpu.state.scissor_test_set(False)
+            except Exception:
+                pass
 
     # Video / Sequence scrub bar + Play/Pause
     cur_y = iy0 - 8.0 * u
@@ -2643,6 +2716,10 @@ def _draw_callback():
     if ctx.region is None or ctx.region.type != "WINDOW" or not is_ours(ctx):
         return
 
+    sp = getattr(ctx, "space_data", None)
+    if getattr(sp, "show_region_ui", False) or getattr(sp, "show_region_toolbar", False):
+        _schedule_hide_regions()
+
     wm = ctx.window_manager
     ui = UI(ctx.region)
     u = ui.u
@@ -2654,6 +2731,7 @@ def _draw_callback():
     body_y1 = max(body_y0 + 1.0, H - top_h)
 
     ui.rect(0, 0, W, H, THEME["BG"])
+    STATE.preview_view_rects.pop(ctx.region.as_pointer(), None)
 
     # Compute pane layout for this area
     show_grid, show_preview = STATE.get_area_panes(getattr(ctx, "area", None))
@@ -2958,6 +3036,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
     _scrub_x0 = 0.0
     _scrub_x1 = 1.0
 
+    @classmethod
+    def poll(cls, context):
+        return is_ours(context)
+
     def invoke(self, context, event):
         if not is_ours(context) or not context.region or context.region.type != "WINDOW":
             return {"PASS_THROUGH"}
@@ -2966,6 +3048,28 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             return {"PASS_THROUGH"}
 
         hit = find_hit(context.region, mx, my)
+
+        # Middle-mouse drag -> Pan preview viewport (disables Fit to Window if active)
+        if event.type == "MIDDLEMOUSE":
+            if STATE.is_in_preview(context.region, mx, my) or (hit and hit[0] in _PREVIEW_HIT_KINDS):
+                self._mode = "PAN_VIEW"
+                self._pan_start_x = mx
+                self._pan_start_y = my
+                self._pan_orig_x = STATE.view_pan_x
+                self._pan_orig_y = STATE.view_pan_y
+                self._pan_orig_zoom = STATE.view_zoom
+                if STATE.view_zoom <= 0.0:
+                    STATE.view_zoom = max(0.1, min(8.0, STATE.last_fit_scale))
+                STATE.dragging_pan = True
+                try:
+                    context.window.cursor_modal_set("HAND")
+                except Exception:
+                    pass
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+            return {"PASS_THROUGH"}
+
         if not hit:
             return {"PASS_THROUGH"}
 
@@ -2974,23 +3078,6 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             return {"RUNNING_MODAL"} if False else {"FINISHED"}
 
         wm = context.window_manager
-
-        # Middle-mouse drag -> Pan preview viewport
-        if event.type == "MIDDLEMOUSE":
-            if kind in _PREVIEW_HIT_KINDS:
-                self._mode = "PAN_VIEW"
-                self._pan_start_x = mx
-                self._pan_start_y = my
-                self._pan_orig_x = STATE.view_pan_x
-                self._pan_orig_y = STATE.view_pan_y
-                STATE.dragging_pan = True
-                try:
-                    context.window.cursor_modal_set("HAND")
-                except Exception:
-                    pass
-                context.window_manager.modal_handler_add(self)
-                return {"RUNNING_MODAL"}
-            return {"PASS_THROUGH"}
 
         # Right-click on card or star -> No Star (0), immediately disappears
         if event.type == "RIGHTMOUSE":
@@ -3173,10 +3260,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_preview_image":
                 self._mode = "IMG_SCRUB"
-                self._drag_start_x = mx
-                self._drag_start_t = STATE.preview_norm_t
-                self._drag_w = max(1.0, float(data["img_w"]))
+                self._scrub_x0 = float(data["bar_x0"])
+                self._scrub_x1 = float(data["bar_x1"])
                 STATE.preview_playing = False
+                self._update_scrub(mx)
                 try:
                     context.window.cursor_modal_set("MOVE_X")
                 except Exception:
@@ -3311,13 +3398,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.compare_split = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
                 _tag_redraw_all()
             elif self._mode == "IMG_SCRUB":
-                scale = 0.2 if event.shift else 1.0
-                t = _clamp01(self._drag_start_t + ((mx - self._drag_start_x) / self._drag_w) * scale)
-                STATE.preview_norm_t = t
-                STATE.preview_frame = int(round(t * max(0, STATE.preview_total_frames - 1)))
-                item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
-                if item:
-                    STATE.load_preview_texture(item)
+                self._update_scrub(mx)
                 _tag_redraw_all()
             elif self._mode == "DRAW_STROKE" and STATE.active_stroke is not None:
                 my = float(event.mouse_region_y)
@@ -3373,15 +3454,6 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "DRAG_TEXT":
                 STATE.save_annotations()
                 _tag_redraw_all()
-            elif self._mode == "PAN_VIEW":
-                STATE.view_pan_x = self._pan_orig_x
-                STATE.view_pan_y = self._pan_orig_y
-                STATE.dragging_pan = False
-                try:
-                    context.window.cursor_modal_restore()
-                except Exception:
-                    pass
-                _tag_redraw_all()
             elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
@@ -3403,6 +3475,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "PAN_VIEW":
                 STATE.view_pan_x = self._pan_orig_x
                 STATE.view_pan_y = self._pan_orig_y
+                STATE.view_zoom = getattr(self, "_pan_orig_zoom", STATE.view_zoom)
                 STATE.dragging_pan = False
                 try:
                     context.window.cursor_modal_restore()
@@ -3431,6 +3504,10 @@ class DUMB_MB_OT_wheel(bpy.types.Operator):
 
     direction: bpy.props.IntProperty(default=1)
 
+    @classmethod
+    def poll(cls, context):
+        return is_ours(context)
+
     def invoke(self, context, event):
         if not is_ours(context) or not context.region or context.region.type != "WINDOW":
             return {"PASS_THROUGH"}
@@ -3439,7 +3516,7 @@ class DUMB_MB_OT_wheel(bpy.types.Operator):
             return {"PASS_THROUGH"}
 
         hit = find_hit(context.region, mx, my)
-        if hit and hit[0] in _PREVIEW_HIT_KINDS:
+        if STATE.is_in_preview(context.region, mx, my) or (hit and hit[0] in _PREVIEW_HIT_KINDS):
             cur_scale = STATE.last_fit_scale if STATE.view_zoom <= 0.0 else STATE.view_zoom
             factor = 1.25 if self.direction > 0 else (1.0 / 1.25)
             new_scale = max(0.1, min(8.0, cur_scale * factor))
@@ -3485,6 +3562,9 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         wm = context.window_manager
         act = self.action
+
+        if act == "NOOP":
+            return {"FINISHED"}
 
         if act in {"PREV_MARKER", "NEXT_MARKER"}:
             if STATE.get_compare_pair() is not None:
@@ -4364,6 +4444,7 @@ def _register_keymaps():
         return
     km = kc.keymaps.new(name="Node Editor", space_type="NODE_EDITOR")
     km_frames = kc.keymaps.new(name="Frames", space_type="EMPTY")
+    km_view2d = kc.keymaps.new(name="View2D", space_type="EMPTY")
 
     def _add(idname, key, value, ctrl=False, shift=False, head=False, keymap=None, **props):
         target_km = keymap or km
@@ -4377,12 +4458,17 @@ def _register_keymaps():
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", shift=True)
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True)
     _add("dumb_mb.click", "LEFTMOUSE", "PRESS", ctrl=True, shift=True)
-    _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS")
+    _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS", head=True)
+    _add("dumb_mb.click", "MIDDLEMOUSE", "PRESS", head=True, keymap=km_view2d)
     _add("dumb_mb.click", "RIGHTMOUSE", "PRESS")
-    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", direction=1)
-    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", direction=-1)
-    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, direction=1)
-    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", ctrl=True, direction=-1)
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", head=True, direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", head=True, direction=-1)
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, head=True, direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", ctrl=True, head=True, direction=-1)
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", head=True, keymap=km_view2d, direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", head=True, keymap=km_view2d, direction=-1)
+    _add("dumb_mb.wheel", "WHEELUPMOUSE", "PRESS", ctrl=True, head=True, keymap=km_view2d, direction=1)
+    _add("dumb_mb.wheel", "WHEELDOWNMOUSE", "PRESS", ctrl=True, head=True, keymap=km_view2d, direction=-1)
 
     num_keys = ("ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE")
     for digit, key_name in enumerate(num_keys):
@@ -4407,6 +4493,8 @@ def _register_keymaps():
     _add("dumb_mb.key", "BACK_SPACE", "PRESS", action="DEL_TEXT")
     _add("dumb_mb.key", "Z", "PRESS", ctrl=True, action="UNDO")
     _add("dumb_mb.key", "HOME", "PRESS", head=True, action="RESET_VIEW")
+    _add("dumb_mb.key", "N", "PRESS", head=True, action="NOOP")
+    _add("dumb_mb.key", "T", "PRESS", head=True, action="NOOP")
 
 
 def register():
@@ -4477,7 +4565,7 @@ def unregister():
     STATE.decoder.close_all()
     _cleanup_all_temp_images()
 
-    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick):
+    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick, _hide_regions_tick):
         try:
             if bpy.app.timers.is_registered(timer_fn):
                 bpy.app.timers.unregister(timer_fn)

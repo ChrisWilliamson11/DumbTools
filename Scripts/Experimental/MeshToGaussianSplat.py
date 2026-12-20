@@ -6,6 +6,74 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
+
+class _ProgressReporter:
+    """Native Blender progress cursor + status-bar + console reporter with sub-range support."""
+
+    def __init__(self, context=None, min_pct: float = 0.0, max_pct: float = 100.0,
+                 prefix: str = "", _root=None):
+        self._root = _root if _root is not None else self
+        self._min = min_pct
+        self._max = max_pct
+        self._prefix = prefix
+        if _root is None:
+            self._wm = getattr(context, 'window_manager', None) if context else None
+            self._ws = getattr(context, 'workspace', None) if context else None
+            self._active = False
+            self._last_stage = None
+
+    def begin(self, label: str = "Converting to Gaussian Splat..."):
+        root = self._root
+        if not root._active:
+            root._active = True
+            if root._wm is not None and not bpy.app.background:
+                try:
+                    root._wm.progress_begin(0, 100)
+                except Exception:
+                    pass
+        self.update(0.0, label)
+
+    def sub(self, start_frac: float, end_frac: float, prefix: str = "") -> "_ProgressReporter":
+        span = self._max - self._min
+        s_pct = self._min + span * max(0.0, min(1.0, start_frac))
+        e_pct = self._min + span * max(0.0, min(1.0, end_frac))
+        joined = f"{self._prefix} | {prefix}" if (self._prefix and prefix) else (prefix or self._prefix)
+        return _ProgressReporter(min_pct=s_pct, max_pct=e_pct, prefix=joined, _root=self._root)
+
+    def update(self, frac: float, label: str | None = None):
+        root = self._root
+        clamped = max(0.0, min(1.0, float(frac)))
+        pct = self._min + (self._max - self._min) * clamped
+        full_label = f"{self._prefix}: {label}" if (self._prefix and label) else (label or self._prefix)
+        if root._wm is not None and not bpy.app.background:
+            try:
+                root._wm.progress_update(int(round(pct)))
+            except Exception:
+                pass
+        if root._ws is not None and not bpy.app.background and full_label:
+            try:
+                root._ws.status_text_set(f"[{int(round(pct)):3d}%] {full_label}")
+            except Exception:
+                pass
+        if full_label and full_label != root._last_stage:
+            root._last_stage = full_label
+            print(f"[MeshToGaussianSplat] [{int(round(pct)):3d}%] {full_label}")
+
+    def end(self):
+        root = self._root
+        if root._active:
+            root._active = False
+            if root._wm is not None and not bpy.app.background:
+                try:
+                    root._wm.progress_end()
+                except Exception:
+                    pass
+            if root._ws is not None and not bpy.app.background:
+                try:
+                    root._ws.status_text_set(None)
+                except Exception:
+                    pass
+
 # ---------------------------------------------------------------------------
 # Spherical Harmonics (Kerbl et al. 2023 / Blender 5.3 native convention)
 # ---------------------------------------------------------------------------
@@ -787,6 +855,7 @@ def _bake_full_materials(
     use_baked_normals: bool,
     bake_gi: bool,
     bake_gi_samples: int,
+    progress: _ProgressReporter | None = None,
 ) -> tuple[dict, dict]:
     """Non-destructively bake full Blender shader node graphs into an atlas and sample splats."""
     scene = context.scene
@@ -816,6 +885,8 @@ def _bake_full_materials(
     bake_img = None
 
     try:
+        if progress:
+            progress.update(0.02, "Preparing bake mesh & UV atlas...")
         if orig_active and orig_mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -901,7 +972,18 @@ def _bake_full_materials(
             bake_img.pixels.foreach_get(arr)
             return arr.reshape(bake_resolution, bake_resolution, 4)
 
+        # Build list of bake passes for even progress reporting
+        n_passes = 5 + (1 if use_baked_normals else 0) + (1 if bake_gi else 0)
+        pass_idx = 0
+
+        def _pass_prog(label: str):
+            nonlocal pass_idx
+            if progress:
+                progress.update(0.10 + 0.78 * (pass_idx / float(n_passes)), label)
+            pass_idx += 1
+
         # 1. Diffuse Color (1 sample)
+        _pass_prog("Baking Diffuse Color...")
         cycles_settings.samples = 1
         bake_settings.use_pass_color = True
         bake_settings.use_pass_direct = False
@@ -910,20 +992,24 @@ def _bake_full_materials(
         diff_col_atlas = _read_atlas()
 
         # 2. Glossy Color (1 sample)
+        _pass_prog("Baking Glossy Color...")
         bpy.ops.object.bake(type='GLOSSY')
         glossy_col_atlas = _read_atlas()
 
         # 3. Roughness (1 sample)
+        _pass_prog("Baking Roughness...")
         bpy.ops.object.bake(type='ROUGHNESS')
         rough_atlas = _read_atlas()
 
         # 4. Emission (1 sample)
+        _pass_prog("Baking Emission...")
         bpy.ops.object.bake(type='EMIT')
         emit_atlas = _read_atlas()
 
         # 5. Object-space Normals (1 sample)
         norm_atlas = None
         if use_baked_normals:
+            _pass_prog("Baking Normals / Bump...")
             bake_settings.normal_space = 'OBJECT'
             bpy.ops.object.bake(type='NORMAL')
             norm_atlas = _read_atlas()
@@ -931,6 +1017,7 @@ def _bake_full_materials(
         # 6. Optional Baked Cycles GI (Direct + Indirect Diffuse)
         diff_lit_atlas = None
         if bake_gi:
+            _pass_prog(f"Baking Cycles GI ({bake_gi_samples} samples)...")
             cycles_settings.samples = bake_gi_samples
             cycles_settings.use_denoising = True
             bake_settings.use_pass_color = True
@@ -941,11 +1028,15 @@ def _bake_full_materials(
             cycles_settings.use_denoising = False
 
         # 7. Metallic / Alpha / Coat pass (1-sample EMIT reroute)
+        _pass_prog("Baking Metallic / Alpha / Coat...")
         cycles_settings.samples = 1
         for m in temp_mats:
             _reroute_mac_pass(m)
         bpy.ops.object.bake(type='EMIT')
         mac_atlas = _read_atlas()
+
+        if progress:
+            progress.update(0.88, "Sampling splats from baked atlas...")
 
         # Sample splats from temp_obj using bake_uv
         fresh_deps = context.evaluated_depsgraph_get()
@@ -1264,6 +1355,7 @@ def _compute_sh_coefficients(
     cast_shadows: bool,
     exposure: float,
     tonemap_mode: str,
+    progress: _ProgressReporter | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute f_dc (M, 3) and sh_rest (M, (D+1)^2 - 1, 3) in chunks."""
     pos_w = samples['pos_w']
@@ -1321,6 +1413,8 @@ def _compute_sh_coefficients(
 
     for start in range(0, m_total, chunk_size):
         end = min(start + chunk_size, m_total)
+        if progress:
+            progress.update(start / float(m_total), f"Projecting SH ({end}/{m_total} splats)...")
         c = end - start
 
         p_c = pos_w[start:end]
@@ -1457,6 +1551,8 @@ def _compute_sh_coefficients(
         f_dc[start:end] = sh_coeffs[:, 0, :] - (0.5 / C0)
         sh_rest[start:end] = sh_coeffs[:, 1:, :]
 
+    if progress:
+        progress.update(1.0, f"Projected SH ({m_total}/{m_total} splats)")
     return f_dc, sh_rest
 
 
@@ -1511,6 +1607,7 @@ def _evaluate_single_mesh_splat_data(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    progress: _ProgressReporter | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate one MESH object and return (pos_w, scales, rots, f_dc, sh_rest, alpha)."""
     if obj is None or obj.type != 'MESH':
@@ -1520,6 +1617,7 @@ def _evaluate_single_mesh_splat_data(
     depsgraph = context.evaluated_depsgraph_get()
 
     if material_mode == 'FULL_BAKE':
+        bake_prog = progress.sub(0.0, 0.65) if progress else None
         samples, mats = _bake_full_materials(
             obj=obj,
             context=context,
@@ -1533,9 +1631,13 @@ def _evaluate_single_mesh_splat_data(
             use_baked_normals=use_baked_normals,
             bake_gi=bake_gi,
             bake_gi_samples=bake_gi_samples,
+            progress=bake_prog,
         )
         depsgraph = context.evaluated_depsgraph_get()
+        sh_prog = progress.sub(0.65, 1.0) if progress else None
     else:
+        if progress:
+            progress.update(0.02, "Sampling mesh & reading materials...")
         samples = _extract_mesh_samples(
             obj=obj,
             depsgraph=depsgraph,
@@ -1545,6 +1647,7 @@ def _evaluate_single_mesh_splat_data(
             flatness=flatness,
         )
         mats = _extract_materials(obj, samples)
+        sh_prog = progress.sub(0.12, 1.0) if progress else None
 
     lights = _collect_scene_lights(scene) if use_scene_lights else []
     env = WorldEnvironment(scene) if use_world_env else WorldEnvironment.__new__(WorldEnvironment)
@@ -1566,6 +1669,7 @@ def _evaluate_single_mesh_splat_data(
         cast_shadows=cast_shadows,
         exposure=exposure,
         tonemap_mode=tonemap,
+        progress=sh_prog,
     )
     alpha_pts = np.clip(mats['alpha'] * opacity, 0.0, 1.0).astype(np.float32)
     return (
@@ -1649,52 +1753,64 @@ def convert_mesh_to_splat(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
     """Convert a Blender MESH object into a native 5.3 GAUSSIAN_SPLAT PointCloud object."""
     t0 = time.perf_counter()
-    pos_w, scales, rots, f_dc, sh_rest, alpha_pts = _evaluate_single_mesh_splat_data(
-        obj=obj,
-        context=context,
-        sampling_mode=sampling_mode,
-        splat_count=splat_count,
-        splat_scale=splat_scale,
-        flatness=flatness,
-        opacity=opacity,
-        sh_degree=sh_degree,
-        sh_samples=sh_samples,
-        use_scene_lights=use_scene_lights,
-        use_world_env=use_world_env,
-        cast_shadows=cast_shadows,
-        exposure=exposure,
-        tonemap=tonemap,
-        material_mode=material_mode,
-        bake_resolution=bake_resolution,
-        auto_uv_unwrap=auto_uv_unwrap,
-        use_baked_normals=use_baked_normals,
-        bake_gi=bake_gi,
-        bake_gi_samples=bake_gi_samples,
-    )
-    origin = np.array(obj.matrix_world.translation, dtype=np.float32)
-    splat_obj = _create_splat_pointcloud_object(
-        name=f"{obj.name}_Splat",
-        pos_w=pos_w,
-        scales=scales,
-        rots=rots,
-        f_dc=f_dc,
-        sh_rest=sh_rest,
-        alpha=alpha_pts,
-        origin=origin,
-        collections=obj.users_collection,
-        scene=context.scene,
-    )
+    owns_progress = progress is None
+    if owns_progress:
+        progress = _ProgressReporter(context, prefix=obj.name if obj else "")
+        progress.begin("Starting conversion...")
+    try:
+        pos_w, scales, rots, f_dc, sh_rest, alpha_pts = _evaluate_single_mesh_splat_data(
+            obj=obj,
+            context=context,
+            sampling_mode=sampling_mode,
+            splat_count=splat_count,
+            splat_scale=splat_scale,
+            flatness=flatness,
+            opacity=opacity,
+            sh_degree=sh_degree,
+            sh_samples=sh_samples,
+            use_scene_lights=use_scene_lights,
+            use_world_env=use_world_env,
+            cast_shadows=cast_shadows,
+            exposure=exposure,
+            tonemap=tonemap,
+            material_mode=material_mode,
+            bake_resolution=bake_resolution,
+            auto_uv_unwrap=auto_uv_unwrap,
+            use_baked_normals=use_baked_normals,
+            bake_gi=bake_gi,
+            bake_gi_samples=bake_gi_samples,
+            progress=progress.sub(0.0, 0.94),
+        )
+        progress.update(0.95, "Building PointCloud data-block...")
+        origin = np.array(obj.matrix_world.translation, dtype=np.float32)
+        splat_obj = _create_splat_pointcloud_object(
+            name=f"{obj.name}_Splat",
+            pos_w=pos_w,
+            scales=scales,
+            rots=rots,
+            f_dc=f_dc,
+            sh_rest=sh_rest,
+            alpha=alpha_pts,
+            origin=origin,
+            collections=obj.users_collection,
+            scene=context.scene,
+        )
 
-    if hide_source:
-        obj.hide_set(True)
-        obj.hide_render = True
+        if hide_source:
+            obj.hide_set(True)
+            obj.hide_render = True
 
-    dt = time.perf_counter() - t0
-    print(f"[MeshToGaussianSplat] Converted '{obj.name}' -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
-    return splat_obj
+        progress.update(1.0, "Done!")
+        dt = time.perf_counter() - t0
+        print(f"[MeshToGaussianSplat] Converted '{obj.name}' -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
+        return splat_obj
+    finally:
+        if owns_progress:
+            progress.end()
 
 
 def convert_meshes_to_merged_splat(
@@ -1719,113 +1835,129 @@ def convert_meshes_to_merged_splat(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
     """Convert multiple MESH objects into one merged native 5.3 GAUSSIAN_SPLAT PointCloud."""
     t0 = time.perf_counter()
-    depsgraph = context.evaluated_depsgraph_get()
-    valid_objs = []
-    areas = []
-    for o in objs:
-        if o is None or o.type != 'MESH':
-            continue
-        area = _compute_mesh_world_area(o, depsgraph)
-        if area > 1e-12:
-            valid_objs.append(o)
-            areas.append(area)
+    owns_progress = progress is None
+    if owns_progress:
+        progress = _ProgressReporter(context)
+        progress.begin("Computing surface areas...")
+    try:
+        depsgraph = context.evaluated_depsgraph_get()
+        valid_objs = []
+        areas = []
+        for o in objs:
+            if o is None or o.type != 'MESH':
+                continue
+            area = _compute_mesh_world_area(o, depsgraph)
+            if area > 1e-12:
+                valid_objs.append(o)
+                areas.append(area)
 
-    if not valid_objs:
-        raise ValueError("No non-empty MESH objects to convert.")
+        if not valid_objs:
+            raise ValueError("No non-empty MESH objects to convert.")
 
-    if sampling_mode == 'SURFACE':
-        total_area = sum(areas)
-        raw_counts = [splat_count * (a / total_area) for a in areas]
-        counts = [int(math.floor(c)) for c in raw_counts]
-        if splat_count >= len(valid_objs):
-            for i in range(len(counts)):
-                if counts[i] == 0:
-                    counts[i] = 1
-        diff = splat_count - sum(counts)
-        order = sorted(range(len(valid_objs)), key=lambda i: areas[i], reverse=True)
-        idx_r = 0
-        while diff > 0:
-            counts[order[idx_r % len(order)]] += 1
-            diff -= 1
-            idx_r += 1
-        while diff < 0:
-            for i in reversed(order):
-                if counts[i] > 1:
-                    counts[i] -= 1
-                    diff += 1
-                    if diff == 0:
-                        break
-            else:
-                break
-    else:
-        counts = [splat_count] * len(valid_objs)
+        if sampling_mode == 'SURFACE':
+            total_area = sum(areas)
+            raw_counts = [splat_count * (a / total_area) for a in areas]
+            counts = [int(math.floor(c)) for c in raw_counts]
+            if splat_count >= len(valid_objs):
+                for i in range(len(counts)):
+                    if counts[i] == 0:
+                        counts[i] = 1
+            diff = splat_count - sum(counts)
+            order = sorted(range(len(valid_objs)), key=lambda i: areas[i], reverse=True)
+            idx_r = 0
+            while diff > 0:
+                counts[order[idx_r % len(order)]] += 1
+                diff -= 1
+                idx_r += 1
+            while diff < 0:
+                for i in reversed(order):
+                    if counts[i] > 1:
+                        counts[i] -= 1
+                        diff += 1
+                        if diff == 0:
+                            break
+                else:
+                    break
+        else:
+            counts = [splat_count] * len(valid_objs)
 
-    pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list = [], [], [], [], [], []
-    for o, cnt in zip(valid_objs, counts):
-        p, sc, r, dc, sh, al = _evaluate_single_mesh_splat_data(
-            obj=o,
-            context=context,
-            sampling_mode=sampling_mode,
-            splat_count=cnt,
-            splat_scale=splat_scale,
-            flatness=flatness,
-            opacity=opacity,
-            sh_degree=sh_degree,
-            sh_samples=sh_samples,
-            use_scene_lights=use_scene_lights,
-            use_world_env=use_world_env,
-            cast_shadows=cast_shadows,
-            exposure=exposure,
-            tonemap=tonemap,
-            material_mode=material_mode,
-            bake_resolution=bake_resolution,
-            auto_uv_unwrap=auto_uv_unwrap,
-            use_baked_normals=use_baked_normals,
-            bake_gi=bake_gi,
-            bake_gi_samples=bake_gi_samples,
+        n_objs = len(valid_objs)
+        pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list = [], [], [], [], [], []
+        for i_obj, (o, cnt) in enumerate(zip(valid_objs, counts)):
+            s_frac = 0.05 + 0.89 * (i_obj / float(n_objs))
+            e_frac = 0.05 + 0.89 * ((i_obj + 1) / float(n_objs))
+            obj_prog = progress.sub(s_frac, e_frac, prefix=f"[{i_obj + 1}/{n_objs}] {o.name}")
+            p, sc, r, dc, sh, al = _evaluate_single_mesh_splat_data(
+                obj=o,
+                context=context,
+                sampling_mode=sampling_mode,
+                splat_count=cnt,
+                splat_scale=splat_scale,
+                flatness=flatness,
+                opacity=opacity,
+                sh_degree=sh_degree,
+                sh_samples=sh_samples,
+                use_scene_lights=use_scene_lights,
+                use_world_env=use_world_env,
+                cast_shadows=cast_shadows,
+                exposure=exposure,
+                tonemap=tonemap,
+                material_mode=material_mode,
+                bake_resolution=bake_resolution,
+                auto_uv_unwrap=auto_uv_unwrap,
+                use_baked_normals=use_baked_normals,
+                bake_gi=bake_gi,
+                bake_gi_samples=bake_gi_samples,
+                progress=obj_prog,
+            )
+            pos_list.append(p)
+            scale_list.append(sc)
+            rot_list.append(r)
+            dc_list.append(dc)
+            sh_list.append(sh)
+            alpha_list.append(al)
+
+        progress.update(0.95, "Merging & building PointCloud data-block...")
+        pos_w = np.concatenate(pos_list, axis=0)
+        scales = np.concatenate(scale_list, axis=0)
+        rots = np.concatenate(rot_list, axis=0)
+        f_dc = np.concatenate(dc_list, axis=0)
+        sh_rest = np.concatenate(sh_list, axis=0)
+        alpha_pts = np.concatenate(alpha_list, axis=0)
+
+        origin = (0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))).astype(np.float32)
+        active = context.view_layer.objects.active
+        base_obj = active if (active in valid_objs) else valid_objs[0]
+
+        splat_obj = _create_splat_pointcloud_object(
+            name=f"{base_obj.name}_Merged_Splat",
+            pos_w=pos_w,
+            scales=scales,
+            rots=rots,
+            f_dc=f_dc,
+            sh_rest=sh_rest,
+            alpha=alpha_pts,
+            origin=origin,
+            collections=base_obj.users_collection,
+            scene=context.scene,
         )
-        pos_list.append(p)
-        scale_list.append(sc)
-        rot_list.append(r)
-        dc_list.append(dc)
-        sh_list.append(sh)
-        alpha_list.append(al)
 
-    pos_w = np.concatenate(pos_list, axis=0)
-    scales = np.concatenate(scale_list, axis=0)
-    rots = np.concatenate(rot_list, axis=0)
-    f_dc = np.concatenate(dc_list, axis=0)
-    sh_rest = np.concatenate(sh_list, axis=0)
-    alpha_pts = np.concatenate(alpha_list, axis=0)
+        if hide_source:
+            for o in valid_objs:
+                o.hide_set(True)
+                o.hide_render = True
 
-    origin = (0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))).astype(np.float32)
-    active = context.view_layer.objects.active
-    base_obj = active if (active in valid_objs) else valid_objs[0]
-
-    splat_obj = _create_splat_pointcloud_object(
-        name=f"{base_obj.name}_Merged_Splat",
-        pos_w=pos_w,
-        scales=scales,
-        rots=rots,
-        f_dc=f_dc,
-        sh_rest=sh_rest,
-        alpha=alpha_pts,
-        origin=origin,
-        collections=base_obj.users_collection,
-        scene=context.scene,
-    )
-
-    if hide_source:
-        for o in valid_objs:
-            o.hide_set(True)
-            o.hide_render = True
-
-    dt = time.perf_counter() - t0
-    print(f"[MeshToGaussianSplat] Merged {len(valid_objs)} meshes -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
-    return splat_obj
+        progress.update(1.0, "Done!")
+        dt = time.perf_counter() - t0
+        print(f"[MeshToGaussianSplat] Merged {len(valid_objs)} meshes -> '{splat_obj.name}' ({pos_w.shape[0]} splats, SH degree {sh_degree}) in {dt:.3f}s")
+        return splat_obj
+    finally:
+        if owns_progress:
+            progress.end()
 
 
 # ---------------------------------------------------------------------------
@@ -1984,59 +2116,68 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
             self.report({'ERROR'}, "Select at least one MESH object.")
             return {'CANCELLED'}
 
-        if self.merge_selected and len(meshes) > 1:
-            created = [
-                convert_meshes_to_merged_splat(
-                    objs=meshes,
-                    context=context,
-                    sampling_mode=self.sampling_mode,
-                    splat_count=self.splat_count,
-                    splat_scale=self.splat_scale,
-                    flatness=self.flatness,
-                    opacity=self.opacity,
-                    sh_degree=self.sh_degree,
-                    sh_samples=self.sh_samples,
-                    use_scene_lights=self.use_scene_lights,
-                    use_world_env=self.use_world_env,
-                    cast_shadows=self.cast_shadows,
-                    exposure=self.exposure,
-                    tonemap=self.tonemap,
-                    hide_source=self.hide_source,
-                    material_mode=self.material_mode,
-                    bake_resolution=self.bake_resolution,
-                    auto_uv_unwrap=self.auto_uv_unwrap,
-                    use_baked_normals=self.use_baked_normals,
-                    bake_gi=self.bake_gi,
-                    bake_gi_samples=self.bake_gi_samples,
-                )
-            ]
-        else:
-            created = []
-            for obj in meshes:
-                sp = convert_mesh_to_splat(
-                    obj=obj,
-                    context=context,
-                    sampling_mode=self.sampling_mode,
-                    splat_count=self.splat_count,
-                    splat_scale=self.splat_scale,
-                    flatness=self.flatness,
-                    opacity=self.opacity,
-                    sh_degree=self.sh_degree,
-                    sh_samples=self.sh_samples,
-                    use_scene_lights=self.use_scene_lights,
-                    use_world_env=self.use_world_env,
-                    cast_shadows=self.cast_shadows,
-                    exposure=self.exposure,
-                    tonemap=self.tonemap,
-                    hide_source=self.hide_source,
-                    material_mode=self.material_mode,
-                    bake_resolution=self.bake_resolution,
-                    auto_uv_unwrap=self.auto_uv_unwrap,
-                    use_baked_normals=self.use_baked_normals,
-                    bake_gi=self.bake_gi,
-                    bake_gi_samples=self.bake_gi_samples,
-                )
-                created.append(sp)
+        prog = _ProgressReporter(context)
+        prog.begin("Converting meshes to Gaussian Splats...")
+        try:
+            if self.merge_selected and len(meshes) > 1:
+                created = [
+                    convert_meshes_to_merged_splat(
+                        objs=meshes,
+                        context=context,
+                        sampling_mode=self.sampling_mode,
+                        splat_count=self.splat_count,
+                        splat_scale=self.splat_scale,
+                        flatness=self.flatness,
+                        opacity=self.opacity,
+                        sh_degree=self.sh_degree,
+                        sh_samples=self.sh_samples,
+                        use_scene_lights=self.use_scene_lights,
+                        use_world_env=self.use_world_env,
+                        cast_shadows=self.cast_shadows,
+                        exposure=self.exposure,
+                        tonemap=self.tonemap,
+                        hide_source=self.hide_source,
+                        material_mode=self.material_mode,
+                        bake_resolution=self.bake_resolution,
+                        auto_uv_unwrap=self.auto_uv_unwrap,
+                        use_baked_normals=self.use_baked_normals,
+                        bake_gi=self.bake_gi,
+                        bake_gi_samples=self.bake_gi_samples,
+                        progress=prog,
+                    )
+                ]
+            else:
+                created = []
+                n_m = len(meshes)
+                for i_m, obj in enumerate(meshes):
+                    obj_prog = prog.sub(i_m / float(n_m), (i_m + 1) / float(n_m), prefix=f"[{i_m + 1}/{n_m}] {obj.name}")
+                    sp = convert_mesh_to_splat(
+                        obj=obj,
+                        context=context,
+                        sampling_mode=self.sampling_mode,
+                        splat_count=self.splat_count,
+                        splat_scale=self.splat_scale,
+                        flatness=self.flatness,
+                        opacity=self.opacity,
+                        sh_degree=self.sh_degree,
+                        sh_samples=self.sh_samples,
+                        use_scene_lights=self.use_scene_lights,
+                        use_world_env=self.use_world_env,
+                        cast_shadows=self.cast_shadows,
+                        exposure=self.exposure,
+                        tonemap=self.tonemap,
+                        hide_source=self.hide_source,
+                        material_mode=self.material_mode,
+                        bake_resolution=self.bake_resolution,
+                        auto_uv_unwrap=self.auto_uv_unwrap,
+                        use_baked_normals=self.use_baked_normals,
+                        bake_gi=self.bake_gi,
+                        bake_gi_samples=self.bake_gi_samples,
+                        progress=obj_prog,
+                    )
+                    created.append(sp)
+        finally:
+            prog.end()
 
         bpy.ops.object.select_all(action='DESELECT')
         for sp in created:

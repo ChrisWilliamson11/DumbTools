@@ -493,6 +493,424 @@ def _extract_mesh_samples(
 # Material & Texture Sampling
 # ---------------------------------------------------------------------------
 
+def _extract_curves_samples(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    splat_scale: float,
+    curve_radius_scale: float = 1.0,
+    default_curve_radius: float = 0.005,
+) -> dict:
+    """Evaluate a Blender CURVES object (hair) into anisotropic segment splats."""
+    eval_obj = obj.evaluated_get(depsgraph)
+    cd = eval_obj.data
+    n_pts = len(cd.position_data)
+    n_curves = len(cd.curve_offset_data) - 1
+    if n_pts < 2 or n_curves < 1:
+        raise ValueError(f"Curves object '{obj.name}' has no segments.")
+
+    pos = np.empty(n_pts * 3, dtype=np.float32)
+    cd.position_data.foreach_get('vector', pos)
+    pos = pos.reshape(n_pts, 3)
+
+    mat_world = np.array(obj.matrix_world, dtype=np.float32)
+    pos_w_pts = pos @ mat_world[:3, :3].T + mat_world[:3, 3]
+    avg_ws = float(np.cbrt(max(abs(np.linalg.det(mat_world[:3, :3])), 1e-12)))
+
+    offsets = np.empty(n_curves + 1, dtype=np.int32)
+    cd.curve_offset_data.foreach_get('value', offsets)
+
+    # Point -> curve index lookup
+    curve_pts = np.empty(n_pts, dtype=np.int32)
+    for c_i in range(n_curves):
+        curve_pts[offsets[c_i]:offsets[c_i + 1]] = c_i
+
+    # Vectorized segment indices (i0, i1) excluding curve end points
+    is_end = np.zeros(n_pts, dtype=bool)
+    is_end[offsets[1:] - 1] = True
+    seg_i0 = np.nonzero(~is_end)[0]
+    seg_i1 = seg_i0 + 1
+
+    p0 = pos_w_pts[seg_i0]
+    p1 = pos_w_pts[seg_i1]
+    delta = p1 - p0
+    seg_len = np.linalg.norm(delta, axis=-1)
+    valid = seg_len > 1e-7
+    if not np.any(valid):
+        raise ValueError(f"Curves object '{obj.name}' has only zero-length segments.")
+
+    seg_i0 = seg_i0[valid]
+    seg_i1 = seg_i1[valid]
+    p0 = p0[valid]
+    p1 = p1[valid]
+    delta = delta[valid]
+    seg_len = seg_len[valid]
+
+    pos_w = 0.5 * (p0 + p1)
+    t_w = (delta / seg_len[:, None]).astype(np.float32)
+    seg_curve = curve_pts[seg_i0]
+
+    # Point radii
+    rad_attr = cd.attributes.get('radius')
+    if rad_attr is not None and rad_attr.domain == 'POINT' and len(rad_attr.data) == n_pts:
+        radii_pts = np.empty(n_pts, dtype=np.float32)
+        rad_attr.data.foreach_get('value', radii_pts)
+        r_seg = 0.5 * (radii_pts[seg_i0] + radii_pts[seg_i1]) * avg_ws * curve_radius_scale
+    else:
+        r_seg = np.full(pos_w.shape[0], default_curve_radius * avg_ws * curve_radius_scale, dtype=np.float32)
+    r_seg = np.maximum(r_seg, 1e-5).astype(np.float32)
+
+    sx = np.maximum(0.5 * seg_len * splat_scale, 1e-5).astype(np.float32)
+    scales = np.stack((sx, r_seg, r_seg), axis=-1).astype(np.float32)
+
+    # Orient local X axis along strand tangent T
+    n_frame, b_frame = duff_tangent_frames(t_w)
+    rots = mat3_to_quat_wxyz(t_w, n_frame, b_frame)
+
+    # Smooth outward radial normal orthogonalized against T (for PBR relighting)
+    center = 0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))
+    radial = pos_w - center[None, :]
+    radial -= np.sum(radial * t_w, axis=-1, keepdims=True) * t_w
+    rad_len = np.linalg.norm(radial, axis=-1, keepdims=True)
+    normals_w = np.where(rad_len > 1e-6, radial / np.maximum(rad_len, 1e-8), n_frame).astype(np.float32)
+
+    # Optional surface_uv_coordinate (CURVE domain)
+    sampled_uvs = None
+    uv_attr = cd.attributes.get('surface_uv_coordinate')
+    if uv_attr is not None and uv_attr.domain == 'CURVE' and len(uv_attr.data) == n_curves:
+        if uv_attr.data_type == 'FLOAT2':
+            uv_c = np.empty(n_curves * 2, dtype=np.float32)
+            uv_attr.data.foreach_get('vector', uv_c)
+            sampled_uvs = uv_c.reshape(n_curves, 2)[seg_curve]
+        elif uv_attr.data_type == 'FLOAT_VECTOR':
+            uv_c = np.empty(n_curves * 3, dtype=np.float32)
+            uv_attr.data.foreach_get('vector', uv_c)
+            sampled_uvs = uv_c.reshape(n_curves, 3)[seg_curve, :2]
+
+    # Optional color attribute (POINT or CURVE)
+    sampled_vcol = None
+    col_attr = getattr(cd.color_attributes, 'active_color', None) if hasattr(cd, 'color_attributes') else None
+    if col_attr is None and hasattr(cd, 'color_attributes') and len(cd.color_attributes) > 0:
+        col_attr = cd.color_attributes[0]
+    if col_attr is not None:
+        if col_attr.domain == 'POINT' and len(col_attr.data) == n_pts:
+            vc = np.empty(n_pts * 4, dtype=np.float32)
+            col_attr.data.foreach_get('color', vc)
+            vc = vc.reshape(n_pts, 4)
+            sampled_vcol = 0.5 * (vc[seg_i0] + vc[seg_i1])
+        elif col_attr.domain == 'CURVE' and len(col_attr.data) == n_curves:
+            vc = np.empty(n_curves * 4, dtype=np.float32)
+            col_attr.data.foreach_get('color', vc)
+            sampled_vcol = vc.reshape(n_curves, 4)[seg_curve]
+
+    return {
+        'pos_w': pos_w.astype(np.float32),
+        'normals_w': normals_w,
+        'tangents_w': t_w,
+        'scales': scales,
+        'rots': rots,
+        'uvs': None if sampled_uvs is None else sampled_uvs.astype(np.float32),
+        'vcol': None if sampled_vcol is None else sampled_vcol.astype(np.float32),
+        'mat_idx': np.zeros(pos_w.shape[0], dtype=np.int32),
+        'is_hair': True,
+    }
+
+
+def _extract_curves_materials(obj: bpy.types.Object, samples: dict) -> dict:
+    """Extract PBR/Hair material channels for a CURVES object (Principled Hair BSDF or fallback)."""
+    m = samples['pos_w'].shape[0]
+    slots = obj.material_slots
+    mat = slots[0].material if (len(slots) > 0 and slots[0].material is not None) else None
+    hair_node = None
+    if mat is not None and mat.node_tree is not None:
+        for n in mat.node_tree.nodes:
+            if n.type == 'OUTPUT_MATERIAL' and n.is_active_output:
+                surf = n.inputs.get('Surface')
+                if surf and surf.is_linked and surf.links[0].from_node.type == 'BSDF_HAIR_PRINCIPLED':
+                    hair_node = surf.links[0].from_node
+                    break
+        if hair_node is None:
+            for n in mat.node_tree.nodes:
+                if n.type == 'BSDF_HAIR_PRINCIPLED':
+                    hair_node = n
+                    break
+
+    if hair_node is None:
+        return _extract_materials(obj, samples)
+
+    img_cache = {}
+    uvs = samples['uvs']
+    vcol = samples['vcol']
+    param = getattr(hair_node, 'parametrization', 'COLOR')
+
+    if param == 'MELANIN':
+        mel = _eval_socket(hair_node.inputs.get('Melanin'), uvs, vcol, m, img_cache, False, 0.8)
+        red = _eval_socket(hair_node.inputs.get('Melanin Redness'), uvs, vcol, m, img_cache, False, 1.0)
+        tint = _eval_socket(hair_node.inputs.get('Tint'), uvs, vcol, m, img_cache, True)[:, :3]
+        mel_eff = -np.log(np.maximum(1.0 - np.clip(mel, 0.0, 0.9999), 1e-4))
+        eu = mel_eff * (1.0 - np.clip(red, 0.0, 1.0))
+        ph = mel_eff * np.clip(red, 0.0, 1.0)
+        sigma = (
+            eu[:, None] * np.array([0.506, 0.841, 1.653], dtype=np.float32)
+            + ph[:, None] * np.array([0.343, 0.733, 1.924], dtype=np.float32)
+        )
+        base_color = np.clip(np.exp(-sigma * 2.0) * np.maximum(tint, 0.0), 0.0, 1.0).astype(np.float32)
+    elif param == 'ABSORPTION':
+        abs_c = _eval_socket(hair_node.inputs.get('Absorption Coefficient'), uvs, vcol, m, img_cache, True)[:, :3]
+        base_color = np.clip(np.exp(-np.maximum(abs_c, 0.0) * 2.0), 0.0, 1.0).astype(np.float32)
+    else:
+        base_color = np.clip(
+            _eval_socket(hair_node.inputs.get('Color'), uvs, vcol, m, img_cache, True)[:, :3], 0.0, 1.0
+        ).astype(np.float32)
+
+    rough = np.clip(_eval_socket(hair_node.inputs.get('Roughness'), uvs, vcol, m, img_cache, False, 0.3), 0.04, 1.0)
+    coat = np.clip(_eval_socket(hair_node.inputs.get('Coat'), uvs, vcol, m, img_cache, False, 0.0), 0.0, 1.0)
+    ior = _eval_socket(hair_node.inputs.get('IOR'), uvs, vcol, m, img_cache, False, 1.55)
+    f0_scalar = np.clip(((ior - 1.0) / np.maximum(ior + 1.0, 1e-4)) ** 2, 0.0, 0.25)
+
+    return {
+        'base_color': base_color,
+        'metallic': np.zeros(m, dtype=np.float32),
+        'roughness': rough.astype(np.float32),
+        'f0': np.broadcast_to(f0_scalar[:, None], (m, 3)).copy().astype(np.float32),
+        'coat_weight': coat.astype(np.float32),
+        'coat_roughness': np.full(m, 0.05, dtype=np.float32),
+        'emission': np.zeros((m, 3), dtype=np.float32),
+        'alpha': np.ones(m, dtype=np.float32),
+    }
+
+
+def _blackbody_rgb(temp_k: np.ndarray) -> np.ndarray:
+    """Convert temperature in Kelvin (1000..12000) to approximate linear RGB."""
+    t = np.clip(temp_k, 1000.0, 40000.0) / 100.0
+    r = np.where(t <= 66.0, 255.0, 329.698727446 * np.power(np.maximum(t - 60.0, 1e-3), -0.1332047592))
+    g = np.where(
+        t <= 66.0,
+        99.4708025861 * np.log(np.maximum(t, 1e-3)) - 161.1195681661,
+        288.1221695283 * np.power(np.maximum(t - 60.0, 1e-3), -0.0755148492),
+    )
+    b = np.where(
+        t >= 66.0,
+        255.0,
+        np.where(t <= 19.0, 0.0, 138.5177312231 * np.log(np.maximum(t - 10.0, 1e-3)) - 305.0447927307),
+    )
+    srgb = np.clip(np.stack((r, g, b), axis=-1) / 255.0, 0.0, 1.0)
+    return srgb_to_linear(srgb).astype(np.float32)
+
+
+def _find_volume_shader(mat: bpy.types.Material):
+    """Find Principled Volume node connected to Material Output Volume socket."""
+    if mat is None or mat.node_tree is None:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == 'OUTPUT_MATERIAL' and n.is_active_output:
+            vol = n.inputs.get('Volume')
+            if vol and vol.is_linked and vol.links[0].from_node.type == 'VOLUME_PRINCIPLED':
+                return vol.links[0].from_node
+    for n in mat.node_tree.nodes:
+        if n.type == 'VOLUME_PRINCIPLED':
+            return n
+    return None
+
+
+def _extract_volume_samples(
+    obj: bpy.types.Object,
+    context: bpy.types.Context,
+    splat_count: int,
+    splat_scale: float,
+    volume_density_threshold: float = 0.01,
+) -> dict:
+    """Sample a Blender VOLUME object using Geometry Nodes DistributePointsInVolume + SampleGrid."""
+    # World-space bounding box volume
+    mw = np.array(obj.matrix_world, dtype=np.float32)
+    bb_local = np.array([list(c) for c in obj.bound_box], dtype=np.float32)
+    bb_world = bb_local @ mw[:3, :3].T + mw[:3, 3]
+    extents = np.maximum(bb_world.max(axis=0) - bb_world.min(axis=0), 1e-4)
+    bbox_vol = float(extents[0] * extents[1] * extents[2])
+
+    # Read grid names from Principled Volume if present
+    dens_grid_name = 'density'
+    temp_grid_name = 'temperature'
+    if len(obj.material_slots) > 0 and obj.material_slots[0].material is not None:
+        pv = _find_volume_shader(obj.material_slots[0].material)
+        if pv is not None:
+            da = pv.inputs.get('Density Attribute')
+            ta = pv.inputs.get('Temperature Attribute')
+            if da and getattr(da, 'default_value', ''):
+                dens_grid_name = da.default_value
+            if ta and getattr(ta, 'default_value', ''):
+                temp_grid_name = ta.default_value
+
+    target_n = max(1, int(splat_count))
+    # Oversample slightly so sparse volumes still yield enough points, then cap to target_n
+    gn_density = min(max((target_n * 2.0) / max(bbox_vol, 1e-4), 1.0), 500000.0)
+
+    pc_data = None
+    pc_obj = None
+    ng = None
+    try:
+        pc_data = bpy.data.pointclouds.new("__MGS_VolProbe__")
+        pc_obj = bpy.data.objects.new("__MGS_VolProbe__", pc_data)
+        context.scene.collection.objects.link(pc_obj)
+
+        mod = pc_obj.modifiers.new("__MGS_VolProbeMod__", 'NODES')
+        ng = bpy.data.node_groups.new("__MGS_VolProbeGN__", 'GeometryNodeTree')
+        mod.node_group = ng
+        ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+        gout = ng.nodes.new('NodeGroupOutput')
+        oinfo = ng.nodes.new('GeometryNodeObjectInfo')
+        oinfo.inputs['Object'].default_value = obj
+        oinfo.transform_space = 'RELATIVE'  # pc_obj is at world origin -> world-space coords
+
+        dpv = ng.nodes.new('GeometryNodeDistributePointsInVolume')
+        dpv.inputs['Mode'].default_value = 'Random'
+        dpv.inputs['Density'].default_value = gn_density
+        dpv.inputs['Threshold'].default_value = float(volume_density_threshold)
+        dpv.inputs['Seed'].default_value = 42
+
+        get_d = ng.nodes.new('GeometryNodeGetNamedGrid')
+        get_d.inputs['Name'].default_value = dens_grid_name
+        samp_d = ng.nodes.new('GeometryNodeSampleGrid')
+        store_d = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        store_d.data_type = 'FLOAT'
+        store_d.domain = 'POINT'
+        store_d.inputs['Name'].default_value = '__mgs_dens'
+
+        get_t = ng.nodes.new('GeometryNodeGetNamedGrid')
+        get_t.inputs['Name'].default_value = temp_grid_name
+        samp_t = ng.nodes.new('GeometryNodeSampleGrid')
+        store_t = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        store_t.data_type = 'FLOAT'
+        store_t.domain = 'POINT'
+        store_t.inputs['Name'].default_value = '__mgs_temp'
+
+        ng.links.new(oinfo.outputs['Geometry'], dpv.inputs['Volume'])
+        ng.links.new(oinfo.outputs['Geometry'], get_d.inputs['Volume'])
+        ng.links.new(get_d.outputs['Grid'], samp_d.inputs['Grid'])
+        ng.links.new(dpv.outputs['Points'], store_d.inputs['Geometry'])
+        ng.links.new(samp_d.outputs['Value'], store_d.inputs['Value'])
+
+        ng.links.new(oinfo.outputs['Geometry'], get_t.inputs['Volume'])
+        ng.links.new(get_t.outputs['Grid'], samp_t.inputs['Grid'])
+        ng.links.new(store_d.outputs['Geometry'], store_t.inputs['Geometry'])
+        ng.links.new(samp_t.outputs['Value'], store_t.inputs['Value'])
+        ng.links.new(store_t.outputs['Geometry'], gout.inputs['Geometry'])
+
+        deps = context.evaluated_depsgraph_get()
+        ev = pc_obj.evaluated_get(deps)
+        if not hasattr(ev.data, 'points') or len(ev.data.points) == 0:
+            raise ValueError(f"Volume '{obj.name}' produced 0 sample points (check density threshold or grid).")
+
+        n_raw = len(ev.data.points)
+        pos_w = np.empty(n_raw * 3, dtype=np.float32)
+        ev.data.points.foreach_get('co', pos_w)
+        pos_w = pos_w.reshape(n_raw, 3)
+
+        d_attr = ev.data.attributes.get('__mgs_dens')
+        if d_attr is not None and len(d_attr.data) == n_raw:
+            dens = np.empty(n_raw, dtype=np.float32)
+            d_attr.data.foreach_get('value', dens)
+        else:
+            dens = np.ones(n_raw, dtype=np.float32)
+
+        t_attr = ev.data.attributes.get('__mgs_temp')
+        if t_attr is not None and len(t_attr.data) == n_raw:
+            temp = np.empty(n_raw, dtype=np.float32)
+            t_attr.data.foreach_get('value', temp)
+        else:
+            temp = np.zeros(n_raw, dtype=np.float32)
+
+        if n_raw > target_n:
+            rng = np.random.default_rng(42)
+            sel = rng.choice(n_raw, size=target_n, replace=False)
+            pos_w = pos_w[sel]
+            dens = dens[sel]
+            temp = temp[sel]
+
+        m = pos_w.shape[0]
+        r = max(splat_scale * ((bbox_vol / max(float(m), 1.0)) ** (1.0 / 3.0)) * 0.75, 1e-4)
+        scales = np.full((m, 3), r, dtype=np.float32)
+        rots = np.zeros((m, 4), dtype=np.float32)
+        rots[:, 0] = 1.0
+
+        center = 0.5 * (pos_w.min(axis=0) + pos_w.max(axis=0))
+        radial = pos_w - center[None, :]
+        rlen = np.linalg.norm(radial, axis=-1, keepdims=True)
+        normals_w = np.where(rlen > 1e-6, radial / np.maximum(rlen, 1e-8), np.array([0.0, 0.0, 1.0], dtype=np.float32))
+
+        return {
+            'pos_w': pos_w.astype(np.float32),
+            'normals_w': normals_w.astype(np.float32),
+            'scales': scales,
+            'rots': rots,
+            'uvs': None,
+            'vcol': None,
+            'mat_idx': np.zeros(m, dtype=np.int32),
+            'vol_density': np.maximum(dens, 0.0).astype(np.float32),
+            'vol_temp': np.maximum(temp, 0.0).astype(np.float32),
+            'is_volume': True,
+        }
+    finally:
+        if pc_obj is not None:
+            bpy.data.objects.remove(pc_obj, do_unlink=True)
+        if pc_data is not None:
+            bpy.data.pointclouds.remove(pc_data)
+        if ng is not None:
+            bpy.data.node_groups.remove(ng)
+
+
+def _extract_volume_materials(obj: bpy.types.Object, samples: dict) -> dict:
+    """Extract Principled Volume scattering, emission, blackbody, and density-based alpha."""
+    m = samples['pos_w'].shape[0]
+    dens = samples['vol_density']
+    temp = samples['vol_temp']
+
+    base_color = np.full((m, 3), 0.75, dtype=np.float32)
+    dens_mult = 1.0
+    anisotropy = 0.0
+    emission = np.zeros((m, 3), dtype=np.float32)
+
+    mat = obj.material_slots[0].material if (len(obj.material_slots) > 0 and obj.material_slots[0].material is not None) else None
+    pv = _find_volume_shader(mat)
+    if pv is not None:
+        c_in = pv.inputs.get('Color')
+        if c_in is not None:
+            c = c_in.default_value
+            base_color[:] = np.array([c[0], c[1], c[2]], dtype=np.float32)
+        d_in = pv.inputs.get('Density')
+        if d_in is not None:
+            dens_mult = max(float(d_in.default_value), 0.0)
+        a_in = pv.inputs.get('Anisotropy')
+        if a_in is not None:
+            anisotropy = float(np.clip(a_in.default_value, -0.95, 0.95))
+        e_str = float(pv.inputs['Emission Strength'].default_value) if 'Emission Strength' in pv.inputs else 0.0
+        if e_str > 0.0 and 'Emission Color' in pv.inputs:
+            ec = pv.inputs['Emission Color'].default_value
+            emission += np.array([ec[0], ec[1], ec[2]], dtype=np.float32)[None, :] * e_str
+        bb_int = float(pv.inputs['Blackbody Intensity'].default_value) if 'Blackbody Intensity' in pv.inputs else 0.0
+        if bb_int > 0.0:
+            base_t = float(pv.inputs['Temperature'].default_value) if 'Temperature' in pv.inputs else 1000.0
+            bb_t = pv.inputs['Blackbody Tint'].default_value if 'Blackbody Tint' in pv.inputs else (1.0, 1.0, 1.0, 1.0)
+            tint = np.array([bb_t[0], bb_t[1], bb_t[2]], dtype=np.float32)
+            t_eff = np.where(temp > 1.0, temp * (base_t / 1000.0), base_t)
+            active_bb = (temp > 1.0) if np.any(temp > 1.0) else np.ones(m, dtype=bool)
+            bb_rgb = _blackbody_rgb(t_eff) * tint[None, :] * bb_int
+            emission += np.where(active_bb[:, None], bb_rgb, 0.0)
+
+    alpha = np.clip(1.0 - np.exp(-dens * dens_mult * 0.35), 0.02, 1.0).astype(np.float32)
+    return {
+        'base_color': np.maximum(base_color, 0.0).astype(np.float32),
+        'metallic': np.zeros(m, dtype=np.float32),
+        'roughness': np.full(m, 0.85, dtype=np.float32),
+        'f0': np.zeros((m, 3), dtype=np.float32),
+        'coat_weight': np.zeros(m, dtype=np.float32),
+        'coat_roughness': np.full(m, 0.5, dtype=np.float32),
+        'emission': np.maximum(emission, 0.0).astype(np.float32),
+        'alpha': alpha,
+        'anisotropy': anisotropy,
+    }
+
+
 def _get_image_array(img: bpy.types.Image, cache: dict) -> np.ndarray | None:
     """Return cached (H, W, 4) float32 image pixel array."""
     if img is None:
@@ -1401,6 +1819,10 @@ def _compute_sh_coefficients(
 
     kd_override = mats.get('kd_override')
     baked_diffuse_lit = mats.get('baked_diffuse_lit')
+    is_hair = bool(samples.get('is_hair', False))
+    is_volume = bool(samples.get('is_volume', False))
+    tangents_w = samples.get('tangents_w') if is_hair else None
+    vol_g = float(mats.get('anisotropy', 0.0)) if is_volume else 0.0
 
     # Pre-evaluate diffuse irradiance at each splat normal
     if baked_diffuse_lit is None:
@@ -1425,6 +1847,7 @@ def _compute_sh_coefficients(
 
         p_c = pos_w[start:end]
         n_c = normals_w[start:end]
+        t_c = tangents_w[start:end] if is_hair else None
         bc_c = base_color[start:end]
         met_c = metallic[start:end]
         r_c = eff_rough[start:end]
@@ -1467,12 +1890,19 @@ def _compute_sh_coefficients(
                     atten *= cos_area
                 rad = lt['color']
 
-            n_dot_l = np.maximum(np.sum(n_c * l_dir, axis=-1), 0.0)
+            if is_volume:
+                n_dot_l = np.ones(c, dtype=np.float32)
+            elif is_hair:
+                t_dot_l = np.sum(t_c * l_dir, axis=-1)
+                n_dot_l = np.sqrt(np.maximum(1.0 - t_dot_l * t_dot_l, 0.0))
+            else:
+                n_dot_l = np.maximum(np.sum(n_c * l_dir, axis=-1), 0.0)
             vis = np.ones(c, dtype=np.float32)
             if cast_shadows:
                 active_idx = np.nonzero((n_dot_l > 1e-4) & (atten > 1e-5))[0]
                 for i_pt in active_idx:
-                    orig = Vector(p_c[i_pt] + n_c[i_pt] * 1e-3)
+                    off_dir = l_dir[i_pt] if (is_hair or is_volume) else n_c[i_pt]
+                    orig = Vector(p_c[i_pt] + off_dir * 1e-3)
                     ldir_v = Vector(l_dir[i_pt])
                     max_d = float(l_dist[i_pt]) - 2e-3
                     if max_d > 1e-4:
@@ -1481,73 +1911,116 @@ def _compute_sh_coefficients(
                             vis[i_pt] = 0.0
 
             l_radiance = rad[None, :] * (atten * n_dot_l * vis)[:, None]
-            if baked_diffuse_lit is None:
+            if baked_diffuse_lit is None and not is_volume:
                 diffuse_total += (kd / math.pi) * l_radiance * math.pi
             light_evals.append((l_dir, l_radiance, n_dot_l))
 
         if sh_degree == 0:
+            if is_volume:
+                for _, l_radiance, _ in light_evals:
+                    diffuse_total += kd * l_radiance
             lin = diffuse_total * exposure
             srgb = linear_to_srgb(tonemap_linear(lin, tonemap_mode))
             f_dc[start:end] = (srgb - 0.5) / C0
             continue
 
-        # Evaluate view-dependent radiance over K Fibonacci directions: (c, K, 3)
         k_cnt = v_dirs.shape[0]
-        # Mirror back-facing view directions across the tangent plane to avoid Gibbs ringing
-        n_dot_v_raw = np.einsum('mc,kc->mk', n_c, v_dirs)  # (c, K)
-        v_eff = v_dirs[None, :, :] - 2.0 * np.minimum(0.0, n_dot_v_raw)[:, :, None] * n_c[:, None, :]
-        v_eff /= np.maximum(np.linalg.norm(v_eff, axis=-1, keepdims=True), 1e-8)
-        n_dot_v = np.maximum(np.abs(n_dot_v_raw), 1e-4)  # (c, K)
+        if is_volume:
+            # Henyey-Greenstein volume phase scattering over view directions
+            spec_total = np.zeros((c, k_cnt, 3), dtype=np.float32)
+            g2 = vol_g * vol_g
+            for l_dir, l_radiance, _ in light_evals:
+                if abs(vol_g) < 1e-4:
+                    phase_4pi = np.ones((c, k_cnt), dtype=np.float32)
+                else:
+                    cos_th = np.einsum('kc,mc->mk', dirs, l_dir)
+                    denom_hg = np.maximum(1.0 + g2 - 2.0 * vol_g * cos_th, 1e-4)
+                    phase_4pi = (1.0 - g2) / np.power(denom_hg, 1.5)
+                spec_total += (kd[:, None, :] * l_radiance[:, None, :]) * phase_4pi[:, :, None]
+        elif is_hair:
+            # Kajiya-Kay cylindrical hair shading
+            v_dot_t = np.einsum('mc,kc->mk', t_c, v_dirs)
+            n_cyl = v_dirs[None, :, :] - v_dot_t[:, :, None] * t_c[:, None, :]
+            n_cyl_len = np.linalg.norm(n_cyl, axis=-1, keepdims=True)
+            n_cyl = np.where(n_cyl_len > 1e-6, n_cyl / np.maximum(n_cyl_len, 1e-8), n_c[:, None, :])
+            n_dot_v_cyl = np.maximum(np.sum(n_cyl * v_dirs[None, :, :], axis=-1), 1e-4)
+            r_vec = 2.0 * n_dot_v_cyl[:, :, None] * n_cyl - v_dirs[None, :, :]
+            if env.is_hdri:
+                r_broad = np.broadcast_to(r_c[:, None], (c, k_cnt))
+                env_spec = env.sample(r_vec, r_broad)
+            else:
+                env_spec = np.broadcast_to(env.solid_color, (c, k_cnt, 3)).copy()
+            fresnel_v = f0_c[:, None, :] + (1.0 - f0_c[:, None, :]) * np.power(1.0 - n_dot_v_cyl, 5.0)[:, :, None]
+            spec_total = env_spec * fresnel_v * (1.0 - 0.5 * r_c)[:, None, None]
 
-        # Specular environment reflection
-        r_vec = 2.0 * n_dot_v[:, :, None] * n_c[:, None, :] - v_eff  # (c, K, 3)
-        if env.is_hdri:
-            r_broad = np.broadcast_to(r_c[:, None], (c, k_cnt))
-            env_spec = env.sample(r_vec, r_broad)
+            spec_exp = np.clip(2.0 / np.maximum(r_c * r_c, 1e-4) - 2.0, 4.0, 64.0)[:, None]
+            norm_kk = (spec_exp + 2.0) / (2.0 * math.pi)
+            for l_dir, l_radiance, n_dot_l in light_evals:
+                if not np.any(n_dot_l > 1e-4):
+                    continue
+                h_vec = v_dirs[None, :, :] + l_dir[:, None, :]
+                h_vec /= np.maximum(np.linalg.norm(h_vec, axis=-1, keepdims=True), 1e-8)
+                t_dot_h = np.einsum('mc,mkc->mk', t_c, h_vec)
+                sin_th = np.sqrt(np.maximum(1.0 - t_dot_h * t_dot_h, 0.0))
+                kk_lobe = (norm_kk * np.power(sin_th, spec_exp))[:, :, None] * f0_c[:, None, :]
+                spec_total += kk_lobe * l_radiance[:, None, :]
         else:
-            env_spec = np.broadcast_to(env.solid_color, (c, k_cnt, 3)).copy()
+            # Evaluate view-dependent radiance over K Fibonacci directions: (c, K, 3)
+            # Mirror back-facing view directions across the tangent plane to avoid Gibbs ringing
+            n_dot_v_raw = np.einsum('mc,kc->mk', n_c, v_dirs)  # (c, K)
+            v_eff = v_dirs[None, :, :] - 2.0 * np.minimum(0.0, n_dot_v_raw)[:, :, None] * n_c[:, None, :]
+            v_eff /= np.maximum(np.linalg.norm(v_eff, axis=-1, keepdims=True), 1e-8)
+            n_dot_v = np.maximum(np.abs(n_dot_v_raw), 1e-4)  # (c, K)
 
-        # Fresnel Schlick at viewing angle for IBL approximation
-        fresnel_v = f0_c[:, None, :] + (1.0 - f0_c[:, None, :]) * np.power(1.0 - n_dot_v, 5.0)[:, :, None]
-        spec_total = env_spec * fresnel_v * (1.0 - 0.5 * r_c)[:, None, None]
+            # Specular environment reflection
+            r_vec = 2.0 * n_dot_v[:, :, None] * n_c[:, None, :] - v_eff  # (c, K, 3)
+            if env.is_hdri:
+                r_broad = np.broadcast_to(r_c[:, None], (c, k_cnt))
+                env_spec = env.sample(r_vec, r_broad)
+            else:
+                env_spec = np.broadcast_to(env.solid_color, (c, k_cnt, 3)).copy()
 
-        # Direct specular GGX + optional Clearcoat
-        alpha_ggx = (r_c * r_c)[:, None]
-        alpha2 = alpha_ggx * alpha_ggx
-        k_smith = ((r_c + 1.0) ** 2 / 8.0)[:, None]
-        g_v = _smith_g_schlick(n_dot_v, k_smith)
+            # Fresnel Schlick at viewing angle for IBL approximation
+            fresnel_v = f0_c[:, None, :] + (1.0 - f0_c[:, None, :]) * np.power(1.0 - n_dot_v, 5.0)[:, :, None]
+            spec_total = env_spec * fresnel_v * (1.0 - 0.5 * r_c)[:, None, None]
 
-        has_coat = np.any(cw_c > 1e-4)
-        if has_coat:
-            alpha_coat = (cr_c * cr_c)[:, None]
-            alpha2_coat = alpha_coat * alpha_coat
-            k_coat = ((cr_c + 1.0) ** 2 / 8.0)[:, None]
-            g_v_coat = _smith_g_schlick(n_dot_v, k_coat)
-            f0_coat = 0.04
-            f_coat_v = f0_coat + (1.0 - f0_coat) * np.power(1.0 - n_dot_v, 5.0)
-            spec_total += env_spec * (cw_c[:, None] * f_coat_v)[:, :, None] * (1.0 - 0.5 * cr_c)[:, None, None]
+            # Direct specular GGX + optional Clearcoat
+            alpha_ggx = (r_c * r_c)[:, None]
+            alpha2 = alpha_ggx * alpha_ggx
+            k_smith = ((r_c + 1.0) ** 2 / 8.0)[:, None]
+            g_v = _smith_g_schlick(n_dot_v, k_smith)
 
-        for l_dir, l_radiance, n_dot_l in light_evals:
-            if not np.any(n_dot_l > 1e-4):
-                continue
-            h_vec = v_eff + l_dir[:, None, :]
-            h_vec /= np.maximum(np.linalg.norm(h_vec, axis=-1, keepdims=True), 1e-8)
-            n_dot_h = np.maximum(np.einsum('mc,mkc->mk', n_c, h_vec), 0.0)
-            v_dot_h = np.maximum(np.sum(v_eff * h_vec, axis=-1), 0.0)
-
-            ndf = _ggx_ndf(n_dot_h, alpha2)
-            g_l = _smith_g_schlick(np.maximum(n_dot_l[:, None], 1e-4), k_smith)
-            f_l = f0_c[:, None, :] + (1.0 - f0_c[:, None, :]) * np.power(1.0 - v_dot_h, 5.0)[:, :, None]
-            denom = np.maximum(4.0 * n_dot_v * np.maximum(n_dot_l[:, None], 1e-4), 1e-4)
-            spec_brdf = (ndf * g_l * g_v)[:, :, None] * f_l / denom[:, :, None]
-            spec_total += spec_brdf * l_radiance[:, None, :]
-
+            has_coat = np.any(cw_c > 1e-4)
             if has_coat:
-                ndf_c = _ggx_ndf(n_dot_h, alpha2_coat)
-                g_l_c = _smith_g_schlick(np.maximum(n_dot_l[:, None], 1e-4), k_coat)
-                f_l_c = f0_coat + (1.0 - f0_coat) * np.power(1.0 - v_dot_h, 5.0)
-                coat_brdf = cw_c[:, None] * (ndf_c * g_l_c * g_v_coat * f_l_c) / denom
-                spec_total += coat_brdf[:, :, None] * l_radiance[:, None, :]
+                alpha_coat = (cr_c * cr_c)[:, None]
+                alpha2_coat = alpha_coat * alpha_coat
+                k_coat = ((cr_c + 1.0) ** 2 / 8.0)[:, None]
+                g_v_coat = _smith_g_schlick(n_dot_v, k_coat)
+                f0_coat = 0.04
+                f_coat_v = f0_coat + (1.0 - f0_coat) * np.power(1.0 - n_dot_v, 5.0)
+                spec_total += env_spec * (cw_c[:, None] * f_coat_v)[:, :, None] * (1.0 - 0.5 * cr_c)[:, None, None]
+
+            for l_dir, l_radiance, n_dot_l in light_evals:
+                if not np.any(n_dot_l > 1e-4):
+                    continue
+                h_vec = v_eff + l_dir[:, None, :]
+                h_vec /= np.maximum(np.linalg.norm(h_vec, axis=-1, keepdims=True), 1e-8)
+                n_dot_h = np.maximum(np.einsum('mc,mkc->mk', n_c, h_vec), 0.0)
+                v_dot_h = np.maximum(np.sum(v_eff * h_vec, axis=-1), 0.0)
+
+                ndf = _ggx_ndf(n_dot_h, alpha2)
+                g_l = _smith_g_schlick(np.maximum(n_dot_l[:, None], 1e-4), k_smith)
+                f_l = f0_c[:, None, :] + (1.0 - f0_c[:, None, :]) * np.power(1.0 - v_dot_h, 5.0)[:, :, None]
+                denom = np.maximum(4.0 * n_dot_v * np.maximum(n_dot_l[:, None], 1e-4), 1e-4)
+                spec_brdf = (ndf * g_l * g_v)[:, :, None] * f_l / denom[:, :, None]
+                spec_total += spec_brdf * l_radiance[:, None, :]
+
+                if has_coat:
+                    ndf_c = _ggx_ndf(n_dot_h, alpha2_coat)
+                    g_l_c = _smith_g_schlick(np.maximum(n_dot_l[:, None], 1e-4), k_coat)
+                    f_l_c = f0_coat + (1.0 - f0_coat) * np.power(1.0 - v_dot_h, 5.0)
+                    coat_brdf = cw_c[:, None] * (ndf_c * g_l_c * g_v_coat * f_l_c) / denom
+                    spec_total += coat_brdf[:, :, None] * l_radiance[:, None, :]
 
         total_lin = (diffuse_total[:, None, :] + spec_total) * exposure
         total_srgb = linear_to_srgb(tonemap_linear(total_lin, tonemap_mode))
@@ -1613,16 +2086,43 @@ def _evaluate_single_mesh_splat_data(
     use_baked_normals: bool = True,
     bake_gi: bool = False,
     bake_gi_samples: int = 8,
+    curve_radius_scale: float = 1.0,
+    default_curve_radius: float = 0.005,
+    volume_density_threshold: float = 0.01,
     progress: _ProgressReporter | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate one MESH object and return (pos_w, scales, rots, f_dc, sh_rest, alpha)."""
-    if obj is None or obj.type != 'MESH':
-        raise ValueError("Source object must be a MESH.")
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Evaluate one MESH, CURVES, or VOLUME object and return splat arrays and PBR data."""
+    if obj is None or obj.type not in ('MESH', 'CURVES', 'VOLUME'):
+        raise ValueError("Source object must be a MESH, CURVES, or VOLUME.")
 
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
 
-    if material_mode == 'FULL_BAKE':
+    if obj.type == 'VOLUME':
+        if progress:
+            progress.update(0.02, "Sampling volume grid & reading Principled Volume...")
+        samples = _extract_volume_samples(
+            obj=obj,
+            context=context,
+            splat_count=splat_count,
+            splat_scale=splat_scale,
+            volume_density_threshold=volume_density_threshold,
+        )
+        mats = _extract_volume_materials(obj, samples)
+        sh_prog = progress.sub(0.15, 1.0) if progress else None
+    elif obj.type == 'CURVES':
+        if progress:
+            progress.update(0.02, "Sampling hair curves & reading materials...")
+        samples = _extract_curves_samples(
+            obj=obj,
+            depsgraph=depsgraph,
+            splat_scale=splat_scale,
+            curve_radius_scale=curve_radius_scale,
+            default_curve_radius=default_curve_radius,
+        )
+        mats = _extract_curves_materials(obj, samples)
+        sh_prog = progress.sub(0.12, 1.0) if progress else None
+    elif material_mode == 'FULL_BAKE':
         bake_prog = progress.sub(0.0, 0.65) if progress else None
         samples, mats = _bake_full_materials(
             obj=obj,
@@ -1840,9 +2340,12 @@ def convert_mesh_to_splat(
     bake_gi_samples: int = 8,
     store_pbr_attributes: bool = False,
     create_pbr_material: bool = False,
+    curve_radius_scale: float = 1.0,
+    default_curve_radius: float = 0.005,
+    volume_density_threshold: float = 0.01,
     progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
-    """Convert a Blender MESH object into a native 5.3 GAUSSIAN_SPLAT PointCloud object."""
+    """Convert a Blender MESH, CURVES, or VOLUME object into a native 5.3 GAUSSIAN_SPLAT PointCloud."""
     t0 = time.perf_counter()
     owns_progress = progress is None
     if owns_progress:
@@ -1870,6 +2373,9 @@ def convert_mesh_to_splat(
             use_baked_normals=use_baked_normals,
             bake_gi=bake_gi,
             bake_gi_samples=bake_gi_samples,
+            curve_radius_scale=curve_radius_scale,
+            default_curve_radius=default_curve_radius,
+            volume_density_threshold=volume_density_threshold,
             progress=progress.sub(0.0, 0.94),
         )
         progress.update(0.95, "Building PointCloud data-block...")
@@ -1927,9 +2433,12 @@ def convert_meshes_to_merged_splat(
     bake_gi_samples: int = 8,
     store_pbr_attributes: bool = False,
     create_pbr_material: bool = False,
+    curve_radius_scale: float = 1.0,
+    default_curve_radius: float = 0.005,
+    volume_density_threshold: float = 0.01,
     progress: _ProgressReporter | None = None,
 ) -> bpy.types.Object:
-    """Convert multiple MESH objects into one merged native 5.3 GAUSSIAN_SPLAT PointCloud."""
+    """Convert multiple MESH / CURVES / VOLUME objects into one merged native 5.3 GAUSSIAN_SPLAT PointCloud."""
     t0 = time.perf_counter()
     owns_progress = progress is None
     if owns_progress:
@@ -1937,45 +2446,56 @@ def convert_meshes_to_merged_splat(
         progress.begin("Computing surface areas...")
     try:
         depsgraph = context.evaluated_depsgraph_get()
-        valid_objs = []
-        areas = []
+        mesh_objs = []
+        mesh_areas = []
+        curve_objs = []
+        volume_objs = []
         for o in objs:
-            if o is None or o.type != 'MESH':
+            if o is None:
                 continue
-            area = _compute_mesh_world_area(o, depsgraph)
-            if area > 1e-12:
-                valid_objs.append(o)
-                areas.append(area)
+            if o.type == 'MESH':
+                area = _compute_mesh_world_area(o, depsgraph)
+                if area > 1e-12:
+                    mesh_objs.append(o)
+                    mesh_areas.append(area)
+            elif o.type == 'CURVES':
+                curve_objs.append(o)
+            elif o.type == 'VOLUME':
+                volume_objs.append(o)
 
+        valid_objs = mesh_objs + curve_objs + volume_objs
         if not valid_objs:
-            raise ValueError("No non-empty MESH objects to convert.")
+            raise ValueError("No non-empty MESH, CURVES, or VOLUME objects to convert.")
 
-        if sampling_mode == 'SURFACE':
-            total_area = sum(areas)
-            raw_counts = [splat_count * (a / total_area) for a in areas]
-            counts = [int(math.floor(c)) for c in raw_counts]
-            if splat_count >= len(valid_objs):
-                for i in range(len(counts)):
-                    if counts[i] == 0:
-                        counts[i] = 1
-            diff = splat_count - sum(counts)
-            order = sorted(range(len(valid_objs)), key=lambda i: areas[i], reverse=True)
+        if sampling_mode == 'SURFACE' and mesh_objs:
+            total_area = sum(mesh_areas)
+            raw_counts = [splat_count * (a / total_area) for a in mesh_areas]
+            mesh_counts = [int(math.floor(c)) for c in raw_counts]
+            if splat_count >= len(mesh_objs):
+                for i in range(len(mesh_counts)):
+                    if mesh_counts[i] == 0:
+                        mesh_counts[i] = 1
+            diff = splat_count - sum(mesh_counts)
+            order = sorted(range(len(mesh_objs)), key=lambda i: mesh_areas[i], reverse=True)
             idx_r = 0
             while diff > 0:
-                counts[order[idx_r % len(order)]] += 1
+                mesh_counts[order[idx_r % len(order)]] += 1
                 diff -= 1
                 idx_r += 1
             while diff < 0:
                 for i in reversed(order):
-                    if counts[i] > 1:
-                        counts[i] -= 1
+                    if mesh_counts[i] > 1:
+                        mesh_counts[i] -= 1
                         diff += 1
                         if diff == 0:
                             break
                 else:
                     break
         else:
-            counts = [splat_count] * len(valid_objs)
+            mesh_counts = [splat_count] * len(mesh_objs)
+
+        vol_count_each = max(1, splat_count // max(1, len(volume_objs))) if volume_objs else 0
+        counts = mesh_counts + [0] * len(curve_objs) + [vol_count_each] * len(volume_objs)
 
         n_objs = len(valid_objs)
         pos_list, scale_list, rot_list, dc_list, sh_list, alpha_list, pbr_list = [], [], [], [], [], [], []
@@ -2004,6 +2524,9 @@ def convert_meshes_to_merged_splat(
                 use_baked_normals=use_baked_normals,
                 bake_gi=bake_gi,
                 bake_gi_samples=bake_gi_samples,
+                curve_radius_scale=curve_radius_scale,
+                default_curve_radius=default_curve_radius,
+                volume_density_threshold=volume_density_threshold,
                 progress=obj_prog,
             )
             pos_list.append(p)
@@ -2180,6 +2703,27 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
         description="Assign a Principled BSDF material driven by pbr:* attributes for live Cycles relighting",
         default=True,
     )
+    curve_radius_scale: bpy.props.FloatProperty(
+        name="Hair Radius Scale",
+        description="Multiplier for CURVES strand radius",
+        default=1.0,
+        min=0.05,
+        max=10.0,
+    )
+    default_curve_radius: bpy.props.FloatProperty(
+        name="Default Hair Radius",
+        description="Fallback radius when CURVES object has no radius attribute",
+        default=0.005,
+        min=0.0001,
+        max=1.0,
+    )
+    volume_density_threshold: bpy.props.FloatProperty(
+        name="Volume Density Threshold",
+        description="Minimum voxel density to sample in VOLUME objects",
+        default=0.01,
+        min=0.0001,
+        max=1.0,
+    )
     hide_source: bpy.props.BoolProperty(name="Hide Source Mesh", default=False)
 
     def draw(self, context):
@@ -2191,6 +2735,19 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
         layout.prop(self, "splat_scale")
         layout.prop(self, "flatness")
         layout.prop(self, "opacity")
+        has_curves = any(o.type == 'CURVES' for o in context.selected_objects) or (
+            context.active_object is not None and context.active_object.type == 'CURVES'
+        )
+        if has_curves:
+            cbox = layout.box()
+            cbox.prop(self, "curve_radius_scale")
+            cbox.prop(self, "default_curve_radius")
+        has_vol = any(o.type == 'VOLUME' for o in context.selected_objects) or (
+            context.active_object is not None and context.active_object.type == 'VOLUME'
+        )
+        if has_vol:
+            vbox = layout.box()
+            vbox.prop(self, "volume_density_threshold")
         layout.separator()
         layout.prop(self, "material_mode")
         if self.material_mode == 'FULL_BAKE':
@@ -2218,20 +2775,20 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
-        meshes = [o for o in context.selected_objects if o.type == 'MESH']
-        if not meshes and context.active_object and context.active_object.type == 'MESH':
-            meshes = [context.active_object]
-        if not meshes:
-            self.report({'ERROR'}, "Select at least one MESH object.")
+        targets = [o for o in context.selected_objects if o.type in ('MESH', 'CURVES', 'VOLUME')]
+        if not targets and context.active_object and context.active_object.type in ('MESH', 'CURVES', 'VOLUME'):
+            targets = [context.active_object]
+        if not targets:
+            self.report({'ERROR'}, "Select at least one MESH, CURVES, or VOLUME object.")
             return {'CANCELLED'}
 
         prog = _ProgressReporter(context)
-        prog.begin("Converting meshes to Gaussian Splats...")
+        prog.begin("Converting objects to Gaussian Splats...")
         try:
-            if self.merge_selected and len(meshes) > 1:
+            if self.merge_selected and len(targets) > 1:
                 created = [
                     convert_meshes_to_merged_splat(
-                        objs=meshes,
+                        objs=targets,
                         context=context,
                         sampling_mode=self.sampling_mode,
                         splat_count=self.splat_count,
@@ -2254,13 +2811,16 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
                         bake_gi_samples=self.bake_gi_samples,
                         store_pbr_attributes=self.store_pbr_attributes,
                         create_pbr_material=self.create_pbr_material,
+                        curve_radius_scale=self.curve_radius_scale,
+                        default_curve_radius=self.default_curve_radius,
+                        volume_density_threshold=self.volume_density_threshold,
                         progress=prog,
                     )
                 ]
             else:
                 created = []
-                n_m = len(meshes)
-                for i_m, obj in enumerate(meshes):
+                n_m = len(targets)
+                for i_m, obj in enumerate(targets):
                     obj_prog = prog.sub(i_m / float(n_m), (i_m + 1) / float(n_m), prefix=f"[{i_m + 1}/{n_m}] {obj.name}")
                     sp = convert_mesh_to_splat(
                         obj=obj,
@@ -2286,6 +2846,9 @@ class OBJECT_OT_mesh_to_gaussian_splat(bpy.types.Operator):
                         bake_gi_samples=self.bake_gi_samples,
                         store_pbr_attributes=self.store_pbr_attributes,
                         create_pbr_material=self.create_pbr_material,
+                        curve_radius_scale=self.curve_radius_scale,
+                        default_curve_radius=self.default_curve_radius,
+                        volume_density_threshold=self.volume_density_threshold,
                         progress=obj_prog,
                     )
                     created.append(sp)

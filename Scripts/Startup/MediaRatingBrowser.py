@@ -1,4 +1,4 @@
-# Tooltip: Custom Media Rating Browser editor for reviewing, scrubbing, and star-rating images and videos
+# Tooltip: Custom Media Browser editor for reviewing, scrubbing, annotating, and star-rating images and videos
 
 from collections import OrderedDict
 import gzip
@@ -1018,6 +1018,7 @@ class BrowserState:
         self.selected_paths = set()
         self.anchor_path = ""
         self.show_preview = True
+        self.area_panes = {}      # area_ptr -> [show_grid, show_preview]
         self.splitter_ratio = 0.62
         self.dragging_splitter = False
 
@@ -1669,6 +1670,33 @@ class BrowserState:
         self.load_preview_texture(item or (pair[0] if pair else None))
         _ensure_prefetch_timer()
         return True
+
+    def get_area_panes(self, area):
+        if area is None:
+            return True, self.show_preview
+        ptr = area.as_pointer()
+        st = self.area_panes.get(ptr)
+        if st is None:
+            return True, self.show_preview
+        return bool(st[0]), bool(st[1])
+
+    def toggle_area_pane(self, area, pane):
+        if area is None:
+            if pane == "PREVIEW":
+                self.show_preview = not self.show_preview
+            return
+        ptr = area.as_pointer()
+        cur = self.area_panes.get(ptr)
+        sg, sp = (bool(cur[0]), bool(cur[1])) if cur is not None else (True, self.show_preview)
+        if pane == "GRID":
+            sg = not sg
+            if not sg and not sp:
+                sp = True
+        elif pane == "PREVIEW":
+            sp = not sp
+            if not sp and not sg:
+                sg = True
+        self.area_panes[ptr] = [sg, sp]
 
     def _item_clamped_frame(self, item, frame_idx):
         if item["is_video"]:
@@ -2569,8 +2597,9 @@ def _draw_callback():
 
     ui.rect(0, 0, W, H, THEME["BG"])
 
-    # Compute split between grid and preview
-    if STATE.show_preview and W > 380.0 * u:
+    # Compute pane layout for this area
+    show_grid, show_preview = STATE.get_area_panes(getattr(ctx, "area", None))
+    if show_grid and show_preview and W > 380.0 * u:
         split_x = max(180.0 * u, min(W - 180.0 * u, W * STATE.splitter_ratio))
         _draw_grid(ui, wm, 0.0, body_y0, split_x - 3.0 * u, body_y1)
         _draw_preview_pane(ui, split_x + 3.0 * u, body_y0, W, body_y1)
@@ -2581,6 +2610,8 @@ def _draw_callback():
         grip_col = THEME["TEXT_HI"] if split_active else THEME["TEXT_DIM"]
         ui.rrect(split_x - 2.0 * u, mid_y - 18.0 * u, split_x + 2.0 * u, mid_y + 18.0 * u, grip_col, r=2.0 * u)
         ui.hit(split_x - 7.0 * u, body_y0, split_x + 7.0 * u, body_y1, "mb_splitter")
+    elif show_preview and not show_grid:
+        _draw_preview_pane(ui, 0.0, body_y0, W, body_y1)
     else:
         _draw_grid(ui, wm, 0.0, body_y0, W, body_y1)
 
@@ -2706,14 +2737,23 @@ def _draw_callback():
 
     # Right-side toolbar controls
     rx = W - 10.0 * u
-    prev_w = 68.0 * u
+    prev_w = 64.0 * u
     ui.button(
         rx - prev_w, ty0 + 5.0 * u, rx, ty1 - 5.0 * u,
         "Preview", kind="mb_toggle_preview",
-        active=STATE.show_preview,
+        active=show_preview,
         hover=(STATE.hover_kind == "mb_toggle_preview"), size=10,
     )
-    rx -= prev_w + 10.0 * u
+    rx -= prev_w + 4.0 * u
+
+    grid_w = 64.0 * u
+    ui.button(
+        rx - grid_w, ty0 + 5.0 * u, rx, ty1 - 5.0 * u,
+        "Explorer", kind="mb_toggle_grid",
+        active=show_grid,
+        hover=(STATE.hover_kind == "mb_toggle_grid"), size=10,
+    )
+    rx -= grid_w + 10.0 * u
 
     sel_cnt = len(STATE.selected_paths)
     if sel_cnt > 1:
@@ -2878,7 +2918,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 item = next((it for it in STATE.filtered_items if it["path"] == path), None)
                 if item:
                     STATE.set_rating(item["name"], 0, wm=wm)
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                     return {"FINISHED"}
             return {"PASS_THROUGH"}
 
@@ -2888,26 +2928,26 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
                 if item:
                     STATE.select_item(item, extend_range=event.shift, toggle=event.ctrl)
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_star":
                 item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
                 if item:
                     STATE.set_rating(item["name"], data["stars"], wm=wm)
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_nostar":
                 item = next((it for it in STATE.filtered_items if it["path"] == data["path"]), None)
                 if item:
                     STATE.set_rating(item["name"], 0, wm=wm)
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_filter_star":
                 wm.dumb_mb_min_rating = int(data["stars"])
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_sort_cycle":
@@ -2915,7 +2955,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 nxt = order[(order.index(STATE.sort_mode) + 1) % len(order)]
                 STATE.sort_mode = nxt
                 STATE.rebuild_filtered(wm=wm)
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_copy_selects":
@@ -2944,11 +2984,16 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_undo":
                 STATE.undo_rating(wm=wm)
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_toggle_preview":
-                STATE.show_preview = not STATE.show_preview
+                STATE.toggle_area_pane(getattr(context, "area", None), "PREVIEW")
+                context.region.tag_redraw()
+                return {"FINISHED"}
+
+            if kind == "mb_toggle_grid":
+                STATE.toggle_area_pane(getattr(context, "area", None), "GRID")
                 context.region.tag_redraw()
                 return {"FINISHED"}
 
@@ -2956,7 +3001,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 STATE.preview_playing = not STATE.preview_playing
                 if STATE.preview_playing:
                     _ensure_playback_timer()
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_open_img_ed":
@@ -3018,13 +3063,13 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 self._scrub_x1 = float(data["bar_x1"])
                 STATE.preview_playing = False
                 self._update_scrub(mx)
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
             if kind == "mb_toggle_compare":
                 STATE.toggle_compare()
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_compare_wipe":
@@ -3037,7 +3082,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.window.cursor_modal_set("MOVE_X")
                 except Exception:
                     pass
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
@@ -3051,31 +3096,31 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.window.cursor_modal_set("MOVE_X")
                 except Exception:
                     pass
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
             if kind == "mb_annot_tool":
                 STATE.annot_tool = data["tool"]
                 STATE.editing_text_id = ""
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_color":
                 STATE.annot_color_idx = int(data["idx"])
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_undo":
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
                 if item and STATE.undo_frame_annot(item["name"], STATE.preview_frame):
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_clear":
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
                 if item and STATE.clear_frame_annot(item["name"], STATE.preview_frame):
-                    context.region.tag_redraw()
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_marker":
@@ -3088,7 +3133,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if item:
                     STATE.load_preview_texture(item)
                 _ensure_prefetch_timer()
-                context.region.tag_redraw()
+                _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_text":
@@ -3176,12 +3221,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 context.region.tag_redraw()
             elif self._mode == "SCRUB":
                 self._update_scrub(mx)
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode == "COMPARE_WIPE":
                 STATE.compare_split = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode == "IMG_SCRUB":
                 scale = 0.2 if event.shift else 1.0
                 t = _clamp01(self._drag_start_t + ((mx - self._drag_start_x) / self._drag_w) * scale)
@@ -3190,8 +3233,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
                 if item:
                     STATE.load_preview_texture(item)
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode == "DRAW_STROKE" and STATE.active_stroke is not None:
                 my = float(event.mouse_region_y)
                 u_pt = _clamp01((mx - self._img_x0) / self._img_w)
@@ -3205,8 +3247,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         pts.append([u_pt, v_pt])
                     else:
                         pts[1] = [u_pt, v_pt]
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 my = float(event.mouse_region_y)
                 item = next((it for it in STATE.filtered_items if it["path"] == STATE.selected_path), None)
@@ -3215,8 +3256,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if tobj is not None:
                     tobj["u"] = max(0.02, min(0.98, (mx - self._img_x0) / self._img_w + self._text_off_u))
                     tobj["v"] = max(0.02, min(0.98, (my - self._img_y0) / self._img_h + self._text_off_v))
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
             if self._mode == "DRAW_STROKE":
@@ -3226,12 +3266,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if st is not None and item is not None:
                     if st["type"] == "PEN" or len(st["pts"]) >= 2:
                         STATE.add_stroke(item["name"], STATE.preview_frame, STATE.preview_fps, st)
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode == "DRAG_TEXT":
                 STATE.save_annotations()
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
@@ -3241,8 +3279,7 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.window.cursor_modal_restore()
                 except Exception:
                     pass
-                if context.region:
-                    context.region.tag_redraw()
+                _tag_redraw_all()
             if self._mode in ("SCRUB", "IMG_SCRUB"):
                 _ensure_prefetch_timer()
             return {"FINISHED"}
@@ -3284,13 +3321,17 @@ class DUMB_MB_OT_wheel(bpy.types.Operator):
         if event.ctrl:
             step = 15 if self.direction > 0 else -15
             wm.dumb_mb_thumb_size = max(110, min(360, wm.dumb_mb_thumb_size + step))
-            context.region.tag_redraw()
+            _tag_redraw_all()
             return {"FINISHED"}
+
+        show_grid, _ = STATE.get_area_panes(getattr(context, "area", None))
+        if not show_grid:
+            return {"PASS_THROUGH"}
 
         scroll_step = 48.0 * getattr(context.preferences.system, "ui_scale", 1.0)
         delta = -scroll_step if self.direction > 0 else scroll_step
         STATE.scroll_y = max(0.0, min(STATE.max_scroll, STATE.scroll_y + delta))
-        context.region.tag_redraw()
+        _tag_redraw_all()
         return {"FINISHED"}
 
 
@@ -3374,7 +3415,7 @@ class DUMB_MB_OT_key(bpy.types.Operator):
 
         if act == "UNDO":
             if STATE.undo_rating(wm=wm):
-                context.region.tag_redraw()
+                _tag_redraw_all()
             return {"FINISHED"}
 
         if act.startswith("RATE_"):
@@ -3397,7 +3438,7 @@ class DUMB_MB_OT_key(bpy.types.Operator):
             )
             if item:
                 STATE.set_rating(item["name"], stars, wm=wm)
-                context.region.tag_redraw()
+                _tag_redraw_all()
             return {"FINISHED"}
 
         if act in {"LEFT", "RIGHT", "UP", "DOWN"}:
@@ -3411,12 +3452,13 @@ class DUMB_MB_OT_key(bpy.types.Operator):
                 idx = min(len(items) - 1, idx + 1)
             else:
                 u = getattr(context.preferences.system, "ui_scale", 1.0)
-                grid_w = context.region.width * (STATE.splitter_ratio if STATE.show_preview else 1.0)
+                sg, sp = STATE.get_area_panes(getattr(context, "area", None))
+                grid_w = context.region.width * (STATE.splitter_ratio if (sg and sp) else 1.0)
                 avail_w = max(80.0, grid_w - 20.0 * u)
                 cols = max(1, int((avail_w + 10.0 * u) // (wm.dumb_mb_thumb_size * u + 10.0 * u)))
                 idx = max(0, min(len(items) - 1, idx + (-cols if act == "UP" else cols)))
             STATE.select_item(items[idx])
-            context.region.tag_redraw()
+            _tag_redraw_all()
             return {"FINISHED"}
 
         return {"PASS_THROUGH"}
@@ -4091,7 +4133,7 @@ class DUMB_MB_MT_starred_folders(bpy.types.Menu):
 
 class DUMB_MediaBrowserTree(bpy.types.NodeTree):
     bl_idname = TREE_ID
-    bl_label = "Media Rating Browser"
+    bl_label = "Media Browser"
     bl_icon = "IMAGE_DATA"
 
 

@@ -2715,6 +2715,59 @@ class BrowserState:
                                 stmp["fields"] = [dict(f) for f in src_fields]
         self.save_annotations()
 
+    def copy_annots_to_selected(self):
+        item, f_idx, _fps = self.get_active_preview_target()
+        if not item:
+            return 0
+        src_fdata = self.get_frame_annot(item["name"], f_idx, create=False)
+        if not src_fdata:
+            return 0
+        target_ids = set(self.selected_annot_ids)
+        if not target_ids and self.selected_text_id:
+            target_ids.add(("text", self.selected_text_id))
+        if target_ids:
+            src_strokes = [st for st in src_fdata.get("strokes", ()) if ("stroke", st.get("id", "")) in target_ids]
+            src_texts = [tb for tb in src_fdata.get("texts", ()) if ("text", tb.get("id", "")) in target_ids]
+            src_stamps = [sm for sm in src_fdata.get("stamps", ()) if ("stamp", sm.get("id", "")) in target_ids]
+        else:
+            src_strokes = list(src_fdata.get("strokes", ()))
+            src_texts = list(src_fdata.get("texts", ()))
+            src_stamps = list(src_fdata.get("stamps", ()))
+        if not (src_strokes or src_texts or src_stamps):
+            return 0
+        dst_items = [it for it in self.get_selected_items_in_order() if it["path"] != item["path"]]
+        if not dst_items:
+            return 0
+        for it in dst_items:
+            tot_f, dst_fps = self._item_timeline_meta(it)
+            dst_f = max(0, min(tot_f - 1, f_idx)) if tot_f > 1 else 0
+            df = self.get_frame_annot(it["name"], dst_f, create=True, fps=dst_fps)
+            for st in src_strokes:
+                self._stroke_seq += 1
+                nst = dict(st)
+                nst["id"] = f"s_{self._stroke_seq}"
+                nst["pts"] = [list(p) for p in st.get("pts", ())]
+                if "color" in nst:
+                    nst["color"] = list(nst["color"])
+                df.setdefault("strokes", []).append(nst)
+            for tb in src_texts:
+                self._text_seq += 1
+                ntb = dict(tb)
+                ntb["id"] = f"t_{self._text_seq}"
+                if "color" in ntb:
+                    ntb["color"] = list(ntb["color"])
+                df.setdefault("texts", []).append(ntb)
+            for sm in src_stamps:
+                self._stamp_seq += 1
+                nsm = dict(sm)
+                nsm["id"] = f"st_{self._stamp_seq}"
+                nsm["fields"] = [dict(f) for f in sm.get("fields", ())]
+                df.setdefault("stamps", []).append(nsm)
+            if src_stamps and _item_is_playable(it) and tot_f > 1 and dst_f == 0 and "end_frame" not in df:
+                df["end_frame"] = tot_f - 1
+        self.save_annotations()
+        return len(dst_items)
+
     def recolor_selected_annots(self, filename, frame_idx, rgba):
         target_ids = set(self.selected_annot_ids)
         if not target_ids and self.selected_text_id:
@@ -3235,7 +3288,13 @@ class BrowserState:
                 self.selected_paths.discard(path)
                 self.selection_order = [p for p in self.selection_order if p != path]
                 if self.selected_path == path:
-                    nxt = next((it for it in self.filtered_items if it["path"] in self.selected_paths), None)
+                    nxt = None
+                    for p in reversed(self.selection_order):
+                        nxt = next((it for it in self.filtered_items if it["path"] == p and it["path"] in self.selected_paths), None)
+                        if nxt:
+                            break
+                    if nxt is None:
+                        nxt = next((it for it in self.filtered_items if it["path"] in self.selected_paths), None)
                     if nxt:
                         item = nxt
                         path = nxt["path"]
@@ -4775,8 +4834,8 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
     _draw_stars(ui, ix0 + 10.0 * u, cur_y - 11.0 * u, 8.0 * u, 22.0 * u, rating, hov_s, active_item["path"])
 
     # Action buttons
-    bx = ix0 + 118.0 * u
-    bw_no = 68.0 * u
+    bx = ix0 + 114.0 * u
+    bw_no = 64.0 * u
     ui.button(
         bx, cur_y - 22.0 * u, bx + bw_no, cur_y,
         "No Star (0)", kind="mb_nostar",
@@ -4784,9 +4843,9 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
         hover=STATE.hover_kind == "mb_nostar",
         path=active_item["path"], size=10,
     )
-    bx += bw_no + 5.0 * u
+    bx += bw_no + 4.0 * u
 
-    bw_open = 46.0 * u
+    bw_open = 44.0 * u
     if bx + bw_open < ix1:
         ui.button(
             bx, cur_y - 22.0 * u, bx + bw_open, cur_y,
@@ -4794,9 +4853,9 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             hover=STATE.hover_kind == "mb_open_default",
             path=active_item["path"], size=10,
         )
-        bx += bw_open + 5.0 * u
+        bx += bw_open + 4.0 * u
 
-    bw_rev = 62.0 * u
+    bw_rev = 58.0 * u
     if bx + bw_rev < ix1:
         ui.button(
             bx, cur_y - 22.0 * u, bx + bw_rev, cur_y,
@@ -4804,10 +4863,21 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             hover=STATE.hover_kind == "mb_reveal",
             path=active_item["path"], size=10,
         )
-        bx += bw_rev + 5.0 * u
+        bx += bw_rev + 4.0 * u
+
+    if len(sel_items) > 1 and annot_enabled:
+        bw_cp = 66.0 * u
+        if bx + bw_cp <= ix1:
+            ui.button(
+                bx, cur_y - 22.0 * u, bx + bw_cp, cur_y,
+                "Copy to Sel", kind="mb_annot_copy_to_sel",
+                hover=STATE.hover_kind == "mb_annot_copy_to_sel",
+                size=10,
+            )
+            bx += bw_cp + 4.0 * u
 
     if len(sel_items) == 2 or STATE.compare_mode:
-        bw_cmp = 62.0 * u
+        bw_cmp = 58.0 * u
         if bx + bw_cmp <= ix1:
             ui.button(
                 bx, cur_y - 22.0 * u, bx + bw_cmp, cur_y,
@@ -4816,11 +4886,11 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 hover=STATE.hover_kind == "mb_toggle_compare",
                 size=10,
             )
-            bx += bw_cmp + 5.0 * u
+            bx += bw_cmp + 4.0 * u
 
     playable_sel_cnt = sum(1 for it in sel_items if _item_is_playable(it))
     if playable_sel_cnt >= 2 or STATE.sequence_mode:
-        bw_seq = 66.0 * u
+        bw_seq = 62.0 * u
         if bx + bw_seq <= ix1:
             ui.button(
                 bx, cur_y - 22.0 * u, bx + bw_seq, cur_y,
@@ -4829,10 +4899,10 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 hover=STATE.hover_kind == "mb_toggle_sequence",
                 size=10,
             )
-            bx += bw_seq + 5.0 * u
+            bx += bw_seq + 4.0 * u
 
     if STATE.sequence_mode:
-        bw_exp = 74.0 * u
+        bw_exp = 70.0 * u
         if bx + bw_exp <= ix1:
             ui.button(
                 bx, cur_y - 22.0 * u, bx + bw_exp, cur_y,
@@ -5616,6 +5686,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_annot_clear_all":
                 bpy.ops.dumb_mb.clear_media_annots("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_copy_to_sel":
+                bpy.ops.dumb_mb.copy_annots_to_selected("INVOKE_DEFAULT")
                 return {"FINISHED"}
 
             if kind in ("mb_annot_marker", "mb_annot_marker_start", "mb_annot_marker_end"):
@@ -6971,6 +7045,24 @@ class DUMB_MB_OT_copy_selects(bpy.types.Operator):
                 except Exception as e:
                     self.report({"WARNING"}, f"Failed copying {os.path.basename(fp)}: {e}")
         self.report({"INFO"}, f"Copied {copied} file(s) to selects/")
+        return {"FINISHED"}
+
+
+class DUMB_MB_OT_copy_annots_to_selected(bpy.types.Operator):
+    bl_idname = "dumb_mb.copy_annots_to_selected"
+    bl_label = "Copy Annotations to Selected"
+    bl_description = "Copy selected (or all) annotations, text, and stamps from the active item to all other selected files"
+
+    def execute(self, context):
+        if len(STATE.get_selected_items_in_order()) < 2:
+            self.report({"WARNING"}, "Select at least 2 files to copy annotations to")
+            return {"CANCELLED"}
+        cnt = STATE.copy_annots_to_selected()
+        if cnt <= 0:
+            self.report({"WARNING"}, "Nothing to copy on the active frame")
+            return {"CANCELLED"}
+        _tag_redraw_all()
+        self.report({"INFO"}, f"Copied annotations/stamps to {cnt} selected file(s)")
         return {"FINISHED"}
 
 
@@ -8927,6 +9019,7 @@ _CLASSES = (
     DUMB_MB_MT_unstar_folders,
     DUMB_MB_MT_starred_folders,
     DUMB_MB_OT_copy_selects,
+    DUMB_MB_OT_copy_annots_to_selected,
     DUMB_MB_OT_delete_selected,
     DUMB_MB_OT_open_selected,
     DUMB_MB_OT_set_scale,

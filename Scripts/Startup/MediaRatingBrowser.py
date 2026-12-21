@@ -8282,6 +8282,49 @@ def _render_stamps_overlay_png(stamps, width, height, dest_png_path):
     return True
 
 
+def _render_burnin_filename_png(label, width, height, pos_id, dest_png_path):
+    """Render a corner filename pill onto a transparent BGRA PNG for VSE burn-in."""
+    if _cv2 is None or _np is None or not label:
+        return False
+    w = max(16, int(width))
+    h = max(16, int(height))
+    canvas = _np.zeros((h, w, 4), dtype=_np.uint8)
+    font = _cv2.FONT_HERSHEY_DUPLEX
+    f_scale = max(0.45, (h / 1080.0) * 0.85)
+    thick = max(1, int(round(h / 720.0)))
+    txt = str(label)
+    (tw, th), baseline = _cv2.getTextSize(txt, font, f_scale, thick)
+    pad_x = max(8, int(round(w * 0.015)))
+    pad_y = max(6, int(round(h * 0.015)))
+    mx = max(8, int(round(h * 0.012)))
+    my = max(5, int(round(h * 0.008)))
+    box_w = tw + mx * 2
+    box_h = th + baseline + my * 2
+    pid = str(pos_id or "BL").upper()
+    if pid in ("BR", "TR"):
+        bx1 = max(box_w, w - pad_x)
+        bx0 = max(0, bx1 - box_w)
+    else:
+        bx0 = min(pad_x, max(0, w - box_w))
+        bx1 = min(w, bx0 + box_w)
+    if pid in ("TL", "TR"):
+        by0 = min(pad_y, max(0, h - box_h))
+        by1 = min(h, by0 + box_h)
+    else:
+        by1 = max(box_h, h - pad_y)
+        by0 = max(0, by1 - box_h)
+    _cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (0, 0, 0, 175), -1)
+    tx = bx0 + mx
+    ty = by0 + my + th
+    _cv2.putText(canvas, txt, (tx, ty), font, f_scale, (255, 255, 255, 255), thick, _cv2.LINE_AA)
+    ok, enc = _cv2.imencode(".png", canvas)
+    if not ok:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_png_path)), exist_ok=True)
+    _atomic_write_bytes(dest_png_path, enc.tobytes())
+    return True
+
+
 def _composite_annots_on_bgra(canvas, strokes, texts):
     """Draw vector strokes and text annotations onto a uint8 BGRA canvas with opacity."""
     if _cv2 is None or _np is None:
@@ -8366,6 +8409,49 @@ def _render_annot_overlay_png(fdata, width, height, dest_png_path):
     canvas = _np.zeros((h, w, 4), dtype=_np.uint8)
     _composite_annots_on_bgra(canvas, strokes, texts)
     _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=True)
+    ok, enc = _cv2.imencode(".png", canvas)
+    if not ok:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_png_path)), exist_ok=True)
+    _atomic_write_bytes(dest_png_path, enc.tobytes())
+    return True
+
+
+def _render_burnin_filename_png(label, width, height, pos_id, dest_png_path):
+    """Render a corner filename pill onto a transparent BGRA PNG for VSE burn-in."""
+    if _cv2 is None or _np is None or not label:
+        return False
+    w = max(16, int(width))
+    h = max(16, int(height))
+    canvas = _np.zeros((h, w, 4), dtype=_np.uint8)
+    font = _cv2.FONT_HERSHEY_DUPLEX
+    f_scale = max(0.45, (h / 1080.0) * 0.85)
+    thick = max(1, int(round(h / 720.0)))
+    txt = str(label)
+    (tw, th), baseline = _cv2.getTextSize(txt, font, f_scale, thick)
+    pad_x = max(8, int(round(w * 0.015)))
+    pad_y = max(6, int(round(h * 0.015)))
+    mx = max(8, int(round(h * 0.012)))
+    my = max(5, int(round(h * 0.008)))
+    box_w = tw + mx * 2
+    box_h = th + baseline + my * 2
+    pid = str(pos_id or "BL").upper()
+    if pid in ("BR", "TR"):
+        bx1 = max(box_w, w - pad_x)
+        bx0 = max(0, bx1 - box_w)
+    else:
+        bx0 = min(pad_x, max(0, w - box_w))
+        bx1 = min(w, bx0 + box_w)
+    if pid in ("TL", "TR"):
+        by0 = min(pad_y, max(0, h - box_h))
+        by1 = min(h, by0 + box_h)
+    else:
+        by1 = max(box_h, h - pad_y)
+        by0 = max(0, by1 - box_h)
+    _cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (0, 0, 0, 175), -1)
+    tx = bx0 + mx
+    ty = by0 + my + th
+    _cv2.putText(canvas, txt, (tx, ty), font, f_scale, (255, 255, 255, 255), thick, _cv2.LINE_AA)
     ok, enc = _cv2.imencode(".png", canvas)
     if not ok:
         return False
@@ -8900,6 +8986,26 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
         default=True,
         description="Composite any stamps and annotations onto exported video/image strips",
     )
+    burn_timecode: bpy.props.BoolProperty(
+        name="Burn-In Timecode & Frame",
+        default=False,
+        description="Burn sequence timecode and frame number into the exported MP4",
+    )
+    burn_filename: bpy.props.BoolProperty(
+        name="Burn-In Filename",
+        default=False,
+        description="Burn each clip's filename onto its frames in the exported MP4",
+    )
+    burn_filename_pos: bpy.props.EnumProperty(
+        name="Filename Position",
+        items=[
+            ("BL", "Bottom Left", "Bottom-left corner"),
+            ("BR", "Bottom Right", "Bottom-right corner"),
+            ("TL", "Top Left", "Top-left corner"),
+            ("TR", "Top Right", "Top-right corner"),
+        ],
+        default="BL",
+    )
 
     def _export_items(self):
         if STATE.sequence_mode and STATE.sequence_segments:
@@ -8930,6 +9036,11 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
         layout.prop(self, "image_hold_sec")
         layout.prop(self, "include_audio")
         layout.prop(self, "include_stamps")
+        layout.separator()
+        layout.prop(self, "burn_timecode")
+        layout.prop(self, "burn_filename")
+        if self.burn_filename:
+            layout.prop(self, "burn_filename_pos")
 
     def execute(self, context):
         global _MP4_EXPORT_JOB
@@ -8977,6 +9088,25 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                 tmp_scene.view_settings.view_transform = "Standard"
             except Exception:
                 pass
+
+            if getattr(self, "burn_timecode", False):
+                r.use_stamp = True
+                r.use_stamp_time = True
+                r.use_stamp_frame = True
+                for attr in (
+                    "use_stamp_date", "use_stamp_render_time", "use_stamp_camera",
+                    "use_stamp_lens", "use_stamp_scene", "use_stamp_marker",
+                    "use_stamp_filename", "use_stamp_memory", "use_stamp_hostname",
+                    "use_stamp_sequencer_strip", "use_stamp_note",
+                    "use_stamp_frame_range", "use_stamp_labels",
+                ):
+                    if hasattr(r, attr):
+                        setattr(r, attr, False)
+                r.stamp_font_size = max(12, int(round(h * 0.026)))
+                r.stamp_foreground = (1.0, 1.0, 1.0, 0.95)
+                r.stamp_background = (0.0, 0.0, 0.0, 0.65)
+            else:
+                r.use_stamp = False
 
             se = tmp_scene.sequence_editor or tmp_scene.sequence_editor_create()
             strips = getattr(se, "strips", None)
@@ -9077,6 +9207,25 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                                         "OVERLAY": "OVERLAY",
                                     }.get(sb, "ALPHA_OVER")
                                 ov.blend_type = ov_b
+
+                if getattr(self, "burn_filename", False):
+                    fd_fn, tmp_fn_png = tempfile.mkstemp(prefix="mb_burnin_", suffix=".png")
+                    os.close(fd_fn)
+                    temp_files.append(tmp_fn_png)
+                    fn_label = item.get("display_name", item["name"])
+                    if _render_burnin_filename_png(
+                        fn_label, w, h, getattr(self, "burn_filename_pos", "BL"), tmp_fn_png
+                    ):
+                        fn_ov = _vse_new_image(
+                            strips,
+                            name=f"{item['name']}_burnin",
+                            filepath=tmp_fn_png,
+                            channel=16,
+                            frame_start=strip_start,
+                        )
+                        fn_ov.frame_final_duration = strip_dur
+                        if hasattr(fn_ov, "blend_type"):
+                            fn_ov.blend_type = "ALPHA_OVER"
 
                 cursor = strip_end
 

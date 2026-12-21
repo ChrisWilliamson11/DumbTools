@@ -411,30 +411,266 @@ def _decode_packbits(data, expected_len):
     return bytes(out[:expected_len])
 
 
-def _extract_tysh_text(extra_bytes):
+_FONT_INDEX = None
+_BLF_FONT_CACHE = {}
+
+
+def _norm_font_key(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _read_ttf_names(font_path):
+    """Extract PostScript (6), Full (4), Family (1), Subfamily (2) names from TTF/OTF."""
+    out = {}
+    try:
+        with open(font_path, "rb") as f:
+            hdr = f.read(12)
+            if len(hdr) < 12:
+                return out
+            num_tables = struct.unpack_from(">H", hdr, 4)[0]
+            tbl_dir = f.read(num_tables * 16)
+            name_off, name_len = 0, 0
+            for i in range(num_tables):
+                rec_off = i * 16
+                if rec_off + 16 > len(tbl_dir):
+                    break
+                if tbl_dir[rec_off:rec_off + 4] == b"name":
+                    name_off, name_len = struct.unpack_from(">II", tbl_dir, rec_off + 8)
+                    break
+            if not name_off or name_len < 6:
+                return out
+            f.seek(name_off)
+            nbuf = f.read(min(name_len, 65536))
+        if len(nbuf) < 6:
+            return out
+        count, str_off = struct.unpack_from(">HH", nbuf, 2)
+        for i in range(count):
+            rec_p = 6 + i * 12
+            if rec_p + 12 > len(nbuf):
+                break
+            plat_id, _enc_id, _lang_id, name_id, slen, soff = struct.unpack_from(">HHHHHH", nbuf, rec_p)
+            if name_id not in (1, 2, 4, 6):
+                continue
+            s0 = str_off + soff
+            s1 = s0 + slen
+            if s1 > len(nbuf):
+                continue
+            raw_s = nbuf[s0:s1]
+            try:
+                if plat_id in (0, 3):
+                    val = raw_s.decode("utf-16-be", errors="ignore").strip("\x00").strip()
+                else:
+                    val = raw_s.decode("latin-1", errors="ignore").strip("\x00").strip()
+            except Exception:
+                continue
+            if val and (name_id not in out or plat_id == 3):
+                out[name_id] = val
+    except Exception:
+        pass
+    return out
+
+
+def _build_font_index():
+    global _FONT_INDEX
+    if _FONT_INDEX is not None:
+        return _FONT_INDEX
+    idx = {}
+    font_dirs = []
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        font_dirs.append(os.path.join(windir, "Fonts"))
+        lad = os.environ.get("LOCALAPPDATA", "")
+        if lad:
+            font_dirs.append(os.path.join(lad, "Microsoft", "Windows", "Fonts"))
+    elif sys.platform == "darwin":
+        font_dirs.extend([
+            "/System/Library/Fonts",
+            "/Library/Fonts",
+            os.path.expanduser("~/Library/Fonts"),
+        ])
+    else:
+        font_dirs.extend([
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            os.path.expanduser("~/.local/share/fonts"),
+        ])
+    for d in font_dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for fn in files:
+                if os.path.splitext(fn)[1].lower() not in (".ttf", ".otf"):
+                    continue
+                fp = os.path.join(root, fn)
+                stem_k = _norm_font_key(os.path.splitext(fn)[0])
+                if stem_k and stem_k not in idx:
+                    idx[stem_k] = fp
+                names = _read_ttf_names(fp)
+                for nid in (6, 4):
+                    nk = _norm_font_key(names.get(nid, ""))
+                    if nk and nk not in idx:
+                        idx[nk] = fp
+                fam = _norm_font_key(names.get(1, ""))
+                sub = _norm_font_key(names.get(2, ""))
+                if fam:
+                    if sub and sub not in ("regular", "normal"):
+                        idx.setdefault(fam + sub, fp)
+                    else:
+                        idx.setdefault(fam, fp)
+    _FONT_INDEX = idx
+    return _FONT_INDEX
+
+
+_FONT_ALIASES = {
+    "helvetica": "arial",
+    "helveticabold": "arialboldmt",
+    "helveticaoblique": "arialitalicmt",
+    "helveticaneue": "arial",
+    "timesroman": "timesnewromanpsmt",
+    "timesnewroman": "timesnewromanpsmt",
+    "courier": "couriernewpsmt",
+    "myriadpro": "segoeui",
+}
+
+
+def _resolve_system_font(font_name):
+    if not font_name:
+        return ""
+    idx = _build_font_index()
+    if not idx:
+        return ""
+    nk = _norm_font_key(font_name)
+    if nk in idx:
+        return idx[nk]
+    # Strip common PostScript suffixes like PS / MT / Std / Pro
+    for suf in ("psmt", "mt", "std", "pro"):
+        if nk.endswith(suf) and nk[:-len(suf)] in idx:
+            return idx[nk[:-len(suf)]]
+    if nk in _FONT_ALIASES and _FONT_ALIASES[nk] in idx:
+        return idx[_FONT_ALIASES[nk]]
+    # Substring fallback matching family + style tokens
+    for alias_k, alias_v in _FONT_ALIASES.items():
+        if nk.startswith(alias_k) and alias_v in idx:
+            return idx[alias_v]
+    best_fp = ""
+    best_score = 0
+    for k, fp in idx.items():
+        if nk in k or k in nk:
+            sc = min(len(k), len(nk))
+            if sc > best_score:
+                best_score = sc
+                best_fp = fp
+    return best_fp
+
+
+def _get_blf_font_id(font_path):
+    if not font_path:
+        return 0
+    norm_p = os.path.normpath(font_path)
+    if norm_p in _BLF_FONT_CACHE:
+        return _BLF_FONT_CACHE[norm_p]
+    fid = 0
+    if os.path.isfile(norm_p) and hasattr(blf, "load"):
+        try:
+            loaded = int(blf.load(norm_p))
+            if loaded >= 0:
+                fid = loaded
+        except Exception:
+            fid = 0
+    _BLF_FONT_CACHE[norm_p] = fid
+    return fid
+
+
+def _decode_ps_paren_str(raw_bytes):
+    raw = raw_bytes.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\").replace(b"\\r", b"\n")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace").replace("\r", " ").strip()
+    return raw.decode("latin-1", errors="replace").strip()
+
+
+def _extract_tysh_info(extra_bytes, ps_ep=">"):
     idx = extra_bytes.find(b"TySh")
     if idx < 0:
         return None
     blob = extra_bytes[idx:]
-    # EngineData often stores UTF-16BE text in parens after /Text (FEFF...)
+    scale_y = 1.0
+    base_rot = 0.0
+    # TySh layout: 'TySh'(4) + version(2) + transform(6*8 doubles)
+    if len(blob) >= 54:
+        try:
+            xx, xy, yx, yy, _tx, _ty = struct.unpack_from(ps_ep + "6d", blob, 6)
+            sy = math.hypot(yx, yy)
+            if 0.01 <= sy <= 1000.0:
+                scale_y = sy
+            if math.hypot(xx, xy) > 1e-6:
+                ang = math.atan2(-xy, xx)
+                if abs(ang) > 1e-3:
+                    base_rot = ang
+        except Exception:
+            pass
+
+    txt = ""
     m = re.search(rb"/Text\s*\(\xfe\xff(.*?)\)", blob, re.DOTALL)
     if m:
-        raw = m.group(1)
-        raw = raw.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\").replace(b"\\r", b"\n")
         try:
-            return raw.decode("utf-16-be", errors="replace").replace("\r", " ").strip()
+            txt = m.group(1).replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\").replace(b"\\r", b"\n").decode("utf-16-be", errors="replace").replace("\r", " ").strip()
         except Exception:
             pass
-    # Fallback: UTF-16BE string in TySh header
-    m2 = re.search(rb"\xfe\xff([^\x00]{2,}|(?:.|\n){2,120}?)\x00\x00", blob)
-    if m2:
+    if not txt:
+        m2 = re.search(rb"\xfe\xff([^\x00]{2,}|(?:.|\n){2,120}?)\x00\x00", blob)
+        if m2:
+            try:
+                txt = m2.group(1).decode("utf-16-be", errors="ignore").strip()
+            except Exception:
+                pass
+
+    font_name = ""
+    m_fs = re.search(rb"/FontSet\s*\[.*?/Name\s*\((.*?)\)", blob, re.DOTALL)
+    if m_fs:
         try:
-            txt = m2.group(1).decode("utf-16-be", errors="ignore").strip()
-            if txt:
-                return txt
+            font_name = _decode_ps_paren_str(m_fs.group(1))
         except Exception:
             pass
-    return ""
+
+    font_px = 0.0
+    m_sz = re.search(rb"/FontSize\s+([0-9.+-]+)", blob)
+    if m_sz:
+        try:
+            font_px = max(1.0, float(m_sz.group(1)) * scale_y)
+        except Exception:
+            pass
+
+    color = [1.0, 1.0, 1.0, 1.0]
+    m_col = re.search(
+        rb"/FillColor\s*<<.*?/Values\s*\[\s*([0-9.+-]+)\s+([0-9.+-]+)\s+([0-9.+-]+)\s+([0-9.+-]+)\s*\]",
+        blob, re.DOTALL,
+    )
+    if m_col:
+        try:
+            a_c, r_c, g_c, b_c = (float(m_col.group(i)) for i in range(1, 5))
+            color = [_clamp01(r_c), _clamp01(g_c), _clamp01(b_c), _clamp01(a_c)]
+        except Exception:
+            pass
+
+    align = "CENTER"
+    m_al = re.search(rb"/Justification\s+(\d+)", blob)
+    if m_al:
+        j = int(m_al.group(1))
+        if j == 0:
+            align = "LEFT"
+        elif j == 1:
+            align = "RIGHT"
+        else:
+            align = "CENTER"
+
+    return {
+        "text": txt,
+        "font_name": font_name,
+        "font_px": font_px,
+        "color": color,
+        "align": align,
+        "base_rot": base_rot,
+    }
 
 
 def _parse_layered_tiff(path):
@@ -578,14 +814,14 @@ def _parse_layered_tiff(path):
             except Exception:
                 pass
 
-        tysh_txt = _extract_tysh_text(extra)
-        is_text = (tysh_txt is not None)
+        tysh_info = _extract_tysh_info(extra, ps_ep=ps_ep)
+        is_text = (tysh_info is not None)
         hidden = bool(flags & 0x02)
         records.append({
             "name": lname,
             "top": top, "left": left, "bottom": bottom, "right": right,
             "ch_info": ch_info, "opacity": opacity / 255.0, "hidden": hidden,
-            "is_text": is_text, "text": tysh_txt or "",
+            "is_text": is_text, "tysh": tysh_info,
         })
 
     # Extract channel pixel data for each layer record in order
@@ -622,16 +858,31 @@ def _parse_layered_tiff(path):
             continue
 
         if rec["is_text"]:
-            cx = (rec["left"] + rec["right"]) * 0.5
+            tinfo = rec.get("tysh") or {}
+            align = tinfo.get("align", "CENTER")
+            if align == "LEFT":
+                ax_x = rec["left"]
+            elif align == "RIGHT":
+                ax_x = rec["right"]
+            else:
+                ax_x = (rec["left"] + rec["right"]) * 0.5
             cy = (rec["top"] + rec["bottom"]) * 0.5
-            default_txt = today_str if "date" in rec["name"].lower() else (rec["text"] or rec["name"])
+            t_txt = tinfo.get("text", "")
+            default_txt = today_str if "date" in rec["name"].lower() else (t_txt or rec["name"])
+            f_px = float(tinfo.get("font_px", 0.0))
+            h_frac = (f_px / doc_h) if f_px > 0.0 else (max(0.06, min(0.45, lh / doc_h)) if lh > 0 else 0.16)
+            fname = tinfo.get("font_name", "")
             fields.append({
                 "name": rec["name"],
                 "text": default_txt,
-                "u": _clamp01(cx / doc_w) if lw > 0 else 0.5,
+                "u": _clamp01(ax_x / doc_w) if lw > 0 else 0.5,
                 "v": _clamp01(1.0 - cy / doc_h) if lh > 0 else 0.2,
-                "h_frac": max(0.06, min(0.45, lh / doc_h)) if lh > 0 else 0.16,
-                "color": [1.0, 1.0, 1.0, 1.0],
+                "h_frac": max(0.02, min(0.85, h_frac)),
+                "color": list(tinfo.get("color") or (1.0, 1.0, 1.0, 1.0)),
+                "align": align,
+                "font_name": fname,
+                "font_path": _resolve_system_font(fname),
+                "base_rot": float(tinfo.get("base_rot", 0.0)),
             })
             continue
 
@@ -1184,14 +1435,14 @@ class UI:
         if tex is not None:
             self._images.append((tex, (p0, p1, p2, p3), uv, float(alpha), str(blend)))
 
-    def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False):
+    def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False, rot=0.0, font_id=0):
         if not txt:
             return
         self._texts.append((
             x, y0, y1, str(txt),
             tuple(color or THEME["TEXT"]),
             max(8, int(round(size))),
-            x1, align, bool(shadow),
+            x1, align, bool(shadow), float(rot), int(font_id),
         ))
 
     def button(self, x0, y0, x1, y1, label, kind=None, active=False,
@@ -1281,37 +1532,68 @@ class UI:
             self._aa_line_col.clear()
 
         gpu.state.blend_set("ALPHA")
-        for x, y0, y1, txt, col, size, x1, align, shadow in self._texts:
-            blf.size(0, size)
+        for t_rec in self._texts:
+            if len(t_rec) >= 11:
+                x, y0, y1, txt, col, size, x1, align, shadow, rot, font_id = t_rec
+            else:
+                x, y0, y1, txt, col, size, x1, align, shadow = t_rec
+                rot, font_id = 0.0, 0
+            fid = int(font_id) if font_id else 0
+            blf.size(fid, size)
             draw_txt = txt
             if x1 is not None:
                 avail = (x1 - x) if align == "LEFT" else ((x1 - x) * 2.0 if align == "CENTER" else (x - x1))
                 if align == "CENTER" and x1 is not None:
                     avail = max(8.0, (x1 - x) * 2.0)
-                draw_txt = _ellipsize(0, txt, avail)
+                draw_txt = _ellipsize(fid, txt, avail)
             if not draw_txt:
                 continue
-            tw, th = blf.dimensions(0, draw_txt)
-            if align == "CENTER":
-                tx = x - tw * 0.5
-            elif align == "RIGHT":
-                tx = x - tw
-            else:
-                tx = x
-            ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
-            blf.position(0, round(tx), round(ty), 0)
-            blf.color(0, *col)
-            if shadow:
+            tw, th = blf.dimensions(fid, draw_txt)
+            if abs(rot) > 1e-4:
+                mid_y = (y0 + y1) * 0.5
+                if align == "CENTER":
+                    ox = -tw * 0.5
+                elif align == "RIGHT":
+                    ox = -tw
+                else:
+                    ox = 0.0
+                oy = -th * 0.42
+                ca, sa = math.cos(rot), math.sin(rot)
+                px = x + ox * ca - oy * sa
+                py = mid_y + ox * sa + oy * ca
+                blf.position(fid, px, py, 0)
                 try:
-                    blf.enable(0, blf.SHADOW)
-                    blf.shadow(0, 3, 0.0, 0.0, 0.0, 0.65)
-                    blf.shadow_offset(0, 1, -1)
+                    blf.enable(fid, blf.ROTATION)
+                    blf.rotation(fid, rot)
                 except Exception:
                     pass
-            blf.draw(0, draw_txt)
+            else:
+                if align == "CENTER":
+                    tx = x - tw * 0.5
+                elif align == "RIGHT":
+                    tx = x - tw
+                else:
+                    tx = x
+                ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
+                blf.position(fid, round(tx), round(ty), 0)
+            blf.color(fid, *col)
             if shadow:
                 try:
-                    blf.disable(0, blf.SHADOW)
+                    blf.enable(fid, blf.SHADOW)
+                    blf.shadow(fid, 3, 0.0, 0.0, 0.0, 0.65)
+                    blf.shadow_offset(fid, 1, -1)
+                except Exception:
+                    pass
+            blf.draw(fid, draw_txt)
+            if abs(rot) > 1e-4:
+                try:
+                    blf.rotation(fid, 0.0)
+                    blf.disable(fid, blf.ROTATION)
+                except Exception:
+                    pass
+            if shadow:
+                try:
+                    blf.disable(fid, blf.SHADOW)
                 except Exception:
                     pass
         self._texts.clear()
@@ -4236,13 +4518,20 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                     lv = (float(fld.get("v", 0.5)) - 0.5) * s_h
                     fx = scx + lu * cos_a - lv * sin_a
                     fy = scy + lu * sin_a + lv * cos_a
-                    fsize = max(8, int(round(float(fld.get("h_frac", 0.16)) * s_h * 0.78)))
+                    fsize = max(8, int(round(float(fld.get("h_frac", 0.16)) * s_h)))
                     fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
                     fcol_op = (
                         float(fcol[0]), float(fcol[1]), float(fcol[2]),
                         (float(fcol[3]) if len(fcol) >= 4 else 1.0) * st_op,
                     )
-                    ui.text(fx, fy - fsize * 0.6, fy + fsize * 0.6, ftxt, fcol_op, size=fsize, align="CENTER", shadow=True)
+                    fpath = fld.get("font_path") or _resolve_system_font(fld.get("font_name", ""))
+                    fid = _get_blf_font_id(fpath)
+                    f_rot = float(stmp.get("rot", 0.0)) + float(fld.get("base_rot", 0.0))
+                    ui.text(
+                        fx, fy - fsize * 0.6, fy + fsize * 0.6, ftxt, fcol_op,
+                        size=fsize, align=fld.get("align", "CENTER"),
+                        shadow=False, rot=f_rot, font_id=fid,
+                    )
                 ui.hit(
                     min(xs), min(ys), max(xs), max(ys),
                     "mb_annot_stamp", stid=stid,
@@ -7723,6 +8012,74 @@ def _blend_rgb_f32(dst_01, src_01, mode):
     return src_01
 
 
+def _draw_stamp_fields_on_bgra(st_buf, fields, sw, sh):
+    """Render stamp text fields onto unrotated BGRA uint8 buffer using TIFF font/color/size."""
+    if not fields:
+        return st_buf
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        pil_rgba = Image.fromarray(st_buf[:, :, [2, 1, 0, 3]], mode="RGBA")
+        draw = ImageDraw.Draw(pil_rgba)
+        for fld in fields:
+            ftxt = str(fld.get("text", "")).strip()
+            if not ftxt:
+                continue
+            fx = float(fld.get("u", 0.5)) * sw
+            fy = (1.0 - float(fld.get("v", 0.5))) * sh
+            f_px = max(8, int(round(float(fld.get("h_frac", 0.16)) * sh)))
+            fpath = fld.get("font_path") or _resolve_system_font(fld.get("font_name", ""))
+            font = None
+            if fpath and os.path.isfile(fpath):
+                try:
+                    font = ImageFont.truetype(fpath, f_px)
+                except Exception:
+                    font = None
+            if font is None:
+                fallback_fp = _resolve_system_font("Arial")
+                if fallback_fp and os.path.isfile(fallback_fp):
+                    try:
+                        font = ImageFont.truetype(fallback_fp, f_px)
+                    except Exception:
+                        font = None
+            if font is None:
+                font = ImageFont.load_default()
+            fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+            rgba_c = (
+                int(max(0, min(255, float(fcol[0]) * 255))),
+                int(max(0, min(255, float(fcol[1]) * 255))),
+                int(max(0, min(255, float(fcol[2]) * 255))),
+                int(max(0, min(255, (float(fcol[3]) if len(fcol) >= 4 else 1.0) * 255))),
+            )
+            al = str(fld.get("align", "CENTER")).upper()
+            anc = "lm" if al == "LEFT" else ("rm" if al == "RIGHT" else "mm")
+            draw.text((fx, fy), ftxt, font=font, fill=rgba_c, anchor=anc)
+        out_rgba = _np.array(pil_rgba, dtype=_np.uint8)
+        return _np.ascontiguousarray(out_rgba[:, :, [2, 1, 0, 3]])
+    except Exception:
+        for fld in fields:
+            ftxt = str(fld.get("text", "")).strip()
+            if not ftxt:
+                continue
+            fx = float(fld.get("u", 0.5)) * sw
+            fy = (1.0 - float(fld.get("v", 0.5))) * sh
+            f_px = max(10.0, float(fld.get("h_frac", 0.16)) * sh)
+            font_scale = max(0.35, f_px / 24.0)
+            thick = max(1, int(round(font_scale * 1.8)))
+            (tw_p, th_p), _ = _cv2.getTextSize(ftxt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
+            al = str(fld.get("align", "CENTER")).upper()
+            tx = int(round(fx if al == "LEFT" else (fx - tw_p if al == "RIGHT" else fx - tw_p * 0.5)))
+            ty = int(round(fy + th_p * 0.45))
+            fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
+            bgra_c = (
+                int(max(0, min(255, float(fcol[2]) * 255))),
+                int(max(0, min(255, float(fcol[1]) * 255))),
+                int(max(0, min(255, float(fcol[0]) * 255))),
+                int(max(0, min(255, (float(fcol[3]) if len(fcol) >= 4 else 1.0) * 255))),
+            )
+            _cv2.putText(st_buf, ftxt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, bgra_c, thick, _cv2.LINE_AA)
+        return st_buf
+
+
 def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
     """Composite stamp images & text fields onto a uint8 BGR or BGRA canvas."""
     if not stamps:
@@ -7742,11 +8099,20 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
         cy = (1.0 - float(stmp.get("v", 0.5))) * H
         rot = float(stmp.get("rot", 0.0))
 
+        fields = [f for f in stmp.get("fields", ()) if str(f.get("text", "")).strip()]
         if rgba_f32 is not None:
             st_bgra = _np.ascontiguousarray(
                 _np.clip(rgba_f32[::-1, :, [2, 1, 0, 3]] * 255.0, 0.0, 255.0).astype(_np.uint8)
             )
-            st_resized = _cv2.resize(st_bgra, (sw, sh), interpolation=_cv2.INTER_AREA)
+            st_buf = _cv2.resize(st_bgra, (sw, sh), interpolation=_cv2.INTER_AREA)
+        elif fields:
+            st_buf = _np.zeros((sh, sw, 4), dtype=_np.uint8)
+        else:
+            st_buf = None
+
+        if st_buf is not None:
+            if fields:
+                st_buf = _draw_stamp_fields_on_bgra(st_buf, fields, sw, sh)
             if abs(rot) > 1e-4:
                 M = _cv2.getRotationMatrix2D((sw * 0.5, sh * 0.5), math.degrees(rot), 1.0)
                 cos_r, sin_r = abs(M[0, 0]), abs(M[0, 1])
@@ -7754,8 +8120,8 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
                 nh = max(1, int(sh * cos_r + sw * sin_r))
                 M[0, 2] += (nw * 0.5) - sw * 0.5
                 M[1, 2] += (nh * 0.5) - sh * 0.5
-                st_resized = _cv2.warpAffine(st_resized, M, (nw, nh), flags=_cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
-            rh, rw = st_resized.shape[:2]
+                st_buf = _cv2.warpAffine(st_buf, M, (nw, nh), flags=_cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+            rh, rw = st_buf.shape[:2]
             x0 = int(round(cx - rw * 0.5))
             y0 = int(round(cy - rh * 0.5))
             x1, y1 = min(W, x0 + rw), min(H, y0 + rh)
@@ -7763,7 +8129,7 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
             if x1 > ix0 and y1 > iy0:
                 sx0, sy0 = ix0 - x0, iy0 - y0
                 sx1, sy1 = sx0 + (x1 - ix0), sy0 + (y1 - iy0)
-                patch = st_resized[sy0:sy1, sx0:sx1]
+                patch = st_buf[sy0:sy1, sx0:sx1]
                 alpha = (patch[:, :, 3:4].astype(_np.float32) / 255.0) * st_op
                 if has_alpha:
                     dst_a = canvas[iy0:y1, ix0:x1, 3:4].astype(_np.float32) / 255.0
@@ -7782,35 +8148,6 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
                     canvas[iy0:y1, ix0:x1] = _np.clip(
                         src_f * alpha + dst * (1.0 - alpha), 0.0, 255.0,
                     ).astype(_np.uint8)
-
-        fields = [f for f in stmp.get("fields", ()) if str(f.get("text", "")).strip()]
-        if fields:
-            cos_a, sin_a = math.cos(rot), math.sin(rot)
-            txt_target = _np.zeros((H, W, 4), dtype=_np.uint8) if st_op < 0.999 else canvas
-            txt_has_alpha = (txt_target.ndim == 3 and txt_target.shape[2] == 4)
-            for fld in fields:
-                ftxt = str(fld.get("text", "")).strip()
-                lu = (float(fld.get("u", 0.5)) - 0.5) * sw
-                lv = (float(fld.get("v", 0.5)) - 0.5) * sh
-                fx = cx + lu * cos_a - lv * sin_a
-                fy = cy - (lu * sin_a + lv * cos_a)
-                f_px = max(12.0, float(fld.get("h_frac", 0.16)) * sh * 0.72)
-                font_scale = max(0.35, f_px / 24.0)
-                thick = max(1, int(round(font_scale * 1.8)))
-                (tw_p, th_p), _ = _cv2.getTextSize(ftxt, _cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
-                tx = int(round(fx - tw_p * 0.5))
-                ty = int(round(fy + th_p * 0.45))
-                fcol = fld.get("color", (1.0, 1.0, 1.0, 1.0))
-                if txt_has_alpha:
-                    sh_col = (0, 0, 0, 255)
-                    fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255), 255)
-                else:
-                    sh_col = (0, 0, 0)
-                    fg_col = (int(fcol[2] * 255), int(fcol[1] * 255), int(fcol[0] * 255))
-                _cv2.putText(txt_target, ftxt, (tx + 1, ty + 1), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, sh_col, thick + 1, _cv2.LINE_AA)
-                _cv2.putText(txt_target, ftxt, (tx, ty), _cv2.FONT_HERSHEY_SIMPLEX, font_scale, fg_col, thick, _cv2.LINE_AA)
-            if st_op < 0.999:
-                _porter_duff_over_bgra(canvas, txt_target, st_op)
     return canvas
 
 

@@ -2130,6 +2130,7 @@ class BrowserState:
         self.dragging_splitter = False
         self.grid_view_rects = {}  # region_ptr -> (gx0, gy0, gx1, gy1)
         self.dragging_scrollbar = False
+        self.export_progress = None  # {"label": str, "current": int, "total": int, "detail": str}
 
         # Hover & interaction
         self.mouse_x = -1.0
@@ -5144,6 +5145,27 @@ def _draw_callback():
     else:
         ui.text(W - 10.0 * u, 0, foot_h, f"Video: {backend}", THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
 
+    if STATE.export_progress is not None:
+        prog = STATE.export_progress
+        p_tot = max(1, int(prog.get("total", 1)))
+        p_cur = max(0, min(p_tot, int(prog.get("current", 0))))
+        p_frac = p_cur / p_tot
+        p_pct = int(round(p_frac * 100.0))
+        pw = min(max(180.0 * u, W - 40.0 * u), 420.0 * u)
+        px0 = (W - pw) * 0.5
+        px1 = px0 + pw
+        py0 = foot_h + 8.0 * u
+        py1 = py0 + 36.0 * u
+        ui.rrect(px0, py0, px1, py1, THEME["BG_DARK"], r=6.0 * u, outline=THEME["ACCENT"])
+        lbl = str(prog.get("label") or "Exporting")
+        det = str(prog.get("detail") or f"{p_cur} / {p_tot}")
+        ui.text(px0 + 10.0 * u, py1 - 18.0 * u, py1 - 2.0 * u, f"{lbl}: {det} ({p_pct}%)", THEME["TEXT_HI"], size=10 * u, x1=px1 - 10.0 * u)
+        tx0, ty0, tx1, ty1 = px0 + 10.0 * u, py0 + 6.0 * u, px1 - 10.0 * u, py0 + 13.0 * u
+        ui.rrect(tx0, ty0, tx1, ty1, THEME["BG"], r=3.0 * u)
+        if p_frac > 0.0:
+            fw = max(6.0 * u, (tx1 - tx0) * p_frac)
+            ui.rrect(tx0, ty0, min(tx1, tx0 + fw), ty1, THEME["ACCENT"], r=3.0 * u)
+
     ui.flush()
 
 
@@ -7330,23 +7352,20 @@ def _probe_item_resolution(item):
     if item["is_video"]:
         _, _, w, h = STATE.decoder.get_meta(item["path"])
     else:
-        cached = STATE.thumb_cache.get(item["path"])
-        if cached is not None:
-            w, h = int(cached[1]), int(cached[2])
+        probe_path = (item.get("frames") or (item["path"],))[0]
+        try:
+            import imbuf
+            ib = imbuf.load(probe_path)
+            if ib is not None:
+                w, h = int(ib.size[0]), int(ib.size[1])
+        except Exception:
+            pass
         if (w <= 0 or h <= 0) and _cv2 is not None and _np is not None:
             try:
-                data = _np.fromfile(item["path"], dtype=_np.uint8)
+                data = _np.fromfile(probe_path, dtype=_np.uint8)
                 frm = _cv2.imdecode(data, _cv2.IMREAD_UNCHANGED)
                 if frm is not None:
                     h, w = frm.shape[:2]
-            except Exception:
-                pass
-        if w <= 0 or h <= 0:
-            try:
-                import imbuf
-                ib = imbuf.load(item["path"])
-                if ib is not None:
-                    w, h = int(ib.size[0]), int(ib.size[1])
             except Exception:
                 pass
     if w <= 0 or h <= 0:
@@ -8589,6 +8608,78 @@ class DUMB_MB_OT_export_pdf(bpy.types.Operator):
         layout.prop(self, "jpeg_quality")
         layout.prop(self, "include_notes")
 
+    def _finish_pdf_export(self, context, out_path, pages):
+        wm = getattr(context, "window_manager", None)
+        if getattr(self, "_pdf_timer", None) is not None and wm is not None and hasattr(wm, "event_timer_remove"):
+            try:
+                wm.event_timer_remove(self._pdf_timer)
+            except Exception:
+                pass
+            self._pdf_timer = None
+        try:
+            if wm is not None and hasattr(wm, "progress_end"):
+                wm.progress_end()
+        except Exception:
+            pass
+        STATE.export_progress = None
+        _tag_redraw_all()
+        if pages is None:
+            return {"CANCELLED"}
+        try:
+            _write_annotated_pdf(out_path, pages, include_notes=self.include_notes)
+        except Exception as e:
+            self.report({"ERROR"}, f"PDF export failed: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Exported {len(pages)} annotated frame(s) to {os.path.basename(out_path)}")
+        return {"FINISHED"}
+
+    def modal(self, context, event):
+        wm = getattr(context, "window_manager", None)
+        if event.type == "ESC":
+            self._finish_pdf_export(context, self._pdf_out_path, None)
+            self.report({"WARNING"}, "PDF export cancelled")
+            return {"CANCELLED"}
+        if event.type == "TIMER":
+            if self._pdf_idx < len(self._pdf_tasks):
+                item, mname, fps, rating, title, f_idx, fdata = self._pdf_tasks[self._pdf_idx]
+                jbytes, iw, ih = _extract_frame_jpeg(item, f_idx, max_dim=self._pdf_max_dim, quality=self.jpeg_quality)
+                self._pdf_pages.append({
+                    "title": title,
+                    "frame": f_idx,
+                    "timecode": fdata.get("timecode") or _frame_to_timecode(f_idx, fps),
+                    "rating": rating,
+                    "jpeg": jbytes,
+                    "w": iw,
+                    "h": ih,
+                    "strokes": list(fdata.get("strokes", ())),
+                    "texts": list(fdata.get("texts", ())),
+                    "stamps": list(fdata.get("stamps", ())),
+                })
+                self._pdf_idx += 1
+                tot = len(self._pdf_tasks) + 1
+                STATE.export_progress = {
+                    "label": "Exporting PDF",
+                    "current": self._pdf_idx,
+                    "total": tot,
+                    "detail": f"Frame {self._pdf_idx} / {len(self._pdf_tasks)}",
+                }
+                if wm is not None and hasattr(wm, "progress_update"):
+                    try:
+                        wm.progress_update(self._pdf_idx)
+                    except Exception:
+                        pass
+                _tag_redraw_all()
+                return {"RUNNING_MODAL"}
+            STATE.export_progress = {
+                "label": "Exporting PDF",
+                "current": len(self._pdf_tasks),
+                "total": len(self._pdf_tasks) + 1,
+                "detail": "Writing PDF...",
+            }
+            _tag_redraw_all()
+            return self._finish_pdf_export(context, self._pdf_out_path, self._pdf_pages)
+        return {"RUNNING_MODAL"}
+
     def execute(self, context):
         out_path = bpy.path.abspath(self.filepath or "").strip()
         if not out_path:
@@ -8604,7 +8695,7 @@ class DUMB_MB_OT_export_pdf(bpy.types.Operator):
         else:
             targets = list(STATE.all_items)
 
-        pages = []
+        tasks = []
         max_dim = int(self.max_dim)
         for item in targets:
             mname = item["name"]
@@ -8618,6 +8709,45 @@ class DUMB_MB_OT_export_pdf(bpy.types.Operator):
                 fdata = STATE.get_frame_annot(mname, f_idx, create=False)
                 if not fdata:
                     continue
+                tasks.append((item, mname, fps, rating, title, f_idx, fdata))
+
+        if not tasks:
+            self.report({"WARNING"}, "No annotated frames found to export")
+            return {"CANCELLED"}
+
+        wm = getattr(context, "window_manager", None)
+        tot = len(tasks) + 1
+        STATE.export_progress = {
+            "label": "Exporting PDF",
+            "current": 0,
+            "total": tot,
+            "detail": f"0 / {len(tasks)}",
+        }
+        if wm is not None and hasattr(wm, "progress_begin"):
+            try:
+                wm.progress_begin(0, tot)
+            except Exception:
+                pass
+
+        if (
+            getattr(context, "window", None) is not None
+            and wm is not None
+            and hasattr(wm, "event_timer_add")
+            and hasattr(wm, "modal_handler_add")
+        ):
+            self._pdf_tasks = tasks
+            self._pdf_pages = []
+            self._pdf_idx = 0
+            self._pdf_out_path = out_path
+            self._pdf_max_dim = max_dim
+            self._pdf_timer = wm.event_timer_add(0.005, window=context.window)
+            wm.modal_handler_add(self)
+            _tag_redraw_all()
+            return {"RUNNING_MODAL"}
+
+        pages = []
+        try:
+            for idx, (item, mname, fps, rating, title, f_idx, fdata) in enumerate(tasks, start=1):
                 jbytes, iw, ih = _extract_frame_jpeg(item, f_idx, max_dim=max_dim, quality=self.jpeg_quality)
                 pages.append({
                     "title": title,
@@ -8631,19 +8761,117 @@ class DUMB_MB_OT_export_pdf(bpy.types.Operator):
                     "texts": list(fdata.get("texts", ())),
                     "stamps": list(fdata.get("stamps", ())),
                 })
-
-        if not pages:
-            self.report({"WARNING"}, "No annotated frames found to export")
-            return {"CANCELLED"}
-
-        try:
+                STATE.export_progress = {
+                    "label": "Exporting PDF",
+                    "current": idx,
+                    "total": tot,
+                    "detail": f"Frame {idx} / {len(tasks)}",
+                }
+                if wm is not None and hasattr(wm, "progress_update"):
+                    try:
+                        wm.progress_update(idx)
+                    except Exception:
+                        pass
             _write_annotated_pdf(out_path, pages, include_notes=self.include_notes)
         except Exception as e:
             self.report({"ERROR"}, f"PDF export failed: {e}")
             return {"CANCELLED"}
+        finally:
+            try:
+                if wm is not None and hasattr(wm, "progress_end"):
+                    wm.progress_end()
+            except Exception:
+                pass
+            STATE.export_progress = None
+            _tag_redraw_all()
 
         self.report({"INFO"}, f"Exported {len(pages)} annotated frame(s) to {os.path.basename(out_path)}")
         return {"FINISHED"}
+
+
+_MP4_EXPORT_JOB = None
+
+
+def _vse_new_movie(strips, name, filepath, channel, frame_start):
+    try:
+        return strips.new_movie(name=name, filepath=filepath, channel=channel, frame_start=frame_start, fit_method="FIT")
+    except TypeError:
+        return strips.new_movie(name=name, filepath=filepath, channel=channel, frame_start=frame_start)
+
+
+def _vse_new_image(strips, name, filepath, channel, frame_start):
+    try:
+        return strips.new_image(name=name, filepath=filepath, channel=channel, frame_start=frame_start, fit_method="FIT")
+    except TypeError:
+        return strips.new_image(name=name, filepath=filepath, channel=channel, frame_start=frame_start)
+
+
+def _mp4_on_render_write(scene, depsgraph=None):
+    job = _MP4_EXPORT_JOB
+    if not job or scene != job.get("scene"):
+        return
+    start_f = int(job["start_frame"])
+    tot = max(1, int(job["total_frames"]))
+    cur = max(1, min(tot, int(getattr(scene, "frame_current", start_f)) - start_f + 1))
+    STATE.export_progress = {
+        "label": "Exporting MP4",
+        "current": cur,
+        "total": tot,
+        "detail": f"Frame {cur} / {tot}",
+    }
+    wm = job.get("wm")
+    if wm is not None and hasattr(wm, "progress_update"):
+        try:
+            wm.progress_update(cur)
+        except Exception:
+            pass
+    _tag_redraw_all()
+
+
+def _cleanup_mp4_export_job():
+    global _MP4_EXPORT_JOB
+    job = _MP4_EXPORT_JOB
+    _MP4_EXPORT_JOB = None
+    if not job:
+        return
+    handlers = getattr(getattr(bpy, "app", None), "handlers", None)
+    if handlers is not None:
+        for hname, fn in (
+            ("render_write", _mp4_on_render_write),
+            ("render_complete", _mp4_on_render_done),
+            ("render_cancel", _mp4_on_render_done),
+        ):
+            hlist = getattr(handlers, hname, None)
+            if hlist is not None:
+                while fn in hlist:
+                    hlist.remove(fn)
+    wm = job.get("wm")
+    if wm is not None and hasattr(wm, "progress_end"):
+        try:
+            wm.progress_end()
+        except Exception:
+            pass
+    STATE.export_progress = None
+    tmp_scene = job.get("scene")
+    if tmp_scene is not None:
+        try:
+            bpy.data.scenes.remove(tmp_scene)
+        except Exception:
+            pass
+    for tf in job.get("temp_files", ()):
+        try:
+            if os.path.isfile(tf):
+                os.remove(tf)
+        except Exception:
+            pass
+    _tag_redraw_all()
+
+
+def _mp4_on_render_done(scene, depsgraph=None):
+    job = _MP4_EXPORT_JOB
+    if not job or scene != job.get("scene"):
+        return
+    _cleanup_mp4_export_job()
 
 
 class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
@@ -8673,8 +8901,13 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
         description="Composite any stamps and annotations onto exported video/image strips",
     )
 
+    def _export_items(self):
+        if STATE.sequence_mode and STATE.sequence_segments:
+            return [seg["item"] for seg in STATE.sequence_segments]
+        return STATE.get_selected_items_in_order()
+
     def invoke(self, context, event):
-        items = STATE.get_selected_items_in_order()
+        items = self._export_items()
         if not items:
             self.report({"WARNING"}, "No files selected")
             return {"CANCELLED"}
@@ -8690,7 +8923,7 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
-        items = STATE.get_selected_items_in_order()
+        items = self._export_items()
         layout.label(text=f"Export {len(items)} item(s) to MP4", icon="RENDER_ANIMATION")
         layout.prop(self, "quality")
         layout.prop(self, "fps")
@@ -8699,7 +8932,8 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
         layout.prop(self, "include_stamps")
 
     def execute(self, context):
-        items = STATE.get_selected_items_in_order()
+        global _MP4_EXPORT_JOB
+        items = self._export_items()
         if not items:
             self.report({"WARNING"}, "No files selected")
             return {"CANCELLED"}
@@ -8715,6 +8949,8 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
         w, h = _probe_item_resolution(items[0])
         tmp_scene = bpy.data.scenes.new("__mb_mp4_export__")
         temp_files = []
+        wm = getattr(context, "window_manager", None)
+        async_started = False
         try:
             r = tmp_scene.render
             r.resolution_x = w
@@ -8734,7 +8970,8 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
             r.ffmpeg.codec = "H264"
             r.ffmpeg.constant_rate_factor = self.quality
             r.ffmpeg.ffmpeg_preset = "GOOD"
-            r.ffmpeg.audio_codec = "AAC" if self.include_audio else "NONE"
+            has_video_audio = self.include_audio and any(it.get("is_video") for it in items)
+            r.ffmpeg.audio_codec = "AAC" if has_video_audio else "NONE"
 
             try:
                 tmp_scene.view_settings.view_transform = "Standard"
@@ -8749,7 +8986,8 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
             cursor = 1
             for item in items:
                 if item["is_video"]:
-                    strip = strips.new_movie(
+                    strip = _vse_new_movie(
+                        strips,
                         name=item["name"],
                         filepath=item["path"],
                         channel=1,
@@ -8765,9 +9003,16 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                             )
                         except Exception:
                             pass
+                    strip_start = cursor
+                    strip_end = int(getattr(strip, "frame_final_end", 0) or 0)
+                    if strip_end <= strip_start:
+                        fc, _ = STATE._item_timeline_meta(item)
+                        strip_end = strip_start + max(1, fc)
+                    strip_dur = max(1, strip_end - strip_start)
                 elif item.get("is_sequence"):
                     frames = item.get("frames", (item["path"],))
-                    strip = strips.new_image(
+                    strip = _vse_new_image(
+                        strips,
                         name=item["name"],
                         filepath=frames[0],
                         channel=1,
@@ -8775,18 +9020,22 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                     )
                     for fp in frames[1:]:
                         strip.elements.append(os.path.basename(fp))
+                    strip_dur = max(1, len(frames))
+                    strip.frame_final_duration = strip_dur
+                    strip_start = cursor
+                    strip_end = strip_start + strip_dur
                 else:
-                    strip = strips.new_image(
+                    strip = _vse_new_image(
+                        strips,
                         name=item["name"],
                         filepath=item["path"],
                         channel=1,
                         frame_start=cursor,
                     )
-                    strip.frame_final_duration = max(1, int(round(self.fps * self.image_hold_sec)))
-
-                strip_start = cursor
-                strip_end = int(getattr(strip, "frame_final_end", cursor + 50))
-                strip_dur = max(1, strip_end - strip_start)
+                    strip_dur = max(1, int(round(self.fps * self.image_hold_sec)))
+                    strip.frame_final_duration = strip_dur
+                    strip_start = cursor
+                    strip_end = strip_start + strip_dur
 
                 if getattr(self, "include_stamps", True):
                     an_ranges = [
@@ -8807,7 +9056,8 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                                 e_clamp = max(s_clamp, min(strip_dur - 1, ef))
                                 ov_start = strip_start + s_clamp
                                 ov_dur = max(1, (e_clamp - s_clamp) + 1)
-                            ov = strips.new_image(
+                            ov = _vse_new_image(
+                                strips,
                                 name=f"{item['name']}_stamp_{idx}",
                                 filepath=tmp_png,
                                 channel=3 + idx,
@@ -8832,18 +9082,74 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
 
             tmp_scene.frame_start = 1
             tmp_scene.frame_end = max(1, cursor - 1)
-            bpy.ops.render.render(animation=True, scene=tmp_scene.name)
-        finally:
-            try:
-                bpy.data.scenes.remove(tmp_scene)
-            except Exception:
-                pass
-            for tf in temp_files:
+            total_frames = max(1, tmp_scene.frame_end - tmp_scene.frame_start + 1)
+
+            STATE.export_progress = {
+                "label": "Exporting MP4",
+                "current": 0,
+                "total": total_frames,
+                "detail": f"0 / {total_frames}",
+            }
+            if wm is not None and hasattr(wm, "progress_begin"):
                 try:
-                    if os.path.isfile(tf):
-                        os.remove(tf)
+                    wm.progress_begin(0, total_frames)
                 except Exception:
                     pass
+            _tag_redraw_all()
+
+            handlers = getattr(getattr(bpy, "app", None), "handlers", None)
+            can_async = (
+                getattr(context, "window", None) is not None
+                and handlers is not None
+                and hasattr(handlers, "render_write")
+                and hasattr(handlers, "render_complete")
+                and hasattr(handlers, "render_cancel")
+            )
+            if can_async:
+                _cleanup_mp4_export_job()
+                _MP4_EXPORT_JOB = {
+                    "scene": tmp_scene,
+                    "temp_files": temp_files,
+                    "wm": wm,
+                    "start_frame": tmp_scene.frame_start,
+                    "total_frames": total_frames,
+                    "out_path": out_path,
+                }
+                handlers.render_write.append(_mp4_on_render_write)
+                handlers.render_complete.append(_mp4_on_render_done)
+                handlers.render_cancel.append(_mp4_on_render_done)
+                try:
+                    res = bpy.ops.render.render("INVOKE_DEFAULT", animation=True, scene=tmp_scene.name)
+                except TypeError:
+                    res = bpy.ops.render.render(animation=True, scene=tmp_scene.name)
+                if res == {"RUNNING_MODAL"}:
+                    async_started = True
+                    self.report({"INFO"}, f"Exporting MP4: {os.path.basename(out_path)}")
+                    return {"FINISHED"}
+                _cleanup_mp4_export_job()
+                self.report({"INFO"}, f"Saved MP4: {out_path}")
+                return {"FINISHED"}
+
+            bpy.ops.render.render(animation=True, scene=tmp_scene.name)
+        finally:
+            if not async_started:
+                try:
+                    if wm is not None and hasattr(wm, "progress_end"):
+                        wm.progress_end()
+                except Exception:
+                    pass
+                STATE.export_progress = None
+                try:
+                    bpy.data.scenes.remove(tmp_scene)
+                except Exception:
+                    pass
+                for tf in temp_files:
+                    try:
+                        if os.path.isfile(tf):
+                            os.remove(tf)
+                    except Exception:
+                        pass
+                _tag_redraw_all()
 
         self.report({"INFO"}, f"Saved MP4: {out_path}")
         return {"FINISHED"}

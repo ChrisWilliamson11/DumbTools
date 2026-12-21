@@ -56,6 +56,14 @@ ANNOT_BRUSH_SIZES = (
     (5.5, 20.0, 4.6),
     (9.0, 28.0, 6.0),
 )
+STAMP_BLEND_MODES = (
+    ("NORMAL", "Normal"),
+    ("MULTIPLY", "Multiply"),
+    ("SCREEN", "Screen"),
+    ("ADD", "Add"),
+    ("OVERLAY", "Overlay"),
+)
+_STAMP_BLEND_LABEL = dict(STAMP_BLEND_MODES)
 
 
 def _smooth_polyline(pts):
@@ -657,6 +665,28 @@ def _parse_layered_tiff(path):
     return None, doc_w, doc_h, fields
 
 
+def _get_stamp_multiply_tex(asset, opacity=1.0):
+    """Return a white-matted GPUTexture for accurate GPU MULTIPLY blending at any opacity."""
+    if not asset or asset.get("rgba") is None or _np is None:
+        return asset.get("tex") if asset else None
+    op_q = round(max(0.0, min(1.0, float(opacity))), 2)
+    cache = asset.setdefault("mul_tex_cache", {})
+    if op_q in cache:
+        return cache[op_q]
+    rgba = asset["rgba"]
+    h, w = rgba.shape[:2]
+    a_eff = rgba[:, :, 3:4] * op_q
+    rgb_m = 1.0 - a_eff * (1.0 - rgba[:, :, :3])
+    ones = _np.ones((h, w, 1), dtype=_np.float32)
+    out = _np.ascontiguousarray(_np.concatenate((rgb_m, ones), axis=2), dtype=_np.float32)
+    try:
+        tex = _make_gpu_texture_from_rgba(out, w, h)
+    except Exception:
+        tex = asset.get("tex")
+    cache[op_q] = tex
+    return tex
+
+
 def _load_stamp_asset(path):
     norm_p = os.path.normpath(path)
     cached = STATE.stamp_asset_cache.get(norm_p)
@@ -1146,13 +1176,13 @@ class UI:
         if outline:
             self.line(pts, outline, closed=True)
 
-    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0):
+    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0, blend="NORMAL"):
         if tex is not None and x1 > x0 and y1 > y0:
-            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv, float(alpha)))
+            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv, float(alpha), str(blend)))
 
-    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0):
+    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0, blend="NORMAL"):
         if tex is not None:
-            self._images.append((tex, (p0, p1, p2, p3), uv, float(alpha)))
+            self._images.append((tex, (p0, p1, p2, p3), uv, float(alpha), str(blend)))
 
     def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False):
         if not txt:
@@ -1199,13 +1229,23 @@ class UI:
             img_shader = gpu.shader.from_builtin("IMAGE")
             col_shader = None
             for img_rec in self._images:
-                if len(img_rec) >= 4:
+                if len(img_rec) >= 5:
+                    tex, quad_pts, uv, alpha, blend = img_rec
+                elif len(img_rec) >= 4:
                     tex, quad_pts, uv, alpha = img_rec
+                    blend = "NORMAL"
                 else:
                     tex, quad_pts, uv = img_rec
-                    alpha = 1.0
+                    alpha, blend = 1.0, "NORMAL"
                 u0, v0, u1, v1 = uv
                 try:
+                    bmode = str(blend or "NORMAL").upper()
+                    if bmode == "MULTIPLY":
+                        gpu.state.blend_set("MULTIPLY")
+                    elif bmode in ("ADD", "SCREEN"):
+                        gpu.state.blend_set("ADDITIVE")
+                    else:
+                        gpu.state.blend_set("ALPHA")
                     use_col = (alpha < 0.999)
                     if use_col:
                         if col_shader is None:
@@ -1227,6 +1267,7 @@ class UI:
                     batch.draw(sh)
                 except Exception:
                     pass
+            gpu.state.blend_set("ALPHA")
             self._images.clear()
 
         if self._aa_line_pos:
@@ -2336,6 +2377,7 @@ class BrowserState:
                 "scale": float(scale),
                 "rot": 0.0,
                 "opacity": 1.0,
+                "blend": "NORMAL",
                 "aspect": aspect,
                 "fields": [dict(f) for f in base_fields],
             }
@@ -2376,6 +2418,7 @@ class BrowserState:
                         stmp["scale"] = float(src_stamp.get("scale", 0.14))
                         stmp["rot"] = float(src_stamp.get("rot", 0.0))
                         stmp["opacity"] = float(src_stamp.get("opacity", 1.0))
+                        stmp["blend"] = str(src_stamp.get("blend", "NORMAL"))
                         if sync_fields:
                             if skip_set:
                                 dst_fields = stmp.get("fields", [])
@@ -3235,6 +3278,9 @@ def _hide_regions_tick():
                         if getattr(sp, "show_region_toolbar", False):
                             sp.show_region_toolbar = False
                             changed = True
+                        if getattr(sp, "show_region_header", False):
+                            sp.show_region_header = False
+                            changed = True
                         if changed:
                             area.tag_redraw()
     except Exception:
@@ -3510,6 +3556,95 @@ def _draw_stars(ui, cx_start, cy, star_r, step, rating, hover_star, path):
 def _draw_grid(ui, wm, gx0, gy0, gx1, gy1):
     u = ui.u
     STATE.grid_view_rects[ui.region.as_pointer()] = (gx0, gy0, gx1, gy1)
+
+    # Explorer Header Bar (Star filter group, Media type group, Sort, Seq, Thumb Size)
+    eh_h = 28.0 * u
+    eh_y1 = gy1
+    eh_y0 = max(gy0 + 1.0, eh_y1 - eh_h)
+    ui.rect(gx0, eh_y0, gx1, eh_y1, THEME["BG_DARK"])
+    ui.line(((gx0, eh_y0), (gx1, eh_y0)), THEME["LINE"])
+    ui.hit(gx0, eh_y0, gx1, eh_y1, "block")
+
+    ex = gx0 + 6.0 * u
+    erx = gx1 - 6.0 * u
+    bh_e = 18.0 * u
+    by0_e = eh_y0 + (eh_h - bh_e) * 0.5
+    by1_e = by0_e + bh_e
+
+    # Right-aligned Thumbnail Size slider
+    if erx - ex > 420.0 * u:
+        sl_w = 64.0 * u
+        lbl_sz_w = 26.0 * u
+        sl_x1 = erx - 2.0 * u
+        sl_x0 = sl_x1 - sl_w
+        ui.text(sl_x0 - lbl_sz_w - 2.0 * u, by0_e, by1_e, "Size", THEME["TEXT_DIM"], size=9 * u, x1=sl_x0 - 2.0 * u, align="RIGHT")
+        cur_sz = float(getattr(wm, "dumb_mb_thumb_size", 190))
+        sz_t = _clamp01((cur_sz - 70.0) / 310.0)
+        ui.rrect(sl_x0, by0_e + 5.0 * u, sl_x1, by1_e - 5.0 * u, THEME["FIELD"], r=3.0 * u, outline=THEME["LINE"])
+        fill_sx = sl_x0 + sz_t * sl_w
+        ui.rrect(sl_x0, by0_e + 5.0 * u, fill_sx, by1_e - 5.0 * u, THEME["ACCENT"], r=3.0 * u)
+        ui.rrect(fill_sx - 3.0 * u, by0_e + 2.0 * u, fill_sx + 3.0 * u, by1_e - 2.0 * u, THEME["TEXT_HI"], r=2.0 * u)
+        ui.hit(sl_x0 - 2.0 * u, by0_e, sl_x1 + 2.0 * u, by1_e, "mb_thumb_size_slider", bar_x0=sl_x0, bar_x1=sl_x1)
+        erx = sl_x0 - lbl_sz_w - 8.0 * u
+
+    # Star filter group panel
+    min_r = getattr(wm, "dumb_mb_min_rating", 1)
+    star_pills = [(0, "All", 24.0 * u), (1, "1★+", 30.0 * u), (2, "2★+", 30.0 * u), (3, "3★+", 30.0 * u), (4, "4★+", 30.0 * u), (5, "5★", 26.0 * u)]
+    sg_w = sum(p[2] for p in star_pills) + 2.0 * u * (len(star_pills) - 1) + 6.0 * u
+    if ex + sg_w <= erx:
+        ui.rrect(ex, by0_e - 1.5 * u, ex + sg_w, by1_e + 1.5 * u, THEME["BG"], r=4.0 * u, outline=THEME["LINE"])
+        sx = ex + 3.0 * u
+        for val, lbl, pw in star_pills:
+            ui.button(
+                sx, by0_e, sx + pw, by1_e,
+                lbl, kind="mb_filter_star",
+                active=(min_r == val),
+                hover=(STATE.hover_kind == f"mb_filter_star:{val}"),
+                stars=val, size=9,
+            )
+            sx += pw + 2.0 * u
+        ex += sg_w + 8.0 * u
+
+    # Media type group panel (All | Images | Videos)
+    cur_mtype = getattr(wm, "dumb_mb_media_type", "ALL")
+    type_pills = [("ALL", "All", 24.0 * u), ("IMAGE", "Images", 42.0 * u), ("VIDEO", "Videos", 42.0 * u)]
+    tg_w = sum(p[2] for p in type_pills) + 2.0 * u * (len(type_pills) - 1) + 6.0 * u
+    if ex + tg_w <= erx:
+        ui.rrect(ex, by0_e - 1.5 * u, ex + tg_w, by1_e + 1.5 * u, THEME["BG"], r=4.0 * u, outline=THEME["LINE"])
+        tx_e = ex + 3.0 * u
+        for mval, mlbl, mpw in type_pills:
+            ui.button(
+                tx_e, by0_e, tx_e + mpw, by1_e,
+                mlbl, kind="mb_media_type",
+                active=(cur_mtype == mval),
+                hover=(STATE.hover_kind == f"mb_media_type:{mval}"),
+                media_type=mval, size=9,
+            )
+            tx_e += mpw + 2.0 * u
+        ex += tg_w + 8.0 * u
+
+    # Sort & Seq
+    sort_w = 70.0 * u
+    if ex + sort_w <= erx:
+        ui.button(
+            ex, by0_e, ex + sort_w, by1_e,
+            f"Sort: {STATE.sort_mode.title()}", kind="mb_sort_cycle",
+            hover=(STATE.hover_kind == "mb_sort_cycle"), size=9,
+        )
+        ex += sort_w + 5.0 * u
+
+    seq_w = 32.0 * u
+    if ex + seq_w <= erx:
+        seq_on = bool(getattr(wm, "dumb_mb_collapse_seq", True))
+        ui.button(
+            ex, by0_e, ex + seq_w, by1_e,
+            "Seq", kind="mb_toggle_seq",
+            active=seq_on,
+            hover=(STATE.hover_kind == "mb_toggle_seq"), size=9,
+        )
+        ex += seq_w + 4.0 * u
+
+    gy1 = eh_y0 - 2.0 * u
     items = STATE.filtered_items
     if not items:
         msg = "Select a folder in the header to browse images and videos"
@@ -3895,6 +4030,17 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
             )
             sbx += ed_w + 4.0 * u
 
+        cur_b = str(sel_stamp_obj.get("blend", "NORMAL")).upper()
+        b_lbl = f"Blend: {_STAMP_BLEND_LABEL.get(cur_b, cur_b.title())}"
+        b_w = 78.0 * u
+        if sbx + b_w <= srx:
+            ui.button(
+                sbx, sy0 + 2.0 * u, sbx + b_w, sy1 - 2.0 * u,
+                b_lbl, kind="mb_annot_stamp_blend",
+                hover=(STATE.hover_kind == "mb_annot_stamp_blend"), size=9,
+            )
+            sbx += b_w + 4.0 * u
+
         for p_id, p_sc, p_lbl, p_w in (
             ("TL", 0.14, "Small TL", 54.0 * u),
             ("TR", 0.14, "Small TR", 54.0 * u),
@@ -4068,8 +4214,13 @@ def _draw_preview_pane(ui, px0, py0, px1, py1):
                 if max(xs) < vx0 or min(xs) > vx1 or max(ys) < vy0 or min(ys) > vy1:
                     continue
                 asset = _load_stamp_asset(stmp.get("path", ""))
+                st_blend = str(stmp.get("blend", "NORMAL")).upper()
                 if asset.get("tex") is not None:
-                    ui.image_quad(asset["tex"], corners[0], corners[1], corners[2], corners[3], alpha=st_op)
+                    if st_blend == "MULTIPLY" and asset.get("rgba") is not None:
+                        mul_tex = _get_stamp_multiply_tex(asset, st_op)
+                        ui.image_quad(mul_tex, corners[0], corners[1], corners[2], corners[3], alpha=1.0, blend="MULTIPLY")
+                    else:
+                        ui.image_quad(asset["tex"], corners[0], corners[1], corners[2], corners[3], alpha=st_op, blend=st_blend)
                 else:
                     ui.poly(corners, (0.12, 0.14, 0.18, 0.78 * st_op))
                     lcol = THEME["LINE"]
@@ -4408,7 +4559,11 @@ def _draw_callback():
         return
 
     sp = getattr(ctx, "space_data", None)
-    if getattr(sp, "show_region_ui", False) or getattr(sp, "show_region_toolbar", False):
+    if (
+        getattr(sp, "show_region_ui", False)
+        or getattr(sp, "show_region_toolbar", False)
+        or getattr(sp, "show_region_header", False)
+    ):
         _schedule_hide_regions()
 
     wm = ctx.window_manager
@@ -4457,12 +4612,27 @@ def _draw_callback():
     ui.line(((0, ty0), (W, ty0)), THEME["LINE"])
     ui.hit(0, ty0, W, ty1, "block")
 
-    min_r = getattr(wm, "dumb_mb_min_rating", 1)
     tx = 10.0 * u
-    choose_w = 108.0 * u
+    st_menu_w = 64.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + st_menu_w, ty1 - 5.0 * u,
+        "Starred ▾", kind="mb_starred_folders",
+        hover=(STATE.hover_kind == "mb_starred_folders"), size=10,
+    )
+    tx += st_menu_w + 4.0 * u
+
+    rec_menu_w = 60.0 * u
+    ui.button(
+        tx, ty0 + 5.0 * u, tx + rec_menu_w, ty1 - 5.0 * u,
+        "Recent ▾", kind="mb_recent_folders",
+        hover=(STATE.hover_kind == "mb_recent_folders"), size=10,
+    )
+    tx += rec_menu_w + 4.0 * u
+
+    choose_w = 94.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + choose_w, ty1 - 5.0 * u,
-        "CHOOSE FOLDER", kind="mb_choose_folder",
+        "Browse Folder", kind="mb_choose_folder",
         hover=(STATE.hover_kind == "mb_choose_folder"), size=10,
     )
     tx += choose_w + 4.0 * u
@@ -4477,31 +4647,15 @@ def _draw_callback():
         text_color=THEME["SEL_YELLOW"] if is_f_st else THEME["TEXT_DIM"],
         size=12,
     )
-    tx += star_f_w + 10.0 * u
+    tx += star_f_w + 4.0 * u
 
-    ui.text(tx, ty0, ty1, "Filter:", THEME["TEXT_DIM"], size=11 * u)
-    tx += 42.0 * u
-
-    pills = [(0, "All"), (1, "1★+"), (2, "2★+"), (3, "3★+"), (4, "4★+"), (5, "5★")]
-    for val, lbl in pills:
-        pw = 38.0 * u if val in (0, 5) else 42.0 * u
-        ui.button(
-            tx, ty0 + 5.0 * u, tx + pw, ty1 - 5.0 * u,
-            lbl, kind="mb_filter_star",
-            active=(min_r == val),
-            hover=(STATE.hover_kind == f"mb_filter_star:{val}"),
-            stars=val, size=10,
-        )
-        tx += pw + 4.0 * u
-
-    tx += 8.0 * u
-    sort_w = 78.0 * u
+    ref_w = 24.0 * u
     ui.button(
-        tx, ty0 + 5.0 * u, tx + sort_w, ty1 - 5.0 * u,
-        f"Sort: {STATE.sort_mode.title()}", kind="mb_sort_cycle",
-        hover=(STATE.hover_kind == "mb_sort_cycle"), size=10,
+        tx, ty0 + 5.0 * u, tx + ref_w, ty1 - 5.0 * u,
+        "↻", kind="mb_refresh",
+        hover=(STATE.hover_kind == "mb_refresh"), size=11,
     )
-    tx += sort_w + 14.0 * u
+    tx += ref_w + 14.0 * u
     del_w = 52.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + del_w, ty1 - 5.0 * u,
@@ -4887,6 +5041,48 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _tag_redraw_all()
                 return {"FINISHED"}
 
+            if kind == "mb_media_type":
+                wm.dumb_mb_media_type = data["media_type"]
+                STATE.rebuild_filtered(wm=wm)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if kind == "mb_toggle_seq":
+                wm.dumb_mb_collapse_seq = not bool(getattr(wm, "dumb_mb_collapse_seq", True))
+                if STATE.folder:
+                    STATE.scan_folder(STATE.folder)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if kind == "mb_thumb_size_slider":
+                self._mode = "THUMB_SIZE"
+                self._scrub_x0 = float(data["bar_x0"])
+                self._scrub_x1 = float(data["bar_x1"])
+                self._orig_thumb_size = int(getattr(wm, "dumb_mb_thumb_size", 190))
+                t = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+                wm.dumb_mb_thumb_size = int(round(70 + t * 310))
+                _tag_redraw_all()
+                context.window_manager.modal_handler_add(self)
+                return {"RUNNING_MODAL"}
+
+            if kind == "mb_starred_folders":
+                try:
+                    bpy.ops.wm.call_menu(name="DUMB_MB_MT_starred_folders")
+                except Exception:
+                    pass
+                return {"FINISHED"}
+
+            if kind == "mb_recent_folders":
+                try:
+                    bpy.ops.wm.call_menu(name="DUMB_MB_MT_recent_folders")
+                except Exception:
+                    pass
+                return {"FINISHED"}
+
+            if kind == "mb_refresh":
+                bpy.ops.dumb_mb.refresh("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
             if kind == "mb_sort_cycle":
                 order = ["NAME", "DATE", "RATING"]
                 nxt = order[(order.index(STATE.sort_mode) + 1) % len(order)]
@@ -5227,8 +5423,9 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         is_dbl = (STATE._last_text_click[1] == only_k[1]) and (now - STATE._last_text_click[0] < 0.35)
                         STATE._last_text_click = (now, only_k[1])
                         if is_dbl:
-                            bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
-                            return {"FINISHED"}
+                            self._mode = "OPEN_EDIT_STAMP"
+                            context.window_manager.modal_handler_add(self)
+                            return {"RUNNING_MODAL"}
                 STATE.preview_playing = False
                 self._mode = "XFORM_MOVE"
                 self._drag_start_x = mx
@@ -5249,6 +5446,17 @@ class DUMB_MB_OT_click(bpy.types.Operator):
 
             if kind == "mb_annot_edit_stamp":
                 bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+                return {"FINISHED"}
+
+            if kind == "mb_annot_stamp_blend":
+                _it, _fd, stmp = _get_active_stamp_ref()
+                if stmp is not None:
+                    order = [m[0] for m in STAMP_BLEND_MODES]
+                    cur_b = str(stmp.get("blend", "NORMAL")).upper()
+                    nxt_b = order[(order.index(cur_b) + 1) % len(order)] if cur_b in order else "NORMAL"
+                    stmp["blend"] = nxt_b
+                    STATE.sync_stamp_to_selected(stmp, sync_fields=False)
+                    _tag_redraw_all()
                 return {"FINISHED"}
 
             if kind == "mb_annot_stamp_preset":
@@ -5276,8 +5484,9 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 if is_dbl:
                     STATE.annot_tool = "SELECT"
                     STATE.selected_annot_ids = {obj_key}
-                    bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
-                    return {"FINISHED"}
+                    self._mode = "OPEN_EDIT_STAMP"
+                    context.window_manager.modal_handler_add(self)
+                    return {"RUNNING_MODAL"}
                 if event.ctrl:
                     if obj_key in STATE.selected_annot_ids:
                         STATE.selected_annot_ids.discard(obj_key)
@@ -5479,6 +5688,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                 _tag_redraw_all()
             elif self._mode == "IMG_SCRUB":
                 self._update_scrub(mx)
+                _tag_redraw_all()
+            elif self._mode == "THUMB_SIZE":
+                t = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
+                context.window_manager.dumb_mb_thumb_size = int(round(70 + t * 310))
                 _tag_redraw_all()
             elif self._mode == "DRAG_ANNOT_RANGE":
                 t = _clamp01((mx - self._scrub_x0) / max(1.0, self._scrub_x1 - self._scrub_x0))
@@ -5706,6 +5919,9 @@ class DUMB_MB_OT_click(bpy.types.Operator):
             elif self._mode == "DRAG_TEXT":
                 STATE.save_annotations()
                 _tag_redraw_all()
+            elif self._mode == "OPEN_EDIT_STAMP":
+                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
+                return {"FINISHED"}
             elif self._mode in ("SPLITTER", "IMG_SCRUB", "COMPARE_WIPE"):
                 if self._mode == "SPLITTER":
                     STATE.dragging_splitter = False
@@ -5777,6 +5993,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                     context.window.cursor_modal_restore()
                 except Exception:
                     pass
+                _tag_redraw_all()
+            elif self._mode == "THUMB_SIZE":
+                if hasattr(self, "_orig_thumb_size"):
+                    context.window_manager.dumb_mb_thumb_size = self._orig_thumb_size
                 _tag_redraw_all()
             elif self._mode == "PAN_VIEW":
                 STATE.view_pan_x = self._pan_orig_x
@@ -7165,10 +7385,6 @@ class DUMB_MB_OT_add_recent_stamp(bpy.types.Operator):
             STATE.annot_tool = "SELECT"
             STATE.selected_annot_ids = {("stamp", st_id)}
             _tag_redraw_all()
-            try:
-                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
-            except Exception:
-                pass
         return {"FINISHED"}
 
 
@@ -7241,10 +7457,6 @@ class DUMB_MB_OT_add_stamp(bpy.types.Operator):
             STATE.annot_tool = "SELECT"
             STATE.selected_annot_ids = {("stamp", st_id)}
             _tag_redraw_all()
-            try:
-                bpy.ops.dumb_mb.edit_stamp("INVOKE_DEFAULT")
-            except Exception:
-                pass
         return {"FINISHED"}
 
 
@@ -7374,6 +7586,11 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
     opacity: bpy.props.FloatProperty(
         name="Opacity", min=0.05, max=1.0, default=1.0, subtype="FACTOR",
     )
+    blend_mode: bpy.props.EnumProperty(
+        name="Blend Mode",
+        items=[(k, lbl, "") for k, lbl in STAMP_BLEND_MODES],
+        default="NORMAL",
+    )
 
     def invoke(self, context, event):
         _item, _fdata, stmp = _get_active_stamp_ref()
@@ -7382,6 +7599,9 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
             return {"CANCELLED"}
         STATE._renumbered_field_indices.clear()
         self.opacity = max(0.05, min(1.0, float(stmp.get("opacity", 1.0))))
+        cur_b = str(stmp.get("blend", "NORMAL")).upper()
+        if cur_b in _STAMP_BLEND_LABEL:
+            self.blend_mode = cur_b
         wm = context.window_manager
         col = getattr(wm, "dumb_mb_stamp_fields", None)
         if col is not None:
@@ -7390,7 +7610,7 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
                 entry = col.add()
                 entry.name = str(fld.get("name", "Field"))
                 entry.value = str(fld.get("text", ""))
-        return wm.invoke_props_dialog(self, width=480)
+        return wm.invoke_props_dialog(self, width=540)
 
     def draw(self, context):
         layout = self.layout
@@ -7399,18 +7619,22 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
         if col is not None and len(col) > 0:
             layout.label(text="Stamp Text Fields:", icon="FONT_DATA")
             for idx, entry in enumerate(col):
-                row = layout.row(align=True)
-                row.prop(entry, "value", text=entry.name)
+                box = layout.box()
+                r_inp = box.row()
+                r_inp.scale_y = 1.2
+                r_inp.prop(entry, "value", text=entry.name)
+                r_pre = box.row(align=True)
                 for p_id, p_lbl in (("DATE", "Date"), ("FILE", "File"), ("FRAME", "Fr"), ("RATING", "★")):
-                    op = row.operator("dumb_mb.stamp_field_preset", text=p_lbl)
+                    op = r_pre.operator("dumb_mb.stamp_field_preset", text=p_lbl)
                     op.field_idx = idx
                     op.preset = p_id
-                op_rn = row.operator("dumb_mb.stamp_field_renumber", text="Renumber")
+                op_rn = r_pre.operator("dumb_mb.stamp_field_renumber", text="Renumber")
                 op_rn.field_idx = idx
         else:
             layout.label(text="No text fields in this stamp")
         layout.separator()
         layout.prop(self, "opacity", slider=True)
+        layout.prop(self, "blend_mode")
         layout.separator()
         layout.label(text="Position & Size Presets:", icon="CON_LOCLIKE")
         r1 = layout.row(align=True)
@@ -7434,6 +7658,7 @@ class DUMB_MB_OT_edit_stamp(bpy.types.Operator):
         if stmp is None:
             return {"CANCELLED"}
         stmp["opacity"] = max(0.05, min(1.0, float(getattr(self, "opacity", stmp.get("opacity", 1.0)))))
+        stmp["blend"] = str(getattr(self, "blend_mode", stmp.get("blend", "NORMAL"))).upper()
         wm = context.window_manager
         col = getattr(wm, "dumb_mb_stamp_fields", None)
         if col is not None:
@@ -7480,6 +7705,24 @@ def _porter_duff_over_bgra(dst, src, opacity=1.0):
     return dst
 
 
+def _blend_rgb_f32(dst_01, src_01, mode):
+    """Apply Photoshop-style transfer mode on [0..1] float32 RGB/BGR arrays."""
+    m = str(mode or "NORMAL").upper()
+    if m == "MULTIPLY":
+        return dst_01 * src_01
+    if m == "SCREEN":
+        return 1.0 - (1.0 - dst_01) * (1.0 - src_01)
+    if m == "ADD":
+        return _np.clip(dst_01 + src_01, 0.0, 1.0)
+    if m == "OVERLAY":
+        return _np.where(
+            dst_01 < 0.5,
+            2.0 * dst_01 * src_01,
+            1.0 - 2.0 * (1.0 - dst_01) * (1.0 - src_01),
+        )
+    return src_01
+
+
 def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
     """Composite stamp images & text fields onto a uint8 BGR or BGRA canvas."""
     if not stamps:
@@ -7490,6 +7733,7 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
         asset = _load_stamp_asset(stmp.get("path", ""))
         rgba_f32 = asset.get("rgba")
         st_op = max(0.0, min(1.0, float(stmp.get("opacity", 1.0))))
+        st_blend = str(stmp.get("blend", "NORMAL")).upper()
         if st_op <= 0.0:
             continue
         sw = max(8, int(round(float(stmp.get("scale", 0.14)) * W)))
@@ -7532,8 +7776,11 @@ def _composite_stamps_on_bgra(canvas, stamps, is_transparent_overlay=False):
                     canvas[iy0:y1, ix0:x1, 3:4] = _np.clip(out_a * 255.0, 0.0, 255.0).astype(_np.uint8)
                 else:
                     dst = canvas[iy0:y1, ix0:x1].astype(_np.float32)
+                    src_f = patch[:, :, :3].astype(_np.float32)
+                    if st_blend != "NORMAL":
+                        src_f = _blend_rgb_f32(dst / 255.0, src_f / 255.0, st_blend) * 255.0
                     canvas[iy0:y1, ix0:x1] = _np.clip(
-                        patch[:, :, :3].astype(_np.float32) * alpha + dst * (1.0 - alpha), 0.0, 255.0,
+                        src_f * alpha + dst * (1.0 - alpha), 0.0, 255.0,
                     ).astype(_np.uint8)
 
         fields = [f for f in stmp.get("fields", ()) if str(f.get("text", "")).strip()]
@@ -8139,7 +8386,18 @@ class DUMB_MB_OT_save_as_mp4(bpy.types.Operator):
                             )
                             ov.frame_final_duration = ov_dur
                             if hasattr(ov, "blend_type"):
-                                ov.blend_type = "ALPHA_OVER"
+                                st_list_ov = fd_ov.get("stamps", ())
+                                ov_b = "ALPHA_OVER"
+                                if st_list_ov and not fd_ov.get("strokes") and not fd_ov.get("texts"):
+                                    sb = str(st_list_ov[0].get("blend", "NORMAL")).upper()
+                                    ov_b = {
+                                        "NORMAL": "ALPHA_OVER",
+                                        "MULTIPLY": "MULTIPLY",
+                                        "SCREEN": "SCREEN",
+                                        "ADD": "ADD",
+                                        "OVERLAY": "OVERLAY",
+                                    }.get(sb, "ALPHA_OVER")
+                                ov.blend_type = ov_b
 
                 cursor = strip_end
 

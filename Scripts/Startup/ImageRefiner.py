@@ -2835,6 +2835,36 @@ if bpy is not None:
         return sp is not None and sp.type == "NODE_EDITOR" and getattr(sp, "tree_type", "") == TREE_ID
 
     _ORIG_NODE_HT_DRAW = None
+    _ACTIVATED_UI_AREAS = set()
+    _PENDING_ACTIVATE_SIDEBAR = False
+
+    def _activate_refiner_sidebar_tick():
+        global _PENDING_ACTIVATE_SIDEBAR
+        _PENDING_ACTIVATE_SIDEBAR = False
+        try:
+            wm = bpy.context.window_manager
+            for win in wm.windows:
+                for area in win.screen.areas:
+                    if area.type == "NODE_EDITOR" and getattr(area.spaces.active, "tree_type", "") == TREE_ID:
+                        sp = area.spaces.active
+                        if not getattr(sp, "show_region_ui", True):
+                            sp.show_region_ui = True
+                        for reg in area.regions:
+                            if reg.type == "UI":
+                                try:
+                                    reg.active_panel_category = "Refiner"
+                                except Exception:
+                                    pass
+                                reg.tag_redraw()
+        except Exception:
+            pass
+        return None
+
+    def _schedule_activate_refiner_sidebar():
+        global _PENDING_ACTIVATE_SIDEBAR
+        if not _PENDING_ACTIVATE_SIDEBAR:
+            _PENDING_ACTIVATE_SIDEBAR = True
+            bpy.app.timers.register(_activate_refiner_sidebar_tick, first_interval=0.0)
 
     def _draw_ir_header(self, context):
         layout = self.layout
@@ -2870,6 +2900,9 @@ if bpy is not None:
         if is_ours(context):
             _draw_ir_header(self, context)
             return
+        area = getattr(context, "area", None)
+        if area is not None:
+            _ACTIVATED_UI_AREAS.discard(area.as_pointer())
         if _ORIG_NODE_HT_DRAW is not None:
             _ORIG_NODE_HT_DRAW(self, context)
 
@@ -2964,6 +2997,10 @@ if bpy is not None:
         sp = getattr(ctx, "space_data", None)
         if sp is not None and getattr(sp, "show_region_toolbar", False):
             dumb_ui.schedule_hide_regions(TREE_ID, hide_ui=False, hide_toolbar=True, hide_header=False)
+        area = getattr(ctx, "area", None)
+        if area is not None and area.as_pointer() not in _ACTIVATED_UI_AREAS:
+            _ACTIVATED_UI_AREAS.add(area.as_pointer())
+            _schedule_activate_refiner_sidebar()
 
         ui = UI(ctx.region)
         u = ui.u
@@ -4526,7 +4563,7 @@ if bpy is not None:
         _SYNCING_UI_PROPS = True
         try:
             ir_p.layers.clear()
-            for lyr in STATE.layers:
+            for lyr in reversed(STATE.layers):
                 item = ir_p.layers.add()
                 item.layer_id = lyr.get("id", "")
                 item.name = lyr.get("name", "Layer")
@@ -4550,7 +4587,8 @@ if bpy is not None:
                     item.variant_info = ""
 
             if STATE.layers:
-                ir_p.active_layer_index = max(0, min(len(STATE.layers) - 1, int(STATE.active_layer_idx)))
+                clamped_idx = max(0, min(len(STATE.layers) - 1, int(STATE.active_layer_idx)))
+                ir_p.active_layer_index = (len(STATE.layers) - 1) - clamped_idx
                 act = STATE.get_active_layer()
                 if act is not None:
                     ir_p.active_blend_mode = act.get("blend_mode", "NORMAL")
@@ -4627,8 +4665,9 @@ if bpy is not None:
     def _on_ui_active_layer_changed(self, context):
         if _SYNCING_UI_PROPS:
             return
-        if 0 <= self.active_layer_index < len(STATE.layers):
-            STATE.active_layer_idx = int(self.active_layer_index)
+        n = len(STATE.layers)
+        if 0 <= self.active_layer_index < n:
+            STATE.active_layer_idx = (n - 1) - int(self.active_layer_index)
             _sync_state_to_ui_props(context.scene)
             _tag_redraw_all()
 
@@ -5291,6 +5330,8 @@ if bpy is not None:
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
         bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_layers"
+        bl_options = {"DEFAULT_CLOSED"}
 
         @classmethod
         def poll(cls, context):
@@ -5350,6 +5391,8 @@ if bpy is not None:
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
         bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_layers"
+        bl_options = {"DEFAULT_CLOSED"}
 
         @classmethod
         def poll(cls, context):
@@ -5418,11 +5461,10 @@ if bpy is not None:
             col.enabled = bool(STATE.has_canvas() and is_frame)
             col.operator("dumb_ir.submit_refine", text="Refine Active Frame", icon="SHADERFX")
 
-            layout.prop(ir_p, "submit_backend", expand=True)
-            layout.prop(ir_p, "submit_preset")
+            layout.prop(ir_p, "submit_preset", text="Workflow")
 
             prow = layout.row(align=True)
-            prow.prop(ir_p, "submit_prompt", text="Edit Instruction")
+            prow.prop(ir_p, "submit_prompt", text="")
             cur_txt = (ir_p.submit_prompt or "").strip()
             is_saved = bool(cur_txt) and any(it.text.strip() == cur_txt for it in ir_p.prompt_templates)
             op_star = prow.operator(
@@ -5464,67 +5506,24 @@ if bpy is not None:
                 op_dn = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_DOWN")
                 op_dn.action = "MOVE_DOWN"
 
-            layout.prop(ir_p, "submit_ref_image_path")
-            layout.prop(ir_p, "submit_match_crop_size")
-            row = layout.row(align=True)
-            sub_mp = row.row(align=True)
-            sub_mp.enabled = not ir_p.submit_match_crop_size
-            sub_mp.prop(ir_p, "submit_megapixels")
-
             preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
-            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
-            if "enable_pe" in extra_keys:
-                row.prop(ir_p, "submit_enable_pe")
-            if "steps" in extra_keys or "cfg" in extra_keys:
-                row2 = layout.row(align=True)
-                if "steps" in extra_keys:
-                    row2.prop(ir_p, "submit_steps")
-                if "cfg" in extra_keys:
-                    row2.prop(ir_p, "submit_cfg")
-            layout.prop(ir_p, "submit_feather")
-
-            sbox = layout.box()
             is_in_wf_batch = bool(preset_obj and preset_obj.get("prompt_batch"))
             if is_in_wf_batch:
-                sbox.label(
+                layout.label(
                     text="In-Workflow JSON Batch: generates all variations in 1 pass",
                     icon="INFO",
                 )
             if ir_p.submit_backend == "COMFY_DIRECT":
-                row = sbox.row(align=True)
-                row.prop(ir_p, "comfy_url")
-                op = row.operator("dumb_ir.test_comfy_server", text="Test", icon="LINKED")
-                op.server_url = ir_p.comfy_url
-                sbox.prop(ir_p, "submit_output_dir", text="Local Output (Optional)")
-                sbox.prop(ir_p, "submit_filename_prefix")
-                row = sbox.row(align=True)
-                row.prop(ir_p, "submit_direct_outputs")
-                row.prop(ir_p, "submit_seed_mode")
-                if ir_p.submit_seed_mode in ("increment", "fixed"):
-                    sbox.prop(ir_p, "submit_base_seed")
+                layout.prop(ir_p, "submit_direct_outputs")
             else:
-                sbox.prop(ir_p, "submit_output_dir")
-                sbox.prop(ir_p, "submit_filename_prefix")
-                row = sbox.row(align=True)
+                row = layout.row(align=True)
                 row.prop(ir_p, "submit_num_tasks")
                 row.prop(ir_p, "submit_batch_size")
-                row = sbox.row(align=True)
-                row.prop(ir_p, "submit_seed_mode")
-                if ir_p.submit_seed_mode in ("increment", "fixed"):
-                    row.prop(ir_p, "submit_base_seed")
-                row = sbox.row(align=True)
-                row.prop(ir_p, "submit_deadline_pool")
-                row.operator("dumb_ir.refresh_pools", text="", icon="FILE_REFRESH")
-                sbox.prop(ir_p, "submit_job_priority", slider=True)
 
-            layout.separator()
-            row = layout.row(align=True)
-            row.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
-            row.prop(ir_p, "auto_check_outputs", text="Auto", toggle=True)
-            layout.prop(ir_p, "auto_sync_comp")
-
-            if STATE.pending_jobs:
+            if STATE.pending_jobs or ir_p.submit_backend == "DEADLINE":
                 layout.separator()
+                if ir_p.submit_backend == "DEADLINE":
+                    layout.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
                 for idx in range(len(STATE.pending_jobs) - 1, -1, -1):
                     job = STATE.pending_jobs[idx]
                     box = layout.box()
@@ -5549,6 +5548,54 @@ if bpy is not None:
                     rm = row.operator("dumb_ir.job_action", text="", icon="X")
                     rm.action = "REMOVE"
                     rm.index = idx
+
+    class DUMB_IR_PT_refine_settings(bpy.types.Panel):
+        bl_label = "Settings"
+        bl_idname = "DUMB_IR_PT_refine_settings"
+        bl_space_type = "NODE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_comfy"
+        bl_options = {"DEFAULT_CLOSED"}
+
+        @classmethod
+        def poll(cls, context):
+            return is_ours(context)
+
+        def draw(self, context):
+            layout = self.layout
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            if ir_p is None:
+                return
+
+            _refresh_preset_cache()
+            preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
+            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
+
+            layout.prop(ir_p, "submit_ref_image_path")
+            layout.prop(ir_p, "submit_match_crop_size")
+            row = layout.row(align=True)
+            sub_mp = row.row(align=True)
+            sub_mp.enabled = not ir_p.submit_match_crop_size
+            sub_mp.prop(ir_p, "submit_megapixels")
+            if "enable_pe" in extra_keys:
+                row.prop(ir_p, "submit_enable_pe")
+            if "steps" in extra_keys or "cfg" in extra_keys:
+                row2 = layout.row(align=True)
+                if "steps" in extra_keys:
+                    row2.prop(ir_p, "submit_steps")
+                if "cfg" in extra_keys:
+                    row2.prop(ir_p, "submit_cfg")
+            layout.prop(ir_p, "submit_feather")
+
+            row = layout.row(align=True)
+            row.prop(ir_p, "submit_seed_mode")
+            if ir_p.submit_seed_mode in ("increment", "fixed"):
+                layout.prop(ir_p, "submit_base_seed")
+
+            row = layout.row(align=True)
+            row.prop(ir_p, "auto_check_outputs", text="Auto Check")
+            row.prop(ir_p, "auto_sync_comp", text="Sync Comp")
 
     def _get_panel_preset_wf(context):
         ir_p = getattr(context.scene, "dumb_ir", None)
@@ -5717,9 +5764,25 @@ if bpy is not None:
             if ir_p is None:
                 return
 
-            row = layout.row(align=True)
-            row.prop(ir_p, "comfy_url", text="")
-            row.operator("dumb_ir.comfy_refresh_stats", text="", icon="FILE_REFRESH")
+            layout.prop(ir_p, "submit_backend", expand=True)
+
+            if ir_p.submit_backend == "COMFY_DIRECT":
+                row = layout.row(align=True)
+                row.prop(ir_p, "comfy_url", text="")
+                op = row.operator("dumb_ir.test_comfy_server", text="Test", icon="LINKED")
+                op.server_url = ir_p.comfy_url
+                row.operator("dumb_ir.comfy_refresh_stats", text="", icon="FILE_REFRESH")
+                layout.prop(ir_p, "submit_output_dir", text="Local Output (Optional)")
+                layout.prop(ir_p, "submit_filename_prefix")
+            else:
+                layout.prop(ir_p, "submit_output_dir")
+                layout.prop(ir_p, "submit_filename_prefix")
+                row = layout.row(align=True)
+                row.prop(ir_p, "submit_deadline_pool")
+                row.operator("dumb_ir.refresh_pools", text="", icon="FILE_REFRESH")
+                layout.prop(ir_p, "submit_job_priority", slider=True)
+
+            layout.separator()
 
             if STATE.server_status_text:
                 layout.label(text=STATE.server_status_text, icon="INFO")
@@ -5861,6 +5924,7 @@ if bpy is not None:
         DUMB_IR_PT_transform,
         DUMB_IR_PT_mask,
         DUMB_IR_PT_comfy,
+        DUMB_IR_PT_refine_settings,
         DUMB_IR_OT_comfy_refresh_stats,
         DUMB_IR_OT_comfy_interrupt,
         DUMB_IR_OT_comfy_free_vram,
@@ -5974,6 +6038,7 @@ if bpy is not None:
         STATE.mask_textures.clear()
         _cleanup_all_temp_images()
 
+        _ACTIVATED_UI_AREAS.clear()
         dumb_ui.unregister_hide_regions(TREE_ID)
 
         for t_fn in (_auto_check_tick, _direct_worker_tick, _download_worker_tick):
@@ -6005,6 +6070,36 @@ if bpy is not None:
             except Exception:
                 pass
             _ORIG_NODE_HT_DRAW = None
+    _ACTIVATED_UI_AREAS = set()
+    _PENDING_ACTIVATE_SIDEBAR = False
+
+    def _activate_refiner_sidebar_tick():
+        global _PENDING_ACTIVATE_SIDEBAR
+        _PENDING_ACTIVATE_SIDEBAR = False
+        try:
+            wm = bpy.context.window_manager
+            for win in wm.windows:
+                for area in win.screen.areas:
+                    if area.type == "NODE_EDITOR" and getattr(area.spaces.active, "tree_type", "") == TREE_ID:
+                        sp = area.spaces.active
+                        if not getattr(sp, "show_region_ui", True):
+                            sp.show_region_ui = True
+                        for reg in area.regions:
+                            if reg.type == "UI":
+                                try:
+                                    reg.active_panel_category = "Refiner"
+                                except Exception:
+                                    pass
+                                reg.tag_redraw()
+        except Exception:
+            pass
+        return None
+
+    def _schedule_activate_refiner_sidebar():
+        global _PENDING_ACTIVATE_SIDEBAR
+        if not _PENDING_ACTIVATE_SIDEBAR:
+            _PENDING_ACTIVATE_SIDEBAR = True
+            bpy.app.timers.register(_activate_refiner_sidebar_tick, first_interval=0.0)
 
         if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre in bpy.app.handlers.load_pre:
             bpy.app.handlers.load_pre.remove(_on_load_pre)

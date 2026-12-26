@@ -1,6 +1,7 @@
 # Tooltip: Custom Image Refiner editor with layered Blender compositor graph & ComfyUI area refinement
 
 from collections import OrderedDict
+import base64
 import copy
 import datetime
 import json
@@ -11,6 +12,8 @@ import queue
 import random
 import re
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -1392,7 +1395,7 @@ if bpy is not None:
             self.cursor_canvas_px = None
             self.cursor_screen = None
             self.status_msg = ""
-            self.tex_cache = TextureCache(temp_prefix=TEMP_IMG_PREFIX, max_items=48)
+            self.tex_cache = TextureCache(temp_prefix=TEMP_IMG_PREFIX, max_items=16)
             self.layer_scroll = 0.0
             self.job_scroll = 0.0
 
@@ -1541,6 +1544,16 @@ if bpy is not None:
         except Exception:
             STATE.reset_empty()
         _sync_state_to_ui_props(sc)
+
+    def _prune_unused_textures():
+        keep = []
+        for lyr in STATE.layers:
+            if lyr.get("filepath"):
+                keep.append(lyr["filepath"])
+            for vp in lyr.get("variants", ()):
+                if vp:
+                    keep.append(vp)
+        STATE.tex_cache.prune_unused(keep)
 
     def _tag_redraw_all():
         try:
@@ -2203,8 +2216,164 @@ if bpy is not None:
     _DIRECT_EVENTS = queue.Queue()
     _DIRECT_WORKER_RUNNING = False
 
+    class _SimpleComfyWS:
+        """Minimal pure-Python RFC 6455 WebSocket client for ComfyUI /ws progress events."""
+
+        def __init__(self):
+            self.sock = None
+            self._buf = b""
+
+        def connect(self, server_url, client_id, timeout=5.0):
+            try:
+                parsed = urllib.parse.urlparse(server_url)
+                use_ssl = parsed.scheme.lower() == "https"
+                host = parsed.hostname or "127.0.0.1"
+                port = parsed.port or (443 if use_ssl else 80)
+                base_path = parsed.path.rstrip("/")
+                qs = urllib.parse.urlencode({"clientId": client_id})
+                path = f"{base_path}/ws?{qs}"
+
+                raw = socket.create_connection((host, port), timeout=timeout)
+                if use_ssl:
+                    ctx = ssl.create_default_context()
+                    raw = ctx.wrap_socket(raw, server_hostname=host)
+                raw.settimeout(timeout)
+
+                ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                host_hdr = f"{host}:{port}" if parsed.port else host
+                req = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {host_hdr}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                raw.sendall(req)
+
+                hdr_buf = b""
+                while b"\r\n\r\n" not in hdr_buf:
+                    chunk = raw.recv(4096)
+                    if not chunk:
+                        raw.close()
+                        return False
+                    hdr_buf += chunk
+                    if len(hdr_buf) > 32768:
+                        raw.close()
+                        return False
+
+                head, rest = hdr_buf.split(b"\r\n\r\n", 1)
+                status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+                if "101" not in status_line:
+                    raw.close()
+                    return False
+
+                self.sock = raw
+                self._buf = rest
+                return True
+            except Exception:
+                self.close()
+                return False
+
+        def close(self):
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
+                self.sock = None
+            self._buf = b""
+
+        def _recv_exact(self, n):
+            while len(self._buf) < n:
+                chunk = self.sock.recv(max(4096, n - len(self._buf)))
+                if not chunk:
+                    raise EOFError("WebSocket closed")
+                self._buf += chunk
+            out = self._buf[:n]
+            self._buf = self._buf[n:]
+            return out
+
+        def _send_pong(self, payload):
+            mask_key = os.urandom(4)
+            plen = len(payload)
+            if plen < 126:
+                hdr = bytes([0x8A, 0x80 | plen])
+            elif plen < 65536:
+                hdr = bytes([0x8A, 0x80 | 126]) + struct.pack("!H", plen)
+            else:
+                hdr = bytes([0x8A, 0x80 | 127]) + struct.pack("!Q", plen)
+            masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            self.sock.sendall(hdr + mask_key + masked)
+
+        def recv_json(self, timeout=0.4):
+            if self.sock is None:
+                return None
+            self.sock.settimeout(timeout)
+            msg_buf = bytearray()
+            msg_opcode = None
+            while True:
+                try:
+                    b0, b1 = self._recv_exact(2)
+                except (socket.timeout, TimeoutError):
+                    return {"_timeout": True}
+                except Exception:
+                    self.close()
+                    return None
+
+                fin = (b0 & 0x80) != 0
+                opcode = b0 & 0x0F
+                masked = (b1 & 0x80) != 0
+                plen = b1 & 0x7F
+                try:
+                    if plen == 126:
+                        plen = struct.unpack("!H", self._recv_exact(2))[0]
+                    elif plen == 127:
+                        plen = struct.unpack("!Q", self._recv_exact(8))[0]
+                    mask_key = self._recv_exact(4) if masked else b""
+                    payload = self._recv_exact(plen) if plen > 0 else b""
+                except (socket.timeout, TimeoutError):
+                    return {"_timeout": True}
+                except Exception:
+                    self.close()
+                    return None
+
+                if masked and plen > 0:
+                    payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+                if opcode == 0x8:  # Close
+                    self.close()
+                    return None
+                if opcode == 0x9:  # Ping
+                    try:
+                        self._send_pong(payload)
+                    except Exception:
+                        self.close()
+                        return None
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                if opcode != 0x0:
+                    msg_opcode = opcode
+                    msg_buf = bytearray(payload)
+                else:
+                    msg_buf.extend(payload)
+
+                if fin:
+                    if msg_opcode == 0x1:
+                        try:
+                            return json.loads(msg_buf.decode("utf-8"))
+                        except Exception:
+                            msg_buf.clear()
+                            msg_opcode = None
+                            continue
+                    # Binary preview frame (0x2) or other: skip and read next frame
+                    msg_buf.clear()
+                    msg_opcode = None
+
     def _run_direct_comfy_worker(job_spec):
-        """Background thread: upload images, queue N outputs on ComfyUI server, download results."""
+        """Background thread: upload images, queue N outputs on ComfyUI server, stream progress, download results."""
         jid = job_spec["id"]
         server_url = job_spec["server_url"].rstrip("/")
         api_prompt = copy.deepcopy(job_spec["api_prompt"])
@@ -2218,8 +2387,19 @@ if bpy is not None:
         staged_files = job_spec.get("staged_files", [])
         temp_dir = job_spec.get("temp_dir", "")
 
+        node_labels = {
+            str(nid): (
+                (node.get("_meta") or {}).get("title")
+                or node.get("class_type")
+                or f"Node {nid}"
+            )
+            for nid, node in api_prompt.items()
+            if isinstance(node, dict)
+        }
+
+        ws = _SimpleComfyWS()
         try:
-            _DIRECT_EVENTS.put({"type": "status", "job_id": jid, "status": "Uploading..."})
+            _DIRECT_EVENTS.put({"type": "progress", "job_id": jid, "progress": 0.0, "status": "Uploading..."})
             upload_sub = f"ir_{uuid.uuid4().hex[:8]}"
             uploaded_map = {}
             for local_p in staged_files:
@@ -2239,8 +2419,15 @@ if bpy is not None:
                         inputs["image"] = uploaded_map[val]
 
             client_id = uuid.uuid4().hex
+            ws_ok = ws.connect(server_url, client_id, timeout=5.0)
+
             for idx in range(1, num_outputs + 1):
-                _DIRECT_EVENTS.put({"type": "status", "job_id": jid, "status": f"Running {idx}/{num_outputs}..."})
+                _DIRECT_EVENTS.put({
+                    "type": "progress",
+                    "job_id": jid,
+                    "progress": (idx - 1) / num_outputs,
+                    "status": f"Queued {idx}/{num_outputs}...",
+                })
                 task_prompt = comfy_apply_task_overrides(
                     api_prompt,
                     frame_num=idx,
@@ -2263,29 +2450,103 @@ if bpy is not None:
                     raise RuntimeError(f"Missing prompt_id: {resp}")
 
                 history_entry = None
+                last_hist_poll = 0.0
                 while True:
-                    h_code, h_data = comfy_http_json(f"{server_url}/history/{prompt_id}", timeout=30)
-                    if h_code == 200 and isinstance(h_data, dict) and prompt_id in h_data:
-                        entry = h_data[prompt_id]
-                        status = entry.get("status", {})
-                        err = comfy_extract_error(status)
-                        if err:
-                            raise RuntimeError(err)
-                        if status.get("completed") or entry.get("outputs"):
-                            history_entry = entry
-                            break
-                    time.sleep(0.75)
+                    force_hist = False
+                    if ws_ok:
+                        msg = ws.recv_json(timeout=0.4)
+                        if msg is None:
+                            ws_ok = False
+                        elif not msg.get("_timeout"):
+                            mtype = msg.get("type")
+                            mdata = msg.get("data") or {}
+                            msg_pid = mdata.get("prompt_id")
+                            if not msg_pid or msg_pid == prompt_id:
+                                if mtype == "execution_start":
+                                    _DIRECT_EVENTS.put({
+                                        "type": "status",
+                                        "job_id": jid,
+                                        "status": f"Starting {idx}/{num_outputs}...",
+                                    })
+                                elif mtype == "executing":
+                                    nid = mdata.get("node")
+                                    if nid is None and msg_pid == prompt_id:
+                                        force_hist = True
+                                    elif nid is not None:
+                                        nlabel = node_labels.get(str(nid), f"Node {nid}")
+                                        _DIRECT_EVENTS.put({
+                                            "type": "status",
+                                            "job_id": jid,
+                                            "status": f"{idx}/{num_outputs}: {nlabel}",
+                                        })
+                                elif mtype == "progress":
+                                    val = float(mdata.get("value", 0))
+                                    mx = max(1.0, float(mdata.get("max", 1)))
+                                    step_frac = max(0.0, min(1.0, val / mx))
+                                    overall = ((idx - 1) + step_frac) / num_outputs
+                                    nid = str(mdata.get("node") or "")
+                                    nlabel = node_labels.get(nid, "Sampling")
+                                    _DIRECT_EVENTS.put({
+                                        "type": "progress",
+                                        "job_id": jid,
+                                        "progress": overall,
+                                        "status": f"{idx}/{num_outputs}: {nlabel} ({int(val)}/{int(mx)})",
+                                    })
+                                elif mtype == "progress_state":
+                                    nodes_map = mdata.get("nodes") or {}
+                                    for nid, ninfo in nodes_map.items():
+                                        if not isinstance(ninfo, dict):
+                                            continue
+                                        if ninfo.get("state") == "running" and float(ninfo.get("max", 0)) > 0:
+                                            val = float(ninfo.get("value", 0))
+                                            mx = max(1.0, float(ninfo.get("max", 1)))
+                                            step_frac = max(0.0, min(1.0, val / mx))
+                                            overall = ((idx - 1) + step_frac) / num_outputs
+                                            nlabel = node_labels.get(str(nid), "Sampling")
+                                            _DIRECT_EVENTS.put({
+                                                "type": "progress",
+                                                "job_id": jid,
+                                                "progress": overall,
+                                                "status": f"{idx}/{num_outputs}: {nlabel} ({int(val)}/{int(mx)})",
+                                            })
+                                            break
+                                elif mtype == "execution_error":
+                                    err_msg = mdata.get("exception_message") or "ComfyUI execution error"
+                                    raise RuntimeError(err_msg)
+                    else:
+                        time.sleep(0.5)
+
+                    now = time.time()
+                    if force_hist or (now - last_hist_poll >= 1.2):
+                        last_hist_poll = now
+                        h_code, h_data = comfy_http_json(f"{server_url}/history/{prompt_id}", timeout=30)
+                        if h_code == 200 and isinstance(h_data, dict) and prompt_id in h_data:
+                            entry = h_data[prompt_id]
+                            status = entry.get("status", {})
+                            err = comfy_extract_error(status)
+                            if err:
+                                raise RuntimeError(err)
+                            if status.get("completed") or entry.get("outputs"):
+                                history_entry = entry
+                                break
 
                 items = comfy_collect_output_items(history_entry.get("outputs", {}))
                 saved = [x for x in items if x[2].get("type", "output") == "output"] or items
                 for _nid, _grp, item in saved:
                     local_out = comfy_download_view_file(server_url, item, output_dir, timeout=60)
                     _DIRECT_EVENTS.put({"type": "output", "job_id": jid, "filepath": local_out})
+                _DIRECT_EVENTS.put({
+                    "type": "progress",
+                    "job_id": jid,
+                    "progress": idx / num_outputs,
+                    "status": f"Loaded {idx}/{num_outputs}",
+                })
 
             _DIRECT_EVENTS.put({"type": "done", "job_id": jid})
         except Exception as exc:
             _DIRECT_EVENTS.put({"type": "error", "job_id": jid, "error": str(exc)})
         finally:
+            ws.close()
             if temp_dir and os.path.isdir(temp_dir):
                 try:
                     shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2294,7 +2555,8 @@ if bpy is not None:
 
     def _direct_worker_tick():
         global _DIRECT_WORKER_RUNNING
-        changed = False
+        ui_changed = False
+        graph_changed = False
         active_direct = False
         scene = getattr(bpy.context, "scene", None)
 
@@ -2311,9 +2573,23 @@ if bpy is not None:
 
             etype = ev.get("type")
             if etype == "status":
-                job["status_text"] = ev.get("status", "Running...")
-                STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {job['status_text']}"
-                changed = True
+                new_st = ev.get("status", "Running...")
+                if job.get("status_text") != new_st:
+                    job["status_text"] = new_st
+                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {new_st}"
+                    ui_changed = True
+            elif etype == "progress":
+                old_pct = int(_clamp01(job.get("progress", 0.0)) * 100)
+                new_prog = _clamp01(ev.get("progress", 0.0))
+                new_pct = int(new_prog * 100)
+                old_st = job.get("status_text", "")
+                new_st = ev.get("status") or old_st
+                job["progress"] = new_prog
+                if ev.get("status"):
+                    job["status_text"] = ev["status"]
+                if new_pct != old_pct or new_st != old_st:
+                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {job.get('status_text', '')}"
+                    ui_changed = True
             elif etype == "output":
                 fpath = ev.get("filepath", "")
                 if fpath:
@@ -2358,12 +2634,13 @@ if bpy is not None:
                             lyr["refine_stage"] = "REVIEW"
                             if not lyr.get("home_bbox_uv"):
                                 lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
-                    changed = True
+                    graph_changed = True
             elif etype == "done":
+                job["progress"] = 1.0
                 job["status_text"] = "Done"
                 job["is_active_direct"] = False
                 STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
-                changed = True
+                graph_changed = True
             elif etype == "error":
                 job["status_text"] = "Error"
                 job["is_active_direct"] = False
@@ -2373,14 +2650,19 @@ if bpy is not None:
                     lyr["refine_stage"] = "FRAME"
                 STATE.status_msg = f"ComfyUI Error: {ev.get('error', '')[:80]}"
                 print(f"ImageRefiner Direct ComfyUI error: {ev.get('error')}")
-                changed = True
+                graph_changed = True
 
-        if changed:
-            sc = scene or (bpy.data.scenes[0] if bpy.data.scenes else None)
+        sc = scene or (bpy.data.scenes[0] if bpy.data.scenes else None)
+        if graph_changed:
             if sc is not None:
                 _save_state_to_scene(sc)
+                _sync_state_to_ui_props(sc)
                 if STATE.auto_sync_comp:
                     sync_compositor_graph(sc, STATE)
+            _tag_redraw_all()
+        elif ui_changed:
+            if sc is not None:
+                _sync_state_to_ui_props(sc)
             _tag_redraw_all()
 
         for j in STATE.pending_jobs:
@@ -2391,7 +2673,7 @@ if bpy is not None:
         if not active_direct and _DIRECT_EVENTS.empty():
             _DIRECT_WORKER_RUNNING = False
             return None
-        return 0.35
+        return 0.5 if active_direct else 0.35
 
     def _ensure_direct_worker_timer():
         global _DIRECT_WORKER_RUNNING
@@ -2465,9 +2747,20 @@ if bpy is not None:
             _DOWNLOAD_WORKER_RUNNING = True
             bpy.app.timers.register(_download_worker_tick, first_interval=0.25)
 
+    def _has_polling_deadline_jobs():
+        for j in STATE.pending_jobs:
+            if j.get("is_active_direct"):
+                continue
+            if str(j.get("job_id", "")).startswith("direct_"):
+                continue
+            if j.get("status_text") in ("Confirmed", "Done", "Error"):
+                continue
+            return True
+        return False
+
     def _auto_check_tick():
         global _AUTO_CHECK_RUNNING
-        if not STATE.auto_check_outputs or not STATE.pending_jobs:
+        if not STATE.auto_check_outputs or not _has_polling_deadline_jobs():
             _AUTO_CHECK_RUNNING = False
             return None
         try:
@@ -2476,14 +2769,14 @@ if bpy is not None:
                 locate_outputs_for_jobs(sc)
         except Exception:
             pass
-        if not STATE.pending_jobs:
+        if not _has_polling_deadline_jobs():
             _AUTO_CHECK_RUNNING = False
             return None
         return 5.0
 
     def _ensure_auto_check_timer():
         global _AUTO_CHECK_RUNNING
-        if STATE.auto_check_outputs and STATE.pending_jobs and not _AUTO_CHECK_RUNNING:
+        if STATE.auto_check_outputs and _has_polling_deadline_jobs() and not _AUTO_CHECK_RUNNING:
             _AUTO_CHECK_RUNNING = True
             bpy.app.timers.register(_auto_check_tick, first_interval=5.0)
 
@@ -2582,11 +2875,11 @@ if bpy is not None:
 
     def _draw_checkerboard(ui, x0, y0, x1, y1):
         ui.rect(x0, y0, x1, y1, (0.14, 0.14, 0.14, 1.0))
-        step = max(12.0, 18.0 * ui.u)
+        step = max(24.0, 32.0 * ui.u)
         c_alt = (0.19, 0.19, 0.19, 1.0)
         ny = int(math.ceil((y1 - y0) / step))
         nx = int(math.ceil((x1 - x0) / step))
-        if nx * ny > 2500:
+        if nx * ny > 400:
             return
         for iy in range(ny):
             py0 = y0 + iy * step
@@ -2716,19 +3009,35 @@ if bpy is not None:
                     mask_tex=_get_layer_mask_texture(lyr),
                 )
 
+            ui.flush()
             ui.box(*crect, THEME["LINE"], width=1.2)
 
-            # Pending job dashed overlays
+            # Pending job dashed overlays & live progress bar
             for job in STATE.pending_jobs:
-                if job.get("found_files"):
+                is_direct = bool(job.get("is_active_direct"))
+                if not is_direct and job.get("found_files"):
                     continue
                 ju0, jv0, ju1, jv1 = job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
                 jx0, jy0 = _uv_to_screen(ju0, jv0, crect)
                 jx1, jy1 = _uv_to_screen(ju1, jv1, crect)
                 ui.dashed_box(jx0, jy0, jx1, jy1, THEME["PENDING"], width=1.4)
                 st_lbl = job.get("status_text") or "Pending"
-                ui.text(jx0 + 4 * u, jy1 + 2 * u, jy1 + 16 * u, f"{st_lbl}: {job.get('filename_prefix', '')}",
-                        THEME["PENDING"], size=10 * u, shadow=True)
+                prog = _clamp01(job.get("progress", 0.0))
+                if is_direct:
+                    pill_txt = f"{st_lbl}  {int(prog * 100)}%"
+                    pw = max(140 * u, min(320 * u, (len(pill_txt) * 6.5 + 16) * u))
+                    ui.rrect(jx0, jy1 + 4 * u, jx0 + pw, jy1 + 22 * u, (0.08, 0.08, 0.08, 0.88), r=3 * u)
+                    ui.text(jx0 + 8 * u, jy1 + 4 * u, jy1 + 22 * u, pill_txt, THEME["PENDING"], size=10 * u)
+                    bar_w = max(24 * u, jx1 - jx0 - 12 * u)
+                    bar_x0 = jx0 + 6 * u
+                    bar_y0 = jy0 + 6 * u
+                    bar_y1 = bar_y0 + 7 * u
+                    ui.rrect(bar_x0, bar_y0, bar_x0 + bar_w, bar_y1, (0.08, 0.08, 0.08, 0.88), r=3 * u)
+                    if prog > 0.0:
+                        ui.rrect(bar_x0, bar_y0, bar_x0 + max(6 * u, bar_w * prog), bar_y1, THEME["REFINE"], r=3 * u)
+                else:
+                    ui.text(jx0 + 4 * u, jy1 + 2 * u, jy1 + 16 * u, f"{st_lbl}: {job.get('filename_prefix', '')}",
+                            THEME["PENDING"], size=10 * u, shadow=True)
 
             # Active Refine Frame OR Transform handles on active unlocked non-base layer
             act = STATE.get_active_layer()
@@ -2917,6 +3226,8 @@ if bpy is not None:
                 return {"PASS_THROUGH"}
             region = context.region
             mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+            prev_kind = STATE.hover_kind
+            prev_data = STATE.hover_data
             STATE.cursor_screen = (mx, my)
             hit = find_hit(region, mx, my)
             if hit:
@@ -2936,7 +3247,8 @@ if bpy is not None:
                     STATE.cursor_canvas_px = None
             else:
                 STATE.cursor_canvas_px = None
-            region.tag_redraw()
+            if STATE.hover_kind != prev_kind or STATE.hover_data != prev_data or STATE.tool == TOOL_MASK_PAINT:
+                region.tag_redraw()
             return {"PASS_THROUGH"}
 
     class DUMB_IR_OT_wheel(bpy.types.Operator):
@@ -3109,6 +3421,7 @@ if bpy is not None:
                         if job.get("layer_id") == act.get("id"):
                             job["status_text"] = "Confirmed"
                     STATE.status_msg = f"Confirmed {act.get('name', 'Refine')}"
+                    _prune_unused_textures()
                     _save_state_to_scene(context.scene)
                     _sync_state_to_ui_props(context.scene)
                     if STATE.auto_sync_comp:
@@ -3128,6 +3441,7 @@ if bpy is not None:
                     STATE.layers.pop(idx)
                     STATE.active_layer_idx = min(idx, len(STATE.layers) - 1)
                     STATE.status_msg = "Discarded refine layer"
+                    _prune_unused_textures()
                     _save_state_to_scene(context.scene)
                     if STATE.auto_sync_comp:
                         sync_compositor_graph(context.scene, STATE)
@@ -3879,6 +4193,7 @@ if bpy is not None:
                 return {"CANCELLED"}
 
             _refresh_preset_cache()
+            _prune_unused_textures()
             preset_id = ir_p.submit_preset
             preset = _PRESET_OBJECTS.get(preset_id)
             if not preset:
@@ -4015,6 +4330,7 @@ if bpy is not None:
                         "found_files": [],
                         "is_active_direct": True,
                         "status_text": "Queued...",
+                        "progress": 0.0,
                     }
                     STATE.pending_jobs.append(job_rec)
                     STATE.status_msg = f"Direct ComfyUI: {prefix} ({direct_outputs} output(s))"
@@ -4223,7 +4539,10 @@ if bpy is not None:
                 if item.refine_stage == "FRAME":
                     item.variant_info = "Frame"
                 elif item.refine_stage == "GENERATING":
-                    item.variant_info = "Generating..."
+                    lid = lyr.get("id", "")
+                    job = next((j for j in STATE.pending_jobs if j.get("layer_id") == lid), None)
+                    prog = float(job.get("progress", 0.0)) if job else 0.0
+                    item.variant_info = f"{int(prog * 100)}%" if prog > 0.0 else "Generating..."
                 elif item.kind == "REFINE" and len(vs) > 1:
                     vi = max(0, min(len(vs) - 1, int(lyr.get("active_variant", 0))))
                     item.variant_info = f"{vi + 1}/{len(vs)}"
@@ -4844,6 +5163,7 @@ if bpy is not None:
             else:
                 return {"CANCELLED"}
 
+            _prune_unused_textures()
             _save_state_to_scene(context.scene)
             _sync_state_to_ui_props(context.scene)
             if STATE.auto_sync_comp:
@@ -5210,13 +5530,22 @@ if bpy is not None:
                     box = layout.box()
                     found_n = len(job.get("found_files", []))
                     st = job.get("status_text") or (f"{found_n} found" if found_n > 0 else "Pending")
+                    is_direct = bool(job.get("is_active_direct"))
                     row = box.row(align=True)
                     row.label(text=job.get("filename_prefix", "refine"))
                     row.label(text=st)
+                    if is_direct:
+                        prog = _clamp01(job.get("progress", 0.0))
+                        try:
+                            box.progress(factor=prog, type="BAR", text=f"{st} ({int(prog * 100)}%)")
+                        except AttributeError:
+                            box.label(text=f"Progress: {int(prog * 100)}%")
                     row = box.row(align=True)
                     row.operator("dumb_ir.locate_outputs", text="Locate", icon="VIEWZOOM")
                     op = row.operator("dumb_ir.pick_job_output", text="Pick File...", icon="FILE_FOLDER")
                     op.job_id = job.get("id", "")
+                    if is_direct:
+                        row.operator("dumb_ir.comfy_interrupt", text="", icon="CANCEL")
                     rm = row.operator("dumb_ir.job_action", text="", icon="X")
                     rm.action = "REMOVE"
                     rm.index = idx

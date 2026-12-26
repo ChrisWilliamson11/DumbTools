@@ -661,9 +661,7 @@ if bpy is not None:
                         else:
                             gpu.state.blend_set("ALPHA")
 
-                        use_feather = (feather_sh is not None) and (
-                            mtex is not None or fuv[0] > 0.0002 or fuv[1] > 0.0002
-                        )
+                        use_feather = (feather_sh is not None)
                         drew = False
                         if use_feather:
                             try:
@@ -880,36 +878,54 @@ if bpy is not None:
             self.max_items = max_items
             self._entries = OrderedDict()
 
-        def clear(self):
-            for _k, (_tex, _w, _h, img_name) in self._entries.items():
-                img = bpy.data.images.get(img_name)
-                if img is not None and img.name.startswith(self.temp_prefix):
+        def _free_entry(self, img_name):
+            img = bpy.data.images.get(img_name)
+            if img is not None:
+                try:
+                    img.gl_free()
+                except Exception:
+                    pass
+                if img.name.startswith(self.temp_prefix):
                     try:
                         bpy.data.images.remove(img)
                     except Exception:
                         pass
+
+        def clear(self):
+            for _k, (_tex, _w, _h, img_name) in self._entries.items():
+                self._free_entry(img_name)
             self._entries.clear()
 
         def invalidate_prefix(self, prefix):
             for k in list(self._entries.keys()):
                 if str(k).startswith(prefix):
                     _tex, _w, _h, img_name = self._entries.pop(k)
-                    img = bpy.data.images.get(img_name)
-                    if img is not None and img.name.startswith(self.temp_prefix):
-                        try:
-                            bpy.data.images.remove(img)
-                        except Exception:
-                            pass
+                    self._free_entry(img_name)
+
+        def prune_unused(self, keep_filepaths):
+            """Free cached FILE textures not referenced in keep_filepaths."""
+            keep_set = set()
+            for p in keep_filepaths or ():
+                if not p:
+                    continue
+                try:
+                    abs_p = os.path.normpath(bpy.path.abspath(p))
+                except Exception:
+                    abs_p = str(p)
+                keep_set.add(os.path.normcase(abs_p))
+
+            for k in list(self._entries.keys()):
+                if not isinstance(k, str) or not k.startswith("FILE|"):
+                    continue
+                parts = k.split("|", 2)
+                if len(parts) >= 2 and os.path.normcase(parts[1]) not in keep_set:
+                    _tex, _w, _h, img_name = self._entries.pop(k)
+                    self._free_entry(img_name)
 
         def _put(self, key, tex, w, h, img_name):
             while len(self._entries) >= self.max_items:
                 _old_k, (_ot, _ow, _oh, old_name) = self._entries.popitem(last=False)
-                old_img = bpy.data.images.get(old_name)
-                if old_img is not None and old_img.name.startswith(self.temp_prefix):
-                    try:
-                        bpy.data.images.remove(old_img)
-                    except Exception:
-                        pass
+                self._free_entry(old_name)
             self._entries[key] = (tex, w, h, img_name)
 
         def get_file_texture(self, filepath):

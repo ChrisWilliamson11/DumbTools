@@ -5989,6 +5989,19 @@ if bpy is not None:
 
     def register():
         global _DRAW_HANDLE
+        rebind_spaces = []
+        try:
+            wm = getattr(bpy.context, "window_manager", None)
+            if wm is not None:
+                for win in wm.windows:
+                    for area in win.screen.areas:
+                        if area.type == "NODE_EDITOR":
+                            sp = area.spaces.active
+                            if sp is not None and getattr(sp, "tree_type", "") == TREE_ID:
+                                rebind_spaces.append(sp)
+        except Exception:
+            pass
+
         prev_unreg = bpy.app.driver_namespace.get("_dumb_ir_unregister")
         if callable(prev_unreg):
             try:
@@ -5998,6 +6011,12 @@ if bpy is not None:
 
         for cls in _CLASSES:
             bpy.utils.register_class(cls)
+
+        for sp in rebind_spaces:
+            try:
+                sp.tree_type = TREE_ID
+            except Exception:
+                pass
 
         if hasattr(bpy.types, "Scene"):
             bpy.types.Scene.dumb_ir_state_json = StringProperty(
@@ -6070,36 +6089,6 @@ if bpy is not None:
             except Exception:
                 pass
             _ORIG_NODE_HT_DRAW = None
-    _ACTIVATED_UI_AREAS = set()
-    _PENDING_ACTIVATE_SIDEBAR = False
-
-    def _activate_refiner_sidebar_tick():
-        global _PENDING_ACTIVATE_SIDEBAR
-        _PENDING_ACTIVATE_SIDEBAR = False
-        try:
-            wm = bpy.context.window_manager
-            for win in wm.windows:
-                for area in win.screen.areas:
-                    if area.type == "NODE_EDITOR" and getattr(area.spaces.active, "tree_type", "") == TREE_ID:
-                        sp = area.spaces.active
-                        if not getattr(sp, "show_region_ui", True):
-                            sp.show_region_ui = True
-                        for reg in area.regions:
-                            if reg.type == "UI":
-                                try:
-                                    reg.active_panel_category = "Refiner"
-                                except Exception:
-                                    pass
-                                reg.tag_redraw()
-        except Exception:
-            pass
-        return None
-
-    def _schedule_activate_refiner_sidebar():
-        global _PENDING_ACTIVATE_SIDEBAR
-        if not _PENDING_ACTIVATE_SIDEBAR:
-            _PENDING_ACTIVATE_SIDEBAR = True
-            bpy.app.timers.register(_activate_refiner_sidebar_tick, first_interval=0.0)
 
         if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre in bpy.app.handlers.load_pre:
             bpy.app.handlers.load_pre.remove(_on_load_pre)

@@ -608,7 +608,7 @@ if bpy is not None:
             ))
 
         def button(self, x0, y0, x1, y1, label, kind=None, active=False,
-                   hover=False, color=None, text_color=None, size=11, **hit_data):
+                   hover=False, pressed=False, color=None, text_color=None, size=11, **hit_data):
             bg = color
             if bg is None:
                 if active:
@@ -617,10 +617,17 @@ if bpy is not None:
                     bg = THEME["HOVER"]
                 else:
                     bg = THEME["BTN"]
-            out = THEME["TEXT_HI"] if active else (THEME["ACCENT"] if hover else THEME["BTN_OUT"])
+            if pressed:
+                bg = _shift_col(bg, -0.09)
+            elif hover and (color is not None or active):
+                bg = _shift_col(bg, 0.08)
+
+            out = THEME["TEXT_HI"] if (active or pressed or hover) else THEME["BTN_OUT"]
             self.shaded_rrect(x0, y0, x1, y1, bg, outline=out)
-            tc = text_color or (THEME["TEXT_HI"] if (active or hover) else THEME["TEXT"])
-            self.text((x0 + x1) * 0.5, y0, y1, label, tc, size=size * self.u, x1=x1 - 4 * self.u, align="CENTER")
+            tc = text_color or (THEME["TEXT_HI"] if (active or hover or pressed) else THEME["TEXT"])
+            y_off = -1.0 * self.u if pressed else 0.0
+            self.text((x0 + x1) * 0.5, y0 + y_off, y1 + y_off, label, tc, size=size * self.u,
+                      x1=x1 - 4 * self.u, align="CENTER")
             if kind:
                 self.hit(x0, y0, x1, y1, kind, **hit_data)
 

@@ -1127,6 +1127,7 @@ if bpy is not None:
             self.need_fit = True
             self.hover_kind = ""
             self.hover_data = {}
+            self.pressed_kind = ""
             self.cursor_canvas_px = None
             self.cursor_screen = None
             self.status_msg = ""
@@ -2083,7 +2084,7 @@ if bpy is not None:
 
     def _compute_layout(ui):
         u = ui.u
-        tool_w = round(42.0 * u)
+        tool_w = round(108.0 * u)
         status_h = round(24.0 * u)
         cx0 = tool_w
         cy0 = status_h
@@ -2131,36 +2132,44 @@ if bpy is not None:
         sp = getattr(context, "space_data", None)
         return sp is not None and sp.type == "NODE_EDITOR" and getattr(sp, "tree_type", "") == TREE_ID
 
-    def _draw_header(self, context):
-        if not is_ours(context):
-            return
+    _ORIG_NODE_HT_DRAW = None
+
+    def _draw_ir_header(self, context):
         layout = self.layout
-        layout.separator_spacer()
+        layout.template_header()
 
         row = layout.row(align=True)
-        row.operator("dumb_ir.open_base_image", text="Open Image...", icon="FILE_FOLDER")
-        row.operator_menu_enum("dumb_ir.pick_blender_image", "image_name", text="Blender Image", icon="IMAGE_DATA")
-        row.operator("dumb_ir.use_render_result", text="Render Result", icon="RENDER_RESULT")
-        row.operator("dumb_ir.reload_source", text="", icon="FILE_REFRESH")
+        row.menu("DUMB_IR_MT_menu_image", text="Image")
+        row.menu("DUMB_IR_MT_menu_layer", text="Layer")
+        row.menu("DUMB_IR_MT_menu_refine", text="Refine")
+        row.menu("DUMB_IR_MT_menu_view", text="View")
 
-        layout.separator()
+        layout.separator_spacer()
+
         row = layout.row(align=True)
         for tid, label, icon in (
             (TOOL_SELECT, "Select", "RESTRICT_SELECT_OFF"),
             (TOOL_REFINE_BOX, "Refine Box", "SELECT_SET"),
             (TOOL_TRANSFORM, "Transform", "OBJECT_ORIGIN"),
-            (TOOL_MASK_PAINT, "Mask Paint", "BRUSH_DATA"),
+            (TOOL_MASK_PAINT, "Mask", "BRUSH_DATA"),
         ):
             op = row.operator("dumb_ir.set_tool", text=label, icon=icon, depress=(STATE.tool == tid))
             op.tool = tid
 
         layout.separator()
         pending_n = len(STATE.pending_jobs)
-        loc_txt = f"Locate Outputs ({pending_n})" if pending_n > 0 else "Locate Outputs"
+        loc_txt = f"Locate ({pending_n})" if pending_n > 0 else "Locate"
         layout.operator("dumb_ir.locate_outputs", text=loc_txt, icon="VIEWZOOM")
         layout.operator("dumb_ir.toggle_before_after", text="Before/After", icon="IMAGE_ALPHA", depress=STATE.before_after)
         layout.operator("dumb_ir.sync_comp", text="Sync Comp", icon="NODETREE")
         layout.operator("dumb_ir.save_composite", text="Save...", icon="EXPORT")
+
+    def _wrapped_node_header_draw(self, context):
+        if is_ours(context):
+            _draw_ir_header(self, context)
+            return
+        if _ORIG_NODE_HT_DRAW is not None:
+            _ORIG_NODE_HT_DRAW(self, context)
 
     def _draw_checkerboard(ui, x0, y0, x1, y1):
         ui.rect(x0, y0, x1, y1, (0.14, 0.14, 0.14, 1.0))
@@ -2191,6 +2200,49 @@ if bpy is not None:
             ui.rect(hx - hs, hy - hs, hx + hs, hy + hs, THEME["BG_DARK"])
             ui.box(hx - hs, hy - hs, hx + hs, hy + hs, color, width=1.4)
             ui.hit(hx - hs - 3, hy - hs - 3, hx + hs + 3, hy + hs + 3, f"{kind_prefix}_handle", handle=hname)
+
+    def _draw_tool_button(ui, x0, y0, x1, y1, icon_id, label, shortcut, kind, active=False, hover=False):
+        u = ui.u
+        bg = THEME["BTN_SEL"] if active else (THEME["HOVER"] if hover else THEME["BTN"])
+        out = THEME["TEXT_HI"] if (active or hover) else THEME["BTN_OUT"]
+        ui.shaded_rrect(x0, y0, x1, y1, bg, outline=out)
+        ui.hit(x0, y0, x1, y1, kind)
+
+        tc = THEME["TEXT_HI"] if (active or hover) else THEME["TEXT"]
+        icx = x0 + 13.0 * u
+        icy = (y0 + y1) * 0.5
+        s = 5.5 * u
+
+        if icon_id == "SELECT":
+            ui.poly(
+                ((icx - s * 0.45, icy + s * 0.85),
+                 (icx - s * 0.45, icy - s * 0.75),
+                 (icx + s * 0.1, icy - s * 0.2),
+                 (icx + s * 0.65, icy - s * 0.2)),
+                tc,
+            )
+        elif icon_id == "REFINE":
+            ui.dashed_box(icx - s, icy - s * 0.8, icx + s, icy + s * 0.8, tc, dash=3.0 * u, gap=2.0 * u, width=1.2)
+        elif icon_id == "TRANSFORM":
+            ui.line(((icx - s, icy), (icx + s, icy)), tc, width=1.3)
+            ui.line(((icx, icy - s), (icx, icy + s)), tc, width=1.3)
+            ui.box(icx - s * 0.45, icy - s * 0.45, icx + s * 0.45, icy + s * 0.45, tc, width=1.1)
+        elif icon_id == "MASK":
+            ui.circle_outline(icx - s * 0.15, icy - s * 0.15, s * 0.65, tc, segs=20, width=1.3)
+            ui.line(((icx + s * 0.25, icy + s * 0.25), (icx + s * 0.9, icy + s * 0.9)), tc, width=1.8)
+        elif icon_id == "FIT":
+            b = s * 0.45
+            ui.line(((icx - s, icy + s - b), (icx - s, icy + s), (icx - s + b, icy + s)), tc, width=1.2)
+            ui.line(((icx + s - b, icy + s), (icx + s, icy + s), (icx + s, icy + s - b)), tc, width=1.2)
+            ui.line(((icx - s, icy - s + b), (icx - s, icy - s), (icx - s + b, icy - s)), tc, width=1.2)
+            ui.line(((icx + s - b, icy - s), (icx + s, icy - s), (icx + s, icy - s + b)), tc, width=1.2)
+        elif icon_id == "BEFORE_AFTER":
+            ui.rect(icx - s, icy - s * 0.8, icx, icy + s * 0.8, tc)
+            ui.box(icx - s, icy - s * 0.8, icx + s, icy + s * 0.8, tc, width=1.1)
+
+        ui.text(x0 + 24.0 * u, y0, y1, label, tc, size=10.5 * u, x1=x1 - 18.0 * u)
+        ui.text(x1 - 5.0 * u, y0, y1, shortcut, THEME["TEXT_HI"] if active else THEME["TEXT_DIM"],
+                size=9.5 * u, align="RIGHT")
 
     def _draw_callback():
         ctx = bpy.context
@@ -2274,18 +2326,37 @@ if bpy is not None:
                 bar_y0 = bar_y1 - 24 * u
                 bx = vx0
                 if len(variants) > 1:
-                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, "<", kind="layer_var", idx=STATE.active_layer_idx, delta=-1, size=10)
+                    hov_prev = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == -1)
+                    hov_next = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == 1)
+                    bg_dark = THEME["BG_DARK"]
+                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, "<", kind="layer_var",
+                              hover=hov_prev,
+                              color=(bg_dark[0], bg_dark[1], bg_dark[2], 0.94 if hov_prev else 0.68),
+                              idx=STATE.active_layer_idx, delta=-1, size=10)
                     bx += 24 * u
-                    ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, (0.08, 0.08, 0.08, 0.85), r=3 * u)
+                    ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, (0.08, 0.08, 0.08, 0.72), r=3 * u)
                     ui.text(bx + 21 * u, bar_y0, bar_y1, f"{vi + 1}/{len(variants)}", THEME["TEXT_HI"], size=10 * u, align="CENTER")
                     bx += 44 * u
-                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, ">", kind="layer_var", idx=STATE.active_layer_idx, delta=1, size=10)
+                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, ">", kind="layer_var",
+                              hover=hov_next,
+                              color=(bg_dark[0], bg_dark[1], bg_dark[2], 0.94 if hov_next else 0.68),
+                              idx=STATE.active_layer_idx, delta=1, size=10)
                     bx += 26 * u
+                hov_conf = (STATE.hover_kind == "layer_confirm")
+                c_ref = THEME["REFINE"]
                 ui.button(bx, bar_y0, bx + 68 * u, bar_y1, "Confirm", kind="layer_confirm",
-                          color=THEME["REFINE"], text_color=(0.08, 0.08, 0.08, 1.0), size=10)
+                          hover=hov_conf,
+                          pressed=(STATE.pressed_kind == "layer_confirm" and hov_conf),
+                          color=(c_ref[0], c_ref[1], c_ref[2], 0.94 if hov_conf else 0.72),
+                          text_color=(0.08, 0.08, 0.08, 1.0), size=10)
                 bx += 72 * u
+                hov_disc = (STATE.hover_kind == "layer_discard")
+                c_dng = THEME["DANGER"]
                 ui.button(bx, bar_y0, bx + 60 * u, bar_y1, "Discard", kind="layer_discard",
-                          color=THEME["DANGER"], text_color=THEME["TEXT_HI"], size=10)
+                          hover=hov_disc,
+                          pressed=(STATE.pressed_kind == "layer_discard" and hov_disc),
+                          color=(c_dng[0], c_dng[1], c_dng[2], 0.94 if hov_disc else 0.72),
+                          text_color=THEME["TEXT_HI"], size=10)
 
             # Mask Paint brush cursor
             if STATE.tool == TOOL_MASK_PAINT and STATE.cursor_screen is not None:
@@ -2316,11 +2387,22 @@ if bpy is not None:
                 # Floating action bar below refine box
                 fb_y1 = ry0 - 6 * u
                 fb_y0 = fb_y1 - 24 * u
+                hov_ref = (STATE.hover_kind == "open_refine_dialog")
+                c_ref = THEME["REFINE"]
                 ui.button(rx0, fb_y0, rx0 + 148 * u, fb_y1, "Refine with ComfyUI...",
-                          kind="open_refine_dialog", color=THEME["REFINE"],
+                          kind="open_refine_dialog",
+                          hover=hov_ref,
+                          pressed=(STATE.pressed_kind == "open_refine_dialog" and hov_ref),
+                          color=(c_ref[0], c_ref[1], c_ref[2], 0.94 if hov_ref else 0.72),
                           text_color=(0.08, 0.08, 0.08, 1.0), size=10)
+                hov_clr = (STATE.hover_kind == "clear_refine_box")
+                c_bg = THEME["BG_DARK"]
                 ui.button(rx0 + 152 * u, fb_y0, rx0 + 200 * u, fb_y1, "Clear",
-                          kind="clear_refine_box", size=10)
+                          kind="clear_refine_box",
+                          hover=hov_clr,
+                          pressed=(STATE.pressed_kind == "clear_refine_box" and hov_clr),
+                          color=(c_bg[0], c_bg[1], c_bg[2], 0.94 if hov_clr else 0.68),
+                          size=10)
 
             if STATE.before_after:
                 ui.rrect(cx0 + 12 * u, cy1 - 32 * u, cx0 + 140 * u, cy1 - 10 * u, THEME["PENDING"], r=4 * u)
@@ -2334,7 +2416,10 @@ if bpy is not None:
                     "Open an image, pick a Blender Image, or load Render Result from the header.",
                     THEME["TEXT_DIM"], size=11 * u, align="CENTER")
             ui.button(mcx - 70 * u, mcy - 44 * u, mcx + 70 * u, mcy - 18 * u, "Open Image...",
-                      kind="open_base_btn", active=True, size=11)
+                      kind="open_base_btn", active=True,
+                      hover=(STATE.hover_kind == "open_base_btn"),
+                      pressed=(STATE.pressed_kind == "open_base_btn" and STATE.hover_kind == "open_base_btn"),
+                      size=11)
 
         ui.flush()
 
@@ -2345,20 +2430,30 @@ if bpy is not None:
         ui.hit(tx0, ty0, tx1, ty1, "block")
 
         ty = ty1 - 8 * u
-        tbtn = 30 * u
-        for tid, lbl, hit_k in (
-            (TOOL_SELECT, "V", "tool_select"),
-            (TOOL_REFINE_BOX, "B", "tool_refine"),
-            (TOOL_TRANSFORM, "G", "tool_xform"),
-            (TOOL_MASK_PAINT, "M", "tool_mask"),
+        tbtn = 26 * u
+        for tid, icon_id, lbl, sc_txt, hit_k in (
+            (TOOL_SELECT, "SELECT", "Select", "V", "tool_select"),
+            (TOOL_REFINE_BOX, "REFINE", "Refine Box", "B", "tool_refine"),
+            (TOOL_TRANSFORM, "TRANSFORM", "Transform", "G", "tool_xform"),
+            (TOOL_MASK_PAINT, "MASK", "Mask Paint", "M", "tool_mask"),
         ):
-            ui.button(tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty, lbl, kind=hit_k,
-                      active=(STATE.tool == tid), size=11)
-            ty -= tbtn + 6 * u
-        ui.button(tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty, "F", kind="tool_fit", size=11)
-        ty -= tbtn + 6 * u
-        ui.button(tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty, "\\", kind="tool_before_after",
-                  active=STATE.before_after, size=11)
+            _draw_tool_button(
+                ui, tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty,
+                icon_id, lbl, sc_txt, hit_k,
+                active=(STATE.tool == tid), hover=(STATE.hover_kind == hit_k),
+            )
+            ty -= tbtn + 5 * u
+        _draw_tool_button(
+            ui, tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty,
+            "FIT", "Fit View", "F", "tool_fit",
+            hover=(STATE.hover_kind == "tool_fit"),
+        )
+        ty -= tbtn + 5 * u
+        _draw_tool_button(
+            ui, tx0 + 6 * u, ty - tbtn, tx1 - 6 * u, ty,
+            "BEFORE_AFTER", "Before/After", "\\", "tool_before_after",
+            active=STATE.before_after, hover=(STATE.hover_kind == "tool_before_after"),
+        )
 
         # Bottom Status Bar
         stx0, sty0, stx1, sty1 = layout_rects["status"]
@@ -2467,6 +2562,8 @@ if bpy is not None:
             self._drag_mode = "WAIT_RELEASE"
             self._pending_kind = kind
             self._pending_data = dict(data or {})
+            STATE.pressed_kind = kind
+            context.region.tag_redraw()
             context.window_manager.modal_handler_add(self)
             return {"RUNNING_MODAL"}
 
@@ -2814,10 +2911,23 @@ if bpy is not None:
 
             if self._drag_mode == "WAIT_RELEASE":
                 if event.type in ("RIGHTMOUSE", "ESC"):
+                    STATE.pressed_kind = ""
+                    region.tag_redraw()
                     return {"CANCELLED"}
+                if event.type == "MOUSEMOVE":
+                    hit = find_hit(region, mx, my)
+                    STATE.hover_kind = hit[0] if hit else ""
+                    region.tag_redraw()
+                    return {"RUNNING_MODAL"}
                 if event.type == "LEFTMOUSE" and event.value == "RELEASE":
                     pk = self._pending_kind
                     pd = self._pending_data
+                    hit = find_hit(region, mx, my)
+                    over = (hit is not None and hit[0] == pk)
+                    STATE.pressed_kind = ""
+                    region.tag_redraw()
+                    if not over:
+                        return {"CANCELLED"}
                     if pk == "open_base_btn":
                         bpy.ops.dumb_ir.open_base_image("INVOKE_DEFAULT")
                     elif pk == "open_refine_dialog":
@@ -4108,6 +4218,65 @@ if bpy is not None:
                     rm.action = "REMOVE"
                     rm.index = idx
 
+    class DUMB_IR_OT_fit_view(bpy.types.Operator):
+        bl_idname = "dumb_ir.fit_view"
+        bl_label = "Fit Canvas to View"
+
+        def execute(self, context):
+            STATE.need_fit = True
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_MT_menu_image(bpy.types.Menu):
+        bl_idname = "DUMB_IR_MT_menu_image"
+        bl_label = "Image"
+
+        def draw(self, context):
+            layout = self.layout
+            layout.operator("dumb_ir.open_base_image", text="Open Image...", icon="FILE_FOLDER")
+            layout.operator_menu_enum("dumb_ir.pick_blender_image", "image_name", text="Blender Image", icon="IMAGE_DATA")
+            layout.operator("dumb_ir.use_render_result", text="Use Render Result", icon="RENDER_RESULT")
+            layout.operator("dumb_ir.reload_source", text="Reload Base Image", icon="FILE_REFRESH")
+            layout.separator()
+            layout.operator("dumb_ir.save_composite", text="Save Composite...", icon="EXPORT")
+
+    class DUMB_IR_MT_menu_layer(bpy.types.Menu):
+        bl_idname = "DUMB_IR_MT_menu_layer"
+        bl_label = "Layer"
+
+        def draw(self, context):
+            layout = self.layout
+            layout.operator("dumb_ir.add_image_layer", text="Add Image Layer...", icon="ADD")
+            layout.operator("dumb_ir.layer_action", text="Duplicate Layer", icon="DUPLICATE").action = "DUP"
+            layout.operator("dumb_ir.layer_action", text="Delete Layer", icon="REMOVE").action = "DEL"
+            layout.separator()
+            layout.operator("dumb_ir.layer_action", text="Move Up", icon="TRIA_UP").action = "UP"
+            layout.operator("dumb_ir.layer_action", text="Move Down", icon="TRIA_DOWN").action = "DOWN"
+            layout.operator("dumb_ir.layer_action", text="Reset Bounds", icon="LOOP_BACK").action = "RESET_BOUNDS"
+            layout.separator()
+            layout.operator("dumb_ir.mask_action", text="Invert Mask", icon="IMAGE_ALPHA").action = "INVERT"
+            layout.operator("dumb_ir.mask_action", text="Reset Mask", icon="X").action = "RESET"
+
+    class DUMB_IR_MT_menu_refine(bpy.types.Menu):
+        bl_idname = "DUMB_IR_MT_menu_refine"
+        bl_label = "Refine"
+
+        def draw(self, context):
+            layout = self.layout
+            layout.operator("dumb_ir.submit_refine", text="Refine Selected Area...", icon="SHADERFX")
+            layout.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
+            layout.separator()
+            layout.operator("dumb_ir.sync_comp", text="Sync Compositor Graph", icon="NODETREE")
+
+    class DUMB_IR_MT_menu_view(bpy.types.Menu):
+        bl_idname = "DUMB_IR_MT_menu_view"
+        bl_label = "View"
+
+        def draw(self, context):
+            layout = self.layout
+            layout.operator("dumb_ir.fit_view", text="Fit View (F)", icon="ZOOM_ALL")
+            layout.operator("dumb_ir.toggle_before_after", text="Before / After (\\)", icon="IMAGE_ALPHA")
+
     # -----------------------------------------------------------------------
     # Tree, Handlers, Keymaps & Registration
     # -----------------------------------------------------------------------
@@ -4127,6 +4296,7 @@ if bpy is not None:
         DUMB_IR_OT_click,
         DUMB_IR_OT_key,
         DUMB_IR_OT_set_tool,
+        DUMB_IR_OT_fit_view,
         DUMB_IR_OT_toggle_before_after,
         DUMB_IR_OT_layer_action,
         DUMB_IR_OT_mask_action,
@@ -4148,6 +4318,10 @@ if bpy is not None:
         DUMB_IR_PT_layers,
         DUMB_IR_PT_mask,
         DUMB_IR_PT_comfy,
+        DUMB_IR_MT_menu_image,
+        DUMB_IR_MT_menu_layer,
+        DUMB_IR_MT_menu_refine,
+        DUMB_IR_MT_menu_view,
     )
 
     @persistent
@@ -4218,7 +4392,12 @@ if bpy is not None:
             )
             bpy.types.Scene.dumb_ir = PointerProperty(type=DUMB_IR_SceneProps)
 
-        bpy.types.NODE_HT_header.append(_draw_header)
+        global _ORIG_NODE_HT_DRAW
+        if hasattr(bpy.types, "NODE_HT_header"):
+            cur_draw = getattr(bpy.types.NODE_HT_header, "draw", None)
+            if cur_draw is not None and cur_draw is not _wrapped_node_header_draw:
+                _ORIG_NODE_HT_DRAW = cur_draw
+                bpy.types.NODE_HT_header.draw = _wrapped_node_header_draw
         _DRAW_HANDLE = bpy.types.SpaceNodeEditor.draw_handler_add(
             _draw_callback, (), "WINDOW", "POST_PIXEL"
         )
@@ -4265,10 +4444,14 @@ if bpy is not None:
                 pass
             _DRAW_HANDLE = None
 
-        try:
-            bpy.types.NODE_HT_header.remove(_draw_header)
-        except Exception:
-            pass
+        global _ORIG_NODE_HT_DRAW
+        if hasattr(bpy.types, "NODE_HT_header") and _ORIG_NODE_HT_DRAW is not None:
+            try:
+                if bpy.types.NODE_HT_header.draw is _wrapped_node_header_draw:
+                    bpy.types.NODE_HT_header.draw = _ORIG_NODE_HT_DRAW
+            except Exception:
+                pass
+            _ORIG_NODE_HT_DRAW = None
 
         if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre in bpy.app.handlers.load_pre:
             bpy.app.handlers.load_pre.remove(_on_load_pre)

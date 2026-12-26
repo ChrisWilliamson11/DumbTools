@@ -327,6 +327,8 @@ class DumbToolsMenu(bpy.types.Menu):
                         op = layout.operator(operator_idname, text=fname[:-3])
                         op.filepath = path
         layout.operator("dumbtools.open_docs", text="DumbTools Docs")
+        layout.separator()
+        layout.operator("dumbtools.update_scripts", text="Update DumbTools", icon='FILE_REFRESH')
 
 class DumbToolsDocsOperator(bpy.types.Operator):
     """Open the DumbTools documentation."""

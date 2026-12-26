@@ -172,9 +172,10 @@ class BaseScriptOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 def register_script_operators():
+    exclude_folders = {"Startup", "PostLoad", ".git", "Docs", ".vscode", "assets", "lib"}
     if os.path.isdir(CUSTOM_SCRIPTS_FOLDER):
         for subdir in os.scandir(CUSTOM_SCRIPTS_FOLDER):
-            if subdir.is_dir() and subdir.name != "Startup" and subdir.name != "PostLoad":
+            if subdir.is_dir() and subdir.name not in exclude_folders:
                 subfolder_path = subdir.path
                 for fname in sorted(os.listdir(subfolder_path)):
                     if fname.endswith(".py"):

@@ -4972,7 +4972,27 @@ def _draw_callback():
     ui.line(((0, ty0), (W, ty0)), THEME["LINE"])
     ui.hit(0, ty0, W, ty1, "block")
 
-    tx = 10.0 * u
+    tx = 8.0 * u
+    ed_w = 34.0 * u
+    ed_y0, ed_y1 = ty0 + 5.0 * u, ty1 - 5.0 * u
+    ui.button(
+        tx, ed_y0, tx + ed_w, ed_y1,
+        "", kind="mb_editor_type",
+        hover=(STATE.hover_kind == "mb_editor_type"), size=10,
+    )
+    # Draw crisp 2x2 grid icon + dropdown caret matching Blender's editor switcher
+    gx0 = tx + 6.0 * u
+    gcy = (ed_y0 + ed_y1) * 0.5
+    sq = 4.2 * u
+    gap = 1.8 * u
+    ic_col = THEME["TEXT_HI"] if STATE.hover_kind == "mb_editor_type" else THEME["TEXT"]
+    ui.rect(gx0, gcy + gap * 0.5, gx0 + sq, gcy + gap * 0.5 + sq, ic_col)
+    ui.rect(gx0 + sq + gap, gcy + gap * 0.5, gx0 + sq * 2.0 + gap, gcy + gap * 0.5 + sq, ic_col)
+    ui.rect(gx0, gcy - gap * 0.5 - sq, gx0 + sq, gcy - gap * 0.5, ic_col)
+    ui.rect(gx0 + sq + gap, gcy - gap * 0.5 - sq, gx0 + sq * 2.0 + gap, gcy - gap * 0.5, ic_col)
+    ui.text(tx + ed_w - 5.0 * u, ed_y0, ed_y1, "▾", THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
+    tx += ed_w + 6.0 * u
+
     st_menu_w = 64.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + st_menu_w, ty1 - 5.0 * u,
@@ -5553,6 +5573,10 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         subprocess.Popen(["xdg-open", os.path.dirname(data["path"])])
                 except Exception:
                     pass
+                return {"FINISHED"}
+
+            if kind == "mb_editor_type":
+                context.window_manager.popup_menu(_draw_editor_type_menu, title="Editor Type")
                 return {"FINISHED"}
 
             if kind == "mb_choose_folder":
@@ -9446,6 +9470,114 @@ class DUMB_MB_MT_starred_folders(bpy.types.Menu):
         layout.menu("DUMB_MB_MT_unstar_folders", text="Unstar Folder...", icon="X")
 
 
+_EDITOR_TYPE_GROUPS = (
+    (
+        "General",
+        (
+            ("VIEW_3D", "3D Viewport", "VIEW3D"),
+            ("IMAGE_EDITOR", "Image Editor", "IMAGE"),
+            ("UV", "UV Editor", "UV"),
+            ("CompositorNodeTree", "Compositor", "NODE_COMPOSITING"),
+            ("ShaderNodeTree", "Shader Editor", "NODE_MATERIAL"),
+            ("GeometryNodeTree", "Geometry Node Editor", "GEOMETRY_NODES"),
+            ("SEQUENCE_EDITOR", "Video Sequencer", "SEQUENCE"),
+            ("CLIP_EDITOR", "Movie Clip Editor", "TRACKER"),
+        ),
+    ),
+    (
+        "Animation",
+        (
+            ("DOPESHEET", "Dope Sheet", "ACTION"),
+            ("TIMELINE", "Timeline", "TIME"),
+            ("FCURVES", "Graph Editor", "GRAPH"),
+            ("NLA_EDITOR", "Nonlinear Animation", "NLA"),
+        ),
+    ),
+    (
+        "Scripting & Data",
+        (
+            ("TEXT_EDITOR", "Text Editor", "TEXT"),
+            ("CONSOLE", "Python Console", "CONSOLE"),
+            ("INFO", "Info", "INFO"),
+            ("OUTLINER", "Outliner", "OUTLINER"),
+            ("PROPERTIES", "Properties", "PROPERTIES"),
+            ("FILES", "File Browser", "FILEBROWSER"),
+            ("ASSETS", "Asset Browser", "ASSET_MANAGER"),
+            ("SPREADSHEET", "Spreadsheet", "SPREADSHEET"),
+            ("PREFERENCES", "Preferences", "PREFERENCES"),
+        ),
+    ),
+)
+
+
+class DUMB_MB_OT_switch_editor(bpy.types.Operator):
+    bl_idname = "dumb_mb.switch_editor"
+    bl_label = "Switch Editor Type"
+    bl_description = "Switch this area to another Blender editor"
+
+    ui_type: bpy.props.StringProperty()
+
+    def execute(self, context):
+        area = getattr(context, "area", None)
+        if not area or not self.ui_type:
+            return {"CANCELLED"}
+        if self.ui_type != TREE_ID:
+            spaces = getattr(area, "spaces", None)
+            sp = getattr(spaces, "active", None) if spaces else None
+            if sp is not None and hasattr(sp, "show_region_header"):
+                try:
+                    sp.show_region_header = True
+                except Exception:
+                    pass
+        try:
+            area.ui_type = self.ui_type
+        except Exception as e:
+            self.report({"WARNING"}, f"Could not switch editor: {e}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+def _draw_editor_type_menu(self, context):
+    layout = self.layout
+    area = getattr(context, "area", None)
+    valid_ids = None
+    extra_items = []
+    known_ids = {uid for _g, items in _EDITOR_TYPE_GROUPS for uid, _lbl, _ic in items}
+    try:
+        enum_items = area.bl_rna.properties["ui_type"].enum_items
+        valid_ids = {it.identifier for it in enum_items}
+        for it in enum_items:
+            if it.identifier not in known_ids and it.identifier != TREE_ID:
+                extra_items.append((it.identifier, it.name, getattr(it, "icon", "NONE")))
+    except Exception:
+        valid_ids = None
+
+    row = layout.row()
+    for grp_title, items in _EDITOR_TYPE_GROUPS:
+        col = row.column()
+        col.label(text=grp_title)
+        col.separator()
+        for uid, label, icon in items:
+            if valid_ids is not None and uid not in valid_ids:
+                continue
+            try:
+                op = col.operator("dumb_mb.switch_editor", text=label, icon=icon)
+            except TypeError:
+                op = col.operator("dumb_mb.switch_editor", text=label)
+            op.ui_type = uid
+
+    if extra_items:
+        col = row.column()
+        col.label(text="Other")
+        col.separator()
+        for uid, label, icon in extra_items:
+            try:
+                op = col.operator("dumb_mb.switch_editor", text=label, icon=icon or "NONE")
+            except TypeError:
+                op = col.operator("dumb_mb.switch_editor", text=label)
+            op.ui_type = uid
+
+
 class DUMB_MediaBrowserTree(bpy.types.NodeTree):
     bl_idname = TREE_ID
     bl_label = "Media Browser"
@@ -9467,6 +9599,7 @@ _CLASSES = (
     DUMB_MB_OT_annot_xform,
     DUMB_MB_OT_type_text,
     DUMB_MB_OT_choose_folder,
+    DUMB_MB_OT_switch_editor,
     DUMB_MB_OT_open_folder,
     DUMB_MB_OT_toggle_star_folder,
     DUMB_MB_OT_clear_recent,

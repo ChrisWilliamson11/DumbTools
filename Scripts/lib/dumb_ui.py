@@ -306,16 +306,20 @@ if bpy is not None:
                 self._tri_pos.extend((p0, pts[i], pts[i + 1]))
                 self._tri_col.extend((c, c, c))
 
-        def _rounded_pts(self, x0, y0, x1, y1, r):
+        def _rounded_pts(self, x0, y0, x1, y1, r, top_only=False):
             r = min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5)
             pts = []
             segs = 6
-            for i in range(segs + 1):
-                ang = math.pi + (math.pi * 0.5) * (i / segs)
-                pts.append((x0 + r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
-            for i in range(segs + 1):
-                ang = 1.5 * math.pi + (math.pi * 0.5) * (i / segs)
-                pts.append((x1 - r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
+            if top_only:
+                pts.append((x0, y0))
+                pts.append((x1, y0))
+            else:
+                for i in range(segs + 1):
+                    ang = math.pi + (math.pi * 0.5) * (i / segs)
+                    pts.append((x0 + r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
+                for i in range(segs + 1):
+                    ang = 1.5 * math.pi + (math.pi * 0.5) * (i / segs)
+                    pts.append((x1 - r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
             for i in range(segs + 1):
                 ang = (math.pi * 0.5) * (i / segs)
                 pts.append((x1 - r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
@@ -324,7 +328,7 @@ if bpy is not None:
                 pts.append((x0 + r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
             return pts
 
-        def rrect(self, x0, y0, x1, y1, color, r=4.0, outline=None):
+        def rrect(self, x0, y0, x1, y1, color, r=4.0, outline=None, top_only=False):
             if x1 <= x0 or y1 <= y0:
                 return
             r = min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5)
@@ -333,8 +337,142 @@ if bpy is not None:
                 if outline:
                     self.box(x0, y0, x1, y1, outline)
                 return
-            pts = self._rounded_pts(x0, y0, x1, y1, r)
+            pts = self._rounded_pts(x0, y0, x1, y1, r, top_only=top_only)
             self.poly(pts, color)
+            if outline:
+                self.line(pts, outline, closed=True)
+
+        def tri(self, a, b, c_pt, color):
+            c = tuple(color)
+            self._tri_pos.extend((a, b, c_pt))
+            self._tri_col.extend((c, c, c))
+
+        def circle(self, cx, cy, r, color, segs=16):
+            pts = []
+            for i in range(segs):
+                ang = (2.0 * math.pi * i) / segs
+                pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+            self.poly(pts, color)
+
+        def circle_aa(self, cx, cy, r, color, segs=16, aa=1.15):
+            """Draw a filled circle with a soft anti-aliased outer edge."""
+            r_in = max(0.5, r)
+            r_out = r_in + max(0.5, aa)
+            c = tuple(color)
+            c_zero = (c[0], c[1], c[2], 0.0)
+            center = (cx, cy)
+            in_pts = []
+            out_pts = []
+            for i in range(segs):
+                ang = (2.0 * math.pi * i) / segs
+                ca, sa = math.cos(ang), math.sin(ang)
+                in_pts.append((cx + ca * r_in, cy + sa * r_in))
+                out_pts.append((cx + ca * r_out, cy + sa * r_out))
+            for i in range(segs):
+                j = (i + 1) % segs
+                p0, p1 = in_pts[i], in_pts[j]
+                q0, q1 = out_pts[i], out_pts[j]
+                self._tri_pos.extend((center, p0, p1, p0, q0, q1, p0, q1, p1))
+                self._tri_col.extend((c, c, c, c, c_zero, c_zero, c, c_zero, c))
+
+        def ribbon(self, pts, width, color):
+            """Draw an anti-aliased thick polyline using triangle quads + round joints."""
+            if not pts:
+                return
+            hw = max(0.65, width * 0.5)
+            if len(pts) == 1:
+                self.circle_aa(pts[0][0], pts[0][1], hw, color, segs=14)
+                return
+            c = tuple(color)
+            c_zero = (c[0], c[1], c[2], 0.0)
+            aa = 1.15
+            for i in range(len(pts) - 1):
+                x0, y0 = pts[i]
+                x1, y1 = pts[i + 1]
+                dx, dy = x1 - x0, y1 - y0
+                ln = math.hypot(dx, dy)
+                if ln < 1e-4:
+                    continue
+                ux, uy = -dy / ln, dx / ln
+                nx, ny = ux * hw, uy * hw
+                fx, fy = ux * (hw + aa), uy * (hw + aa)
+                a = (x0 + nx, y0 + ny)
+                b = (x0 - nx, y0 - ny)
+                d = (x1 - nx, y1 - ny)
+                e = (x1 + nx, y1 + ny)
+                af = (x0 + fx, y0 + fy)
+                bf = (x0 - fx, y0 - fy)
+                df = (x1 - fx, y1 - fy)
+                ef = (x1 + fx, y1 + fy)
+                self._tri_pos.extend((
+                    a, b, d, a, d, e,
+                    af, a, e, af, e, ef,
+                    b, bf, df, b, df, d,
+                ))
+                self._tri_col.extend((
+                    c, c, c, c, c, c,
+                    c_zero, c, c, c_zero, c, c_zero,
+                    c, c_zero, c_zero, c, c_zero, c,
+                ))
+            for p in pts:
+                self.circle_aa(p[0], p[1], hw, color, segs=12)
+
+        def arrow(self, p0, p1, width, color):
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            ln = math.hypot(dx, dy)
+            if ln < 1e-4:
+                self.circle_aa(p0[0], p0[1], max(0.65, width * 0.5), color, segs=12)
+                return
+            ux, uy = dx / ln, dy / ln
+            px, py = -uy, ux
+            head_len = max(10.0, width * 3.8)
+            head_w = max(5.5, width * 2.1)
+            shaft_len = max(0.0, ln - head_len * 0.85)
+            if shaft_len > 0.5:
+                shaft_end = (p0[0] + ux * shaft_len, p0[1] + uy * shaft_len)
+                self.ribbon((p0, shaft_end), width, color)
+            tip = p1
+            base_x, base_y = p1[0] - ux * head_len, p1[1] - uy * head_len
+            left = (base_x + px * head_w, base_y + py * head_w)
+            right = (base_x - px * head_w, base_y - py * head_w)
+            self.tri(tip, left, right, color)
+            c = tuple(color)
+            c_zero = (c[0], c[1], c[2], 0.0)
+            aa = 1.05
+            cx_h = (tip[0] + left[0] + right[0]) / 3.0
+            cy_h = (tip[1] + left[1] + right[1]) / 3.0
+            for e0, e1 in ((tip, left), (left, right), (right, tip)):
+                ex, ey = e1[0] - e0[0], e1[1] - e0[1]
+                eln = math.hypot(ex, ey)
+                if eln < 1e-4:
+                    continue
+                ox, oy = -ey / eln, ex / eln
+                if ox * (cx_h - e0[0]) + oy * (cy_h - e0[1]) > 0.0:
+                    ox, oy = -ox, -oy
+                f0 = (e0[0] + ox * aa, e0[1] + oy * aa)
+                f1 = (e1[0] + ox * aa, e1[1] + oy * aa)
+                self._tri_pos.extend((e0, f0, f1, e0, f1, e1))
+                self._tri_col.extend((c, c_zero, c_zero, c, c_zero, c))
+
+        def thick_box(self, x0, y0, x1, y1, width, color):
+            xa, xb = min(x0, x1), max(x0, x1)
+            ya, yb = min(y0, y1), max(y0, y1)
+            t = max(1.0, width)
+            self.ribbon(((xa, ya), (xb, ya), (xb, yb), (xa, yb), (xa, ya)), t, color)
+
+        def star(self, cx, cy, r_outer, color, outline=None):
+            """Draw a 5-point star centered at (cx, cy)."""
+            r_inner = r_outer * 0.42
+            pts = []
+            for i in range(10):
+                ang = math.pi * 0.5 + i * (math.pi / 5.0)
+                r = r_outer if i % 2 == 0 else r_inner
+                pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+            c = tuple(color)
+            center = (cx, cy)
+            for i in range(10):
+                self._tri_pos.extend((center, pts[i], pts[(i + 1) % 10]))
+                self._tri_col.extend((c, c, c))
             if outline:
                 self.line(pts, outline, closed=True)
 
@@ -435,7 +573,7 @@ if bpy is not None:
                 pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
             self.line(pts, color, closed=True, width=width)
 
-        def image(self, tex, x0, y0, x1, y1, alpha=1.0, blend="NORMAL", feather_uv=(0.0, 0.0), mask_tex=None):
+        def image(self, tex, x0, y0, x1, y1, alpha=1.0, blend="NORMAL", feather_uv=(0.0, 0.0), mask_tex=None, uv=(0.0, 0.0, 1.0, 1.0)):
             if tex is not None and x1 > x0 and y1 > y0:
                 self._images.append((
                     tex,
@@ -444,16 +582,29 @@ if bpy is not None:
                     str(blend or "NORMAL"),
                     (float(feather_uv[0]), float(feather_uv[1])),
                     mask_tex,
+                    tuple(uv),
                 ))
 
-        def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False):
+        def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0, blend="NORMAL", feather_uv=(0.0, 0.0), mask_tex=None):
+            if tex is not None:
+                self._images.append((
+                    tex,
+                    (p0, p1, p2, p3),
+                    float(alpha),
+                    str(blend or "NORMAL"),
+                    (float(feather_uv[0]), float(feather_uv[1])),
+                    mask_tex,
+                    tuple(uv),
+                ))
+
+        def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False, rot=0.0, font_id=0):
             if not txt:
                 return
             self._texts.append((
                 x, y0, y1, str(txt),
                 tuple(color or THEME["TEXT"]),
                 max(8, int(round(size))),
-                x1, align, bool(shadow),
+                x1, align, bool(shadow), float(rot), int(font_id),
             ))
 
         def button(self, x0, y0, x1, y1, label, kind=None, active=False,
@@ -492,7 +643,8 @@ if bpy is not None:
                 white_tex = get_white_1x1_texture() if feather_sh is not None else None
                 img_sh = gpu.shader.from_builtin("IMAGE")
                 col_sh = None
-                for tex, quad_pts, alpha, blend, fuv, mtex in self._images:
+                for tex, quad_pts, alpha, blend, fuv, mtex, uv in self._images:
+                    u0, v0, u1, v1 = uv
                     try:
                         bmode = blend.upper()
                         if bmode == "MULTIPLY":
@@ -513,7 +665,7 @@ if bpy is not None:
                                     "TRI_FAN",
                                     {
                                         "pos": quad_pts,
-                                        "texCoord": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                                        "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
                                     },
                                 )
                                 feather_sh.bind()
@@ -543,7 +695,7 @@ if bpy is not None:
                                 "TRI_FAN",
                                 {
                                     "pos": quad_pts,
-                                    "texCoord": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                                    "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
                                 },
                             )
                             sh.bind()
@@ -567,37 +719,68 @@ if bpy is not None:
                 self._aa_line_col.clear()
 
             gpu.state.blend_set("ALPHA")
-            for x, y0, y1, txt, col, size, x1, align, shadow in self._texts:
-                blf.size(0, size)
+            for t_rec in self._texts:
+                if len(t_rec) >= 11:
+                    x, y0, y1, txt, col, size, x1, align, shadow, rot, font_id = t_rec
+                else:
+                    x, y0, y1, txt, col, size, x1, align, shadow = t_rec
+                    rot, font_id = 0.0, 0
+                fid = int(font_id) if font_id else 0
+                blf.size(fid, size)
                 draw_txt = txt
                 if x1 is not None:
                     avail = (x1 - x) if align == "LEFT" else ((x1 - x) * 2.0 if align == "CENTER" else (x - x1))
                     if align == "CENTER":
                         avail = max(8.0, (x1 - x) * 2.0)
-                    draw_txt = ellipsize(0, txt, avail)
+                    draw_txt = ellipsize(fid, txt, avail)
                 if not draw_txt:
                     continue
-                tw, th = blf.dimensions(0, draw_txt)
-                if align == "CENTER":
-                    tx = x - tw * 0.5
-                elif align == "RIGHT":
-                    tx = x - tw
-                else:
-                    tx = x
-                ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
-                blf.position(0, round(tx), round(ty), 0)
-                blf.color(0, *col)
-                if shadow:
+                tw, th = blf.dimensions(fid, draw_txt)
+                if abs(rot) > 1e-4:
+                    mid_y = (y0 + y1) * 0.5
+                    if align == "CENTER":
+                        ox = -tw * 0.5
+                    elif align == "RIGHT":
+                        ox = -tw
+                    else:
+                        ox = 0.0
+                    oy = -th * 0.42
+                    ca, sa = math.cos(rot), math.sin(rot)
+                    px = x + ox * ca - oy * sa
+                    py = mid_y + ox * sa + oy * ca
+                    blf.position(fid, px, py, 0)
                     try:
-                        blf.enable(0, blf.SHADOW)
-                        blf.shadow(0, 3, 0.0, 0.0, 0.0, 0.65)
-                        blf.shadow_offset(0, 1, -1)
+                        blf.enable(fid, blf.ROTATION)
+                        blf.rotation(fid, rot)
                     except Exception:
                         pass
-                blf.draw(0, draw_txt)
+                else:
+                    if align == "CENTER":
+                        tx = x - tw * 0.5
+                    elif align == "RIGHT":
+                        tx = x - tw
+                    else:
+                        tx = x
+                    ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
+                    blf.position(fid, round(tx), round(ty), 0)
+                blf.color(fid, *col)
                 if shadow:
                     try:
-                        blf.disable(0, blf.SHADOW)
+                        blf.enable(fid, blf.SHADOW)
+                        blf.shadow(fid, 3, 0.0, 0.0, 0.0, 0.65)
+                        blf.shadow_offset(fid, 1, -1)
+                    except Exception:
+                        pass
+                blf.draw(fid, draw_txt)
+                if abs(rot) > 1e-4:
+                    try:
+                        blf.rotation(fid, 0.0)
+                        blf.disable(fid, blf.ROTATION)
+                    except Exception:
+                        pass
+                if shadow:
+                    try:
+                        blf.disable(fid, blf.SHADOW)
                     except Exception:
                         pass
             self._texts.clear()

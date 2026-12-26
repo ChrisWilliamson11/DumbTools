@@ -857,16 +857,16 @@ def _blend_rgb(base_rgb, top_rgb, blend_mode):
     return top_rgb
 
 
-def paint_mask_dab(mask_arr, cx, cy, radius_px, value=0.0, hardness=0.25, strength=0.85):
-    """Stamp a soft radial brush dab onto a 2D (H, W) float32 mask array in [0, 1]."""
-    mh, mw = mask_arr.shape[:2]
+def stamp_mask_falloff_dab(accum_arr, cx, cy, radius_px, hardness=0.25):
+    """Stamp max radial falloff [0..1] into a 2D stroke accumulator array."""
+    mh, mw = accum_arr.shape[:2]
     r = max(1.0, float(radius_px))
     x0 = max(0, int(math.floor(cx - r - 1.0)))
     x1 = min(mw, int(math.ceil(cx + r + 1.0)))
     y0 = max(0, int(math.floor(cy - r - 1.0)))
     y1 = min(mh, int(math.ceil(cy + r + 1.0)))
     if x1 <= x0 or y1 <= y0:
-        return mask_arr
+        return accum_arr
 
     xs = (np.arange(x0, x1, dtype=np.float32) + 0.5 - float(cx))[None, :]
     ys = (np.arange(y0, y1, dtype=np.float32) + 0.5 - float(cy))[:, None]
@@ -880,31 +880,52 @@ def paint_mask_dab(mask_arr, cx, cy, radius_px, value=0.0, hardness=0.25, streng
         falloff = t * t * (3.0 - 2.0 * t)
         falloff = np.where(dist >= 1.0, 0.0, falloff).astype(np.float32)
 
-    alpha = np.clip(falloff * _clamp01(strength), 0.0, 1.0)
-    region = mask_arr[y0:y1, x0:x1]
-    mask_arr[y0:y1, x0:x1] = np.clip(region * (1.0 - alpha) + float(value) * alpha, 0.0, 1.0)
-    return mask_arr
+    accum_arr[y0:y1, x0:x1] = np.maximum(accum_arr[y0:y1, x0:x1], falloff)
+    return accum_arr
 
 
-def paint_mask_stroke(mask_arr, p0, p1, radius_px, value=0.0, hardness=0.25, strength=0.85):
-    """Interpolate smooth brush dabs along segment p0 -> p1."""
+def stamp_mask_falloff_stroke(accum_arr, p0, p1, radius_px, hardness=0.25):
+    """Interpolate max radial falloff along segment p0 -> p1 without compounding."""
     x0, y0 = float(p0[0]), float(p0[1])
     x1, y1 = float(p1[0]), float(p1[1])
     dist = math.hypot(x1 - x0, y1 - y0)
-    step = max(1.0, float(radius_px) * 0.25)
+    if dist < 1e-4:
+        return stamp_mask_falloff_dab(accum_arr, x1, y1, radius_px, hardness=hardness)
+    step = max(1.0, float(radius_px) * 0.2)
     n_steps = max(1, int(math.ceil(dist / step)))
-    for i in range(n_steps + 1):
+    for i in range(1, n_steps + 1):
         t = i / n_steps
-        paint_mask_dab(
-            mask_arr,
+        stamp_mask_falloff_dab(
+            accum_arr,
             x0 + (x1 - x0) * t,
             y0 + (y1 - y0) * t,
             radius_px,
-            value=value,
             hardness=hardness,
-            strength=strength,
         )
-    return mask_arr
+    return accum_arr
+
+
+def apply_stroke_mask(base_mask, accum_arr, out_mask, value=0.0, strength=0.85):
+    """Blend base_mask toward value using accumulated stroke falloff * strength."""
+    eff = np.clip(accum_arr * _clamp01(strength), 0.0, 1.0)
+    out_mask[:] = np.clip(base_mask * (1.0 - eff) + float(value) * eff, 0.0, 1.0)
+    return out_mask
+
+
+def paint_mask_dab(mask_arr, cx, cy, radius_px, value=0.0, hardness=0.25, strength=0.85):
+    """Stamp a single soft radial brush dab onto a 2D (H, W) float32 mask array in [0, 1]."""
+    accum = np.zeros_like(mask_arr)
+    stamp_mask_falloff_dab(accum, cx, cy, radius_px, hardness=hardness)
+    return apply_stroke_mask(mask_arr, accum, mask_arr, value=value, strength=strength)
+
+
+def paint_mask_stroke(mask_arr, p0, p1, radius_px, value=0.0, hardness=0.25, strength=0.85):
+    """Paint a smooth non-compounding stroke along segment p0 -> p1."""
+    base = mask_arr.copy()
+    accum = np.zeros_like(mask_arr)
+    stamp_mask_falloff_dab(accum, p0[0], p0[1], radius_px, hardness=hardness)
+    stamp_mask_falloff_stroke(accum, p0, p1, radius_px, hardness=hardness)
+    return apply_stroke_mask(base, accum, mask_arr, value=value, strength=strength)
 
 
 def composite_patch_rgba(
@@ -1240,6 +1261,8 @@ if bpy is not None:
                 for area in win.screen.areas:
                     if area.type == "NODE_EDITOR" and getattr(area.spaces.active, "tree_type", "") == TREE_ID:
                         area.tag_redraw()
+                        for reg in area.regions:
+                            reg.tag_redraw()
         except Exception:
             pass
 
@@ -1972,10 +1995,12 @@ if bpy is not None:
                 print(f"ImageRefiner Direct ComfyUI error: {ev.get('error')}")
                 changed = True
 
-        if changed and scene is not None:
-            _save_state_to_scene(scene)
-            if STATE.auto_sync_comp:
-                sync_compositor_graph(scene, STATE)
+        if changed:
+            sc = scene or (bpy.data.scenes[0] if bpy.data.scenes else None)
+            if sc is not None:
+                _save_state_to_scene(sc)
+                if STATE.auto_sync_comp:
+                    sync_compositor_graph(sc, STATE)
             _tag_redraw_all()
 
         for j in STATE.pending_jobs:
@@ -2699,12 +2724,16 @@ if bpy is not None:
             rad_mask_px = max(1.0, STATE.brush_radius * (mw / layer_w_canvas_px))
             cur_pt = self._screen_to_mask_px(mx, my, lyr)
             val = 0.0 if STATE.brush_erase else 1.0
-            if is_start:
-                paint_mask_dab(m2d, cur_pt[0], cur_pt[1], rad_mask_px, value=val,
-                               hardness=STATE.brush_hardness, strength=STATE.brush_strength)
+            if is_start or getattr(self, "_stroke_base_mask", None) is None or getattr(self, "_stroke_accum", None) is None:
+                self._stroke_base_mask = m2d.copy()
+                self._stroke_accum = np.zeros_like(m2d)
+                stamp_mask_falloff_dab(self._stroke_accum, cur_pt[0], cur_pt[1], rad_mask_px,
+                                       hardness=STATE.brush_hardness)
             else:
-                paint_mask_stroke(m2d, self._last_mask_pt, cur_pt, rad_mask_px, value=val,
-                                  hardness=STATE.brush_hardness, strength=STATE.brush_strength)
+                stamp_mask_falloff_stroke(self._stroke_accum, self._last_mask_pt, cur_pt, rad_mask_px,
+                                          hardness=STATE.brush_hardness)
+            apply_stroke_mask(self._stroke_base_mask, self._stroke_accum, m2d,
+                              value=val, strength=STATE.brush_strength)
             self._last_mask_pt = cur_pt
             _refresh_mask_texture(lyr)
 
@@ -2768,6 +2797,8 @@ if bpy is not None:
 
             if event.type in ("LEFTMOUSE", "MIDDLEMOUSE") and event.value == "RELEASE":
                 if self._drag_mode == "MASK_PAINT":
+                    self._stroke_base_mask = None
+                    self._stroke_accum = None
                     act = STATE.get_active_layer()
                     if act is not None and act.get("kind") != "BASE":
                         _sync_mask_to_bpy_image(act)
@@ -3191,6 +3222,8 @@ if bpy is not None:
         prompt: StringProperty(name="Edit Instruction", default="")
         ref_image_path: StringProperty(name="Reference Image (<Picture 2>)", subtype="FILE_PATH", default="")
         megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=1.0, max=24.0)
+        steps: IntProperty(name="Steps", default=4, min=1, max=50)
+        cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
         enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
         feather: FloatProperty(name="Edge Feather (px)", default=24.0, min=0.0, max=200.0)
         output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="")
@@ -3268,7 +3301,16 @@ if bpy is not None:
 
             row = layout.row(align=True)
             row.prop(self, "megapixels")
-            row.prop(self, "enable_pe")
+            preset_obj = _PRESET_OBJECTS.get(self.preset)
+            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
+            if "enable_pe" in extra_keys:
+                row.prop(self, "enable_pe")
+            if "steps" in extra_keys or "cfg" in extra_keys:
+                row2 = layout.row(align=True)
+                if "steps" in extra_keys:
+                    row2.prop(self, "steps")
+                if "cfg" in extra_keys:
+                    row2.prop(self, "cfg")
             layout.prop(self, "feather")
 
             box = layout.box()
@@ -3375,6 +3417,8 @@ if bpy is not None:
                         extra_param_values={
                             "megapixels": float(self.megapixels),
                             "enable_pe": bool(self.enable_pe),
+                            "steps": int(self.steps),
+                            "cfg": float(self.cfg),
                         },
                     )
 
@@ -3459,6 +3503,8 @@ if bpy is not None:
                         extra_param_values={
                             "megapixels": float(self.megapixels),
                             "enable_pe": bool(self.enable_pe),
+                            "steps": int(self.steps),
+                            "cfg": float(self.cfg),
                         },
                     )
 

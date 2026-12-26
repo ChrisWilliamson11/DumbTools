@@ -23,6 +23,21 @@ from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
 
+def _resolve_ext_root():
+    getter = globals().get("get_ext_root")
+    if callable(getter):
+        return getter()
+    if "__file__" in globals():
+        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.getcwd()
+
+
+_LIB_DIR = os.path.join(_resolve_ext_root(), "Scripts", "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import dumb_ui
+
+
 # ---------------------------------------------------------------------------
 # Constants & Extensions
 # ---------------------------------------------------------------------------
@@ -1058,547 +1073,21 @@ _FFPROBE_BIN = shutil.which("ffprobe")
 # Theme & Immediate-Mode UI Engine
 # ---------------------------------------------------------------------------
 
-THEME = {
-    "BG": [0.16, 0.16, 0.16, 1.0],
-    "BG_DARK": [0.11, 0.11, 0.11, 1.0],
-    "BG_ROW": [0.20, 0.20, 0.20, 1.0],
-    "FIELD": [0.13, 0.13, 0.13, 1.0],
-    "LINE": [0.28, 0.28, 0.28, 1.0],
-    "SEL": [0.22, 0.36, 0.56, 1.0],
-    "HOVER": [0.26, 0.26, 0.28, 1.0],
-    "TEXT": [0.85, 0.85, 0.85, 1.0],
-    "TEXT_HI": [1.0, 1.0, 1.0, 1.0],
-    "TEXT_DIM": [0.55, 0.55, 0.55, 1.0],
-    "ACCENT": [0.28, 0.48, 0.78, 1.0],
-    "STAR_ON": [0.98, 0.76, 0.18, 1.0],
-    "STAR_OFF": [0.36, 0.36, 0.38, 0.85],
-    "SEL_YELLOW": [1.0, 0.84, 0.20, 1.0],
-    "SEL_YELLOW_HI": [1.0, 0.93, 0.52, 1.0],
-    "DANGER": [0.72, 0.24, 0.24, 1.0],
-    "VIDEO_BADGE": [0.16, 0.45, 0.72, 0.92],
-    "SEQ_BADGE": [0.46, 0.28, 0.72, 0.92],
-    "BTN": [0.25, 0.25, 0.26, 1.0],
-    "BTN_OUT": [0.34, 0.34, 0.36, 1.0],
-}
+THEME = dumb_ui.THEME
+THEME.setdefault("STAR_ON", [0.98, 0.76, 0.18, 1.0])
+THEME.setdefault("STAR_OFF", [0.36, 0.36, 0.38, 0.85])
+THEME.setdefault("SEL_YELLOW", [1.0, 0.84, 0.20, 1.0])
+THEME.setdefault("SEL_YELLOW_HI", [1.0, 0.93, 0.52, 1.0])
+THEME.setdefault("VIDEO_BADGE", [0.16, 0.45, 0.72, 0.92])
+THEME.setdefault("SEQ_BADGE", [0.46, 0.28, 0.72, 0.92])
 
-
-def _to_rgba(col, alpha=1.0):
-    try:
-        r, g, b = float(col[0]), float(col[1]), float(col[2])
-        a = float(col[3]) if len(col) > 3 else alpha
-        return [r, g, b, a]
-    except Exception:
-        return [0.2, 0.2, 0.2, alpha]
-
-
-def _clamp01(v):
-    return max(0.0, min(1.0, v))
-
-
-def _shift_col(col, delta):
-    return [
-        _clamp01(col[0] + delta),
-        _clamp01(col[1] + delta),
-        _clamp01(col[2] + delta),
-        col[3],
-    ]
-
-
-def sync_theme():
-    try:
-        theme = bpy.context.preferences.themes[0]
-        ui_t = theme.user_interface
-        ne_t = theme.node_editor
-
-        bg = _to_rgba(ne_t.space.back, 1.0)
-        text = _to_rgba(ne_t.space.text, 1.0)
-        text_hi = _to_rgba(ne_t.space.text_hi, 1.0)
-        accent = _to_rgba(ui_t.wcol_regular.item, 1.0)
-        btn = _to_rgba(ui_t.wcol_regular.inner, 1.0)
-        btn_out = _to_rgba(ui_t.wcol_regular.outline, 1.0)
-        field = _to_rgba(ui_t.wcol_text.inner, 1.0)
-
-        THEME["BG"][:] = bg
-        THEME["BG_DARK"][:] = _shift_col(bg, -0.05)
-        THEME["BG_ROW"][:] = _shift_col(bg, 0.04)
-        THEME["FIELD"][:] = field
-        THEME["LINE"][:] = _shift_col(bg, 0.12)
-        THEME["HOVER"][:] = _shift_col(bg, 0.09)
-        THEME["TEXT"][:] = text
-        THEME["TEXT_HI"][:] = text_hi
-        THEME["TEXT_DIM"][:] = [
-            text[0] * 0.65 + bg[0] * 0.35,
-            text[1] * 0.65 + bg[1] * 0.35,
-            text[2] * 0.65 + bg[2] * 0.35,
-            1.0,
-        ]
-        THEME["ACCENT"][:] = accent
-        THEME["SEL"][:] = [accent[0], accent[1], accent[2], 0.32]
-        THEME["BTN"][:] = btn
-        THEME["BTN_OUT"][:] = btn_out
-    except Exception:
-        pass
-
-
-HITS = {}  # region_ptr -> list of (x0, y0, x1, y1, kind, data)
-
-
-def find_hit(region, x, y):
-    if region is None:
-        return None
-    pts = HITS.get(region.as_pointer(), ())
-    for x0, y0, x1, y1, kind, data in reversed(pts):
-        if x0 <= x <= x1 and y0 <= y <= y1:
-            return kind, data, (x0, y0, x1, y1)
-    return None
-
-
-def _ellipsize(font_id, txt, max_w):
-    if max_w <= 6:
-        return ""
-    w, _ = blf.dimensions(font_id, txt)
-    if w <= max_w:
-        return txt
-    ell = "..."
-    ew, _ = blf.dimensions(font_id, ell)
-    if ew >= max_w:
-        return ""
-    lo, hi = 0, len(txt)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        tw, _ = blf.dimensions(font_id, txt[:mid] + ell)
-        if tw <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return txt[:lo] + ell
-
-
-class UI:
-    """Lightweight immediate-mode GPU + BLF renderer."""
-
-    def __init__(self, region):
-        sync_theme()
-        self.region = region
-        self.w = float(region.width)
-        self.h = float(region.height)
-        try:
-            self.u = float(bpy.context.preferences.system.ui_scale)
-        except Exception:
-            self.u = 1.0
-        self._tri_pos = []
-        self._tri_col = []
-        self._aa_line_pos = []
-        self._aa_line_col = []
-        self._texts = []
-        self._images = []
-        HITS[region.as_pointer()] = []
-
-    def hit(self, x0, y0, x1, y1, kind, /, **data):
-        HITS[self.region.as_pointer()].append((x0, y0, x1, y1, kind, data))
-
-    def rect(self, x0, y0, x1, y1, color):
-        if x1 <= x0 or y1 <= y0:
-            return
-        c = tuple(color)
-        self._tri_pos.extend((
-            (x0, y0), (x1, y0), (x1, y1),
-            (x0, y0), (x1, y1), (x0, y1),
-        ))
-        self._tri_col.extend((c, c, c, c, c, c))
-
-    def tri(self, a, b, c_pt, color):
-        c = tuple(color)
-        self._tri_pos.extend((a, b, c_pt))
-        self._tri_col.extend((c, c, c))
-
-    def poly(self, pts, color):
-        if len(pts) < 3:
-            return
-        c = tuple(color)
-        p0 = pts[0]
-        for i in range(1, len(pts) - 1):
-            self._tri_pos.extend((p0, pts[i], pts[i + 1]))
-            self._tri_col.extend((c, c, c))
-
-    def line(self, pts, color, closed=False, width=1.1):
-        if len(pts) < 2:
-            return
-        c = tuple(color)
-        c_zero = (c[0], c[1], c[2], 0.0)
-        hw = max(0.42, float(width) * 0.5)
-        aa = 0.85
-        segs = [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
-        if closed:
-            segs.append((pts[-1], pts[0]))
-        for (x0, y0), (x1, y1) in segs:
-            dx, dy = x1 - x0, y1 - y0
-            ln = math.hypot(dx, dy)
-            if ln < 1e-4:
-                continue
-            ux, uy = -dy / ln, dx / ln
-            nx, ny = ux * hw, uy * hw
-            fx, fy = ux * (hw + aa), uy * (hw + aa)
-            a = (x0 + nx, y0 + ny)
-            b = (x0 - nx, y0 - ny)
-            d = (x1 - nx, y1 - ny)
-            e = (x1 + nx, y1 + ny)
-            af = (x0 + fx, y0 + fy)
-            bf = (x0 - fx, y0 - fy)
-            df = (x1 - fx, y1 - fy)
-            ef = (x1 + fx, y1 + fy)
-            self._aa_line_pos.extend((
-                a, b, d, a, d, e,
-                af, a, e, af, e, ef,
-                b, bf, df, b, df, d,
-            ))
-            self._aa_line_col.extend((
-                c, c, c, c, c, c,
-                c_zero, c, c, c_zero, c, c_zero,
-                c, c_zero, c_zero, c, c_zero, c,
-            ))
-
-    def box(self, x0, y0, x1, y1, color):
-        self.line(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), color, closed=True)
-
-    def rrect(self, x0, y0, x1, y1, color, r=4.0, outline=None, top_only=False):
-        if x1 <= x0 or y1 <= y0:
-            return
-        r = min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5)
-        if r <= 0.5:
-            self.rect(x0, y0, x1, y1, color)
-            if outline:
-                self.box(x0, y0, x1, y1, outline)
-            return
-        pts = []
-        segs = 7
-        # bottom-left
-        if top_only:
-            pts.append((x0, y0))
-            pts.append((x1, y0))
-        else:
-            for i in range(segs + 1):
-                ang = math.pi + (math.pi * 0.5) * (i / segs)
-                pts.append((x0 + r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
-            for i in range(segs + 1):
-                ang = 1.5 * math.pi + (math.pi * 0.5) * (i / segs)
-                pts.append((x1 - r + math.cos(ang) * r, y0 + r + math.sin(ang) * r))
-        # top-right
-        for i in range(segs + 1):
-            ang = (math.pi * 0.5) * (i / segs)
-            pts.append((x1 - r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
-        # top-left
-        for i in range(segs + 1):
-            ang = math.pi * 0.5 + (math.pi * 0.5) * (i / segs)
-            pts.append((x0 + r + math.cos(ang) * r, y1 - r + math.sin(ang) * r))
-
-        self.poly(pts, color)
-        if outline:
-            self.line(pts, outline, closed=True)
-
-    def circle(self, cx, cy, r, color, segs=16):
-        pts = []
-        for i in range(segs):
-            ang = (2.0 * math.pi * i) / segs
-            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
-        self.poly(pts, color)
-
-    def circle_aa(self, cx, cy, r, color, segs=16, aa=1.15):
-        """Draw a filled circle with a soft anti-aliased outer edge."""
-        r_in = max(0.5, r)
-        r_out = r_in + max(0.5, aa)
-        c = tuple(color)
-        c_zero = (c[0], c[1], c[2], 0.0)
-        center = (cx, cy)
-        in_pts = []
-        out_pts = []
-        for i in range(segs):
-            ang = (2.0 * math.pi * i) / segs
-            ca, sa = math.cos(ang), math.sin(ang)
-            in_pts.append((cx + ca * r_in, cy + sa * r_in))
-            out_pts.append((cx + ca * r_out, cy + sa * r_out))
-        for i in range(segs):
-            j = (i + 1) % segs
-            p0, p1 = in_pts[i], in_pts[j]
-            q0, q1 = out_pts[i], out_pts[j]
-            self._tri_pos.extend((center, p0, p1, p0, q0, q1, p0, q1, p1))
-            self._tri_col.extend((c, c, c, c, c_zero, c_zero, c, c_zero, c))
-
-    def ribbon(self, pts, width, color):
-        """Draw an anti-aliased thick polyline using triangle quads + round joints."""
-        if not pts:
-            return
-        hw = max(0.65, width * 0.5)
-        if len(pts) == 1:
-            self.circle_aa(pts[0][0], pts[0][1], hw, color, segs=14)
-            return
-        c = tuple(color)
-        c_zero = (c[0], c[1], c[2], 0.0)
-        aa = 1.15
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i]
-            x1, y1 = pts[i + 1]
-            dx, dy = x1 - x0, y1 - y0
-            ln = math.hypot(dx, dy)
-            if ln < 1e-4:
-                continue
-            ux, uy = -dy / ln, dx / ln
-            nx, ny = ux * hw, uy * hw
-            fx, fy = ux * (hw + aa), uy * (hw + aa)
-            a = (x0 + nx, y0 + ny)
-            b = (x0 - nx, y0 - ny)
-            d = (x1 - nx, y1 - ny)
-            e = (x1 + nx, y1 + ny)
-            af = (x0 + fx, y0 + fy)
-            bf = (x0 - fx, y0 - fy)
-            df = (x1 - fx, y1 - fy)
-            ef = (x1 + fx, y1 + fy)
-            self._tri_pos.extend((
-                a, b, d, a, d, e,
-                af, a, e, af, e, ef,
-                b, bf, df, b, df, d,
-            ))
-            self._tri_col.extend((
-                c, c, c, c, c, c,
-                c_zero, c, c, c_zero, c, c_zero,
-                c, c_zero, c_zero, c, c_zero, c,
-            ))
-        for p in pts:
-            self.circle_aa(p[0], p[1], hw, color, segs=12)
-
-    def arrow(self, p0, p1, width, color):
-        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-        ln = math.hypot(dx, dy)
-        if ln < 1e-4:
-            self.circle_aa(p0[0], p0[1], max(0.65, width * 0.5), color, segs=12)
-            return
-        ux, uy = dx / ln, dy / ln
-        px, py = -uy, ux
-        head_len = max(10.0, width * 3.8)
-        head_w = max(5.5, width * 2.1)
-        shaft_len = max(0.0, ln - head_len * 0.85)
-        if shaft_len > 0.5:
-            shaft_end = (p0[0] + ux * shaft_len, p0[1] + uy * shaft_len)
-            self.ribbon((p0, shaft_end), width, color)
-        tip = p1
-        base_x, base_y = p1[0] - ux * head_len, p1[1] - uy * head_len
-        left = (base_x + px * head_w, base_y + py * head_w)
-        right = (base_x - px * head_w, base_y - py * head_w)
-        self.tri(tip, left, right, color)
-        # Anti-aliased outer edge fringe along arrowhead edges
-        c = tuple(color)
-        c_zero = (c[0], c[1], c[2], 0.0)
-        aa = 1.05
-        cx_h = (tip[0] + left[0] + right[0]) / 3.0
-        cy_h = (tip[1] + left[1] + right[1]) / 3.0
-        for e0, e1 in ((tip, left), (left, right), (right, tip)):
-            ex, ey = e1[0] - e0[0], e1[1] - e0[1]
-            eln = math.hypot(ex, ey)
-            if eln < 1e-4:
-                continue
-            ox, oy = -ey / eln, ex / eln
-            if ox * (cx_h - e0[0]) + oy * (cy_h - e0[1]) > 0.0:
-                ox, oy = -ox, -oy
-            f0 = (e0[0] + ox * aa, e0[1] + oy * aa)
-            f1 = (e1[0] + ox * aa, e1[1] + oy * aa)
-            self._tri_pos.extend((e0, f0, f1, e0, f1, e1))
-            self._tri_col.extend((c, c_zero, c_zero, c, c_zero, c))
-
-    def thick_box(self, x0, y0, x1, y1, width, color):
-        xa, xb = min(x0, x1), max(x0, x1)
-        ya, yb = min(y0, y1), max(y0, y1)
-        t = max(1.0, width)
-        self.ribbon(((xa, ya), (xb, ya), (xb, yb), (xa, yb), (xa, ya)), t, color)
-
-    def star(self, cx, cy, r_outer, color, outline=None):
-        """Draw a 5-point star centered at (cx, cy)."""
-        r_inner = r_outer * 0.42
-        pts = []
-        for i in range(10):
-            ang = math.pi * 0.5 + i * (math.pi / 5.0)
-            r = r_outer if i % 2 == 0 else r_inner
-            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
-        # Fan from center so concave star fills cleanly
-        c = tuple(color)
-        center = (cx, cy)
-        for i in range(10):
-            self._tri_pos.extend((center, pts[i], pts[(i + 1) % 10]))
-            self._tri_col.extend((c, c, c))
-        if outline:
-            self.line(pts, outline, closed=True)
-
-    def image(self, tex, x0, y0, x1, y1, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0, blend="NORMAL"):
-        if tex is not None and x1 > x0 and y1 > y0:
-            self._images.append((tex, ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), uv, float(alpha), str(blend)))
-
-    def image_quad(self, tex, p0, p1, p2, p3, uv=(0.0, 0.0, 1.0, 1.0), alpha=1.0, blend="NORMAL"):
-        if tex is not None:
-            self._images.append((tex, (p0, p1, p2, p3), uv, float(alpha), str(blend)))
-
-    def text(self, x, y0, y1, txt, color=None, size=12, x1=None, align="LEFT", shadow=False, rot=0.0, font_id=0):
-        if not txt:
-            return
-        self._texts.append((
-            x, y0, y1, str(txt),
-            tuple(color or THEME["TEXT"]),
-            max(8, int(round(size))),
-            x1, align, bool(shadow), float(rot), int(font_id),
-        ))
-
-    def button(self, x0, y0, x1, y1, label, kind=None, active=False,
-               hover=False, color=None, text_color=None, size=11, **hit_data):
-        bg = color
-        if bg is None:
-            if active:
-                bg = THEME["ACCENT"]
-            elif hover:
-                bg = THEME["HOVER"]
-            else:
-                bg = THEME["BTN"]
-        out = THEME["TEXT_HI"] if active else (THEME["ACCENT"] if hover else THEME["BTN_OUT"])
-        self.rrect(x0, y0, x1, y1, bg, r=4.0 * self.u, outline=out)
-        tc = text_color or (THEME["TEXT_HI"] if (active or hover) else THEME["TEXT"])
-        self.text((x0 + x1) * 0.5, y0, y1, label, tc, size=size * self.u,
-                  x1=x1 - 4 * self.u, align="CENTER")
-        if kind:
-            self.hit(x0, y0, x1, y1, kind, **hit_data)
-
-    def flush(self):
-        gpu.state.blend_set("ALPHA")
-
-        if self._tri_pos:
-            shader = gpu.shader.from_builtin("SMOOTH_COLOR")
-            batch = batch_for_shader(
-                shader, "TRIS", {"pos": self._tri_pos, "color": self._tri_col}
-            )
-            shader.bind()
-            batch.draw(shader)
-            self._tri_pos.clear()
-            self._tri_col.clear()
-
-        if self._images:
-            img_shader = gpu.shader.from_builtin("IMAGE")
-            col_shader = None
-            for img_rec in self._images:
-                if len(img_rec) >= 5:
-                    tex, quad_pts, uv, alpha, blend = img_rec
-                elif len(img_rec) >= 4:
-                    tex, quad_pts, uv, alpha = img_rec
-                    blend = "NORMAL"
-                else:
-                    tex, quad_pts, uv = img_rec
-                    alpha, blend = 1.0, "NORMAL"
-                u0, v0, u1, v1 = uv
-                try:
-                    bmode = str(blend or "NORMAL").upper()
-                    if bmode == "MULTIPLY":
-                        gpu.state.blend_set("MULTIPLY")
-                    elif bmode in ("ADD", "SCREEN"):
-                        gpu.state.blend_set("ADDITIVE")
-                    else:
-                        gpu.state.blend_set("ALPHA")
-                    use_col = (alpha < 0.999)
-                    if use_col:
-                        if col_shader is None:
-                            col_shader = gpu.shader.from_builtin("IMAGE_COLOR")
-                        sh = col_shader
-                    else:
-                        sh = img_shader
-                    batch = batch_for_shader(
-                        sh, "TRI_FAN",
-                        {
-                            "pos": quad_pts,
-                            "texCoord": ((u0, v0), (u1, v0), (u1, v1), (u0, v1)),
-                        },
-                    )
-                    sh.bind()
-                    sh.uniform_sampler("image", tex)
-                    if use_col:
-                        sh.uniform_float("color", (1.0, 1.0, 1.0, max(0.0, min(1.0, float(alpha)))))
-                    batch.draw(sh)
-                except Exception:
-                    pass
-            gpu.state.blend_set("ALPHA")
-            self._images.clear()
-
-        if self._aa_line_pos:
-            shader = gpu.shader.from_builtin("SMOOTH_COLOR")
-            batch = batch_for_shader(
-                shader, "TRIS", {"pos": self._aa_line_pos, "color": self._aa_line_col}
-            )
-            shader.bind()
-            batch.draw(shader)
-            self._aa_line_pos.clear()
-            self._aa_line_col.clear()
-
-        gpu.state.blend_set("ALPHA")
-        for t_rec in self._texts:
-            if len(t_rec) >= 11:
-                x, y0, y1, txt, col, size, x1, align, shadow, rot, font_id = t_rec
-            else:
-                x, y0, y1, txt, col, size, x1, align, shadow = t_rec
-                rot, font_id = 0.0, 0
-            fid = int(font_id) if font_id else 0
-            blf.size(fid, size)
-            draw_txt = txt
-            if x1 is not None:
-                avail = (x1 - x) if align == "LEFT" else ((x1 - x) * 2.0 if align == "CENTER" else (x - x1))
-                if align == "CENTER" and x1 is not None:
-                    avail = max(8.0, (x1 - x) * 2.0)
-                draw_txt = _ellipsize(fid, txt, avail)
-            if not draw_txt:
-                continue
-            tw, th = blf.dimensions(fid, draw_txt)
-            if abs(rot) > 1e-4:
-                mid_y = (y0 + y1) * 0.5
-                if align == "CENTER":
-                    ox = -tw * 0.5
-                elif align == "RIGHT":
-                    ox = -tw
-                else:
-                    ox = 0.0
-                oy = -th * 0.42
-                ca, sa = math.cos(rot), math.sin(rot)
-                px = x + ox * ca - oy * sa
-                py = mid_y + ox * sa + oy * ca
-                blf.position(fid, px, py, 0)
-                try:
-                    blf.enable(fid, blf.ROTATION)
-                    blf.rotation(fid, rot)
-                except Exception:
-                    pass
-            else:
-                if align == "CENTER":
-                    tx = x - tw * 0.5
-                elif align == "RIGHT":
-                    tx = x - tw
-                else:
-                    tx = x
-                ty = y0 + (y1 - y0 - th) * 0.5 + 1.0
-                blf.position(fid, round(tx), round(ty), 0)
-            blf.color(fid, *col)
-            if shadow:
-                try:
-                    blf.enable(fid, blf.SHADOW)
-                    blf.shadow(fid, 3, 0.0, 0.0, 0.0, 0.65)
-                    blf.shadow_offset(fid, 1, -1)
-                except Exception:
-                    pass
-            blf.draw(fid, draw_txt)
-            if abs(rot) > 1e-4:
-                try:
-                    blf.rotation(fid, 0.0)
-                    blf.disable(fid, blf.ROTATION)
-                except Exception:
-                    pass
-            if shadow:
-                try:
-                    blf.disable(fid, blf.SHADOW)
-                except Exception:
-                    pass
-        self._texts.clear()
-
-        gpu.state.blend_set("NONE")
+_clamp01 = dumb_ui.clamp01
+_shift_col = dumb_ui._shift_col
+sync_theme = dumb_ui.sync_theme
+HITS = dumb_ui.HITS
+find_hit = dumb_ui.find_hit
+_ellipsize = dumb_ui.ellipsize
+UI = dumb_ui.UI
 
 
 # ---------------------------------------------------------------------------
@@ -1613,9 +1102,8 @@ def _make_gpu_texture_from_rgba(rgba_data, w, h):
             arr = _np.frombuffer(rgba_data, dtype=_np.uint8).astype(_np.float32) * (1.0 / 255.0)
         else:
             arr = rgba_data.astype(_np.float32).ravel() * (1.0 / 255.0)
-        arr = _np.ascontiguousarray(arr, dtype=_np.float32)
-    else:
-        arr = [b * (1.0 / 255.0) for b in rgba_data]
+        return dumb_ui.create_rgba8_texture(arr.reshape((h, w, 4)))
+    arr = [b * (1.0 / 255.0) for b in rgba_data]
     buf = gpu.types.Buffer("FLOAT", w * h * 4, arr)
     return gpu.types.GPUTexture((w, h), format="RGBA8", data=buf)
 
@@ -3581,64 +3069,20 @@ def _sequence_frame_path(item, norm_t):
 
 
 def is_ours(ctx):
-    if ctx is None:
-        return False
-    sp = getattr(ctx, "space_data", None)
-    return sp is not None and sp.type == "NODE_EDITOR" and getattr(sp, "tree_type", "") == TREE_ID
+    return ctx is not None and dumb_ui.is_editor_tree(ctx, TREE_ID)
 
 
 def _tag_redraw_all():
-    try:
-        for win in bpy.context.window_manager.windows:
-            for area in win.screen.areas:
-                if area.type == "NODE_EDITOR":
-                    for sp in area.spaces:
-                        if sp.type == "NODE_EDITOR" and sp.tree_type == TREE_ID:
-                            area.tag_redraw()
-                            break
-    except Exception:
-        pass
-
-
-_HIDE_REGIONS_PENDING = False
+    dumb_ui.tag_redraw_tree(TREE_ID)
 
 
 def _hide_regions_tick():
-    global _HIDE_REGIONS_PENDING
-    _HIDE_REGIONS_PENDING = False
-    try:
-        wm = bpy.context.window_manager
-        for win in wm.windows:
-            for area in win.screen.areas:
-                if area.type == "NODE_EDITOR":
-                    sp = area.spaces.active
-                    if getattr(sp, "tree_type", None) == TREE_ID:
-                        changed = False
-                        if getattr(sp, "show_region_ui", False):
-                            sp.show_region_ui = False
-                            changed = True
-                        if getattr(sp, "show_region_toolbar", False):
-                            sp.show_region_toolbar = False
-                            changed = True
-                        if getattr(sp, "show_region_header", False):
-                            sp.show_region_header = False
-                            changed = True
-                        if changed:
-                            area.tag_redraw()
-    except Exception:
-        pass
-    return None
+    dumb_ui._HIDE_TARGETS[TREE_ID] = (True, True, False)
+    return dumb_ui._hide_regions_tick()
 
 
 def _schedule_hide_regions():
-    global _HIDE_REGIONS_PENDING
-    if _HIDE_REGIONS_PENDING:
-        return
-    _HIDE_REGIONS_PENDING = True
-    try:
-        bpy.app.timers.register(_hide_regions_tick, first_interval=0.0)
-    except Exception:
-        _HIDE_REGIONS_PENDING = False
+    dumb_ui.schedule_hide_regions(TREE_ID, hide_ui=True, hide_toolbar=True, hide_header=False)
 
 
 def _ensure_loader_timer():
@@ -3835,42 +3279,50 @@ def _on_redraw(self, context):
     _tag_redraw_all()
 
 
-def _draw_header(self, context):
-    if not is_ours(context):
-        return
+_ORIG_NODE_HT_DRAW = None
+
+
+def _draw_mb_header(self, context):
     wm = context.window_manager
     layout = self.layout
+    layout.template_header()
+
+    row = layout.row(align=True)
+    row.menu("DUMB_MB_MT_menu_media", text="Media")
+    row.menu("DUMB_MB_MT_menu_export", text="Export")
+    row.menu("DUMB_MB_MT_menu_view", text="View")
+
     layout.separator_spacer()
 
     row = layout.row(align=True)
+    row.ui_units_x = 12.0
     row.prop(wm, "dumb_mb_folder", text="")
     cur_dir = STATE.folder or bpy.path.abspath(wm.dumb_mb_folder or "").strip()
     is_st = STATE.is_folder_starred(cur_dir)
     row.operator("dumb_mb.toggle_star_folder", text="", icon="SOLO_ON" if is_st else "SOLO_OFF")
     row.operator("dumb_mb.refresh", text="", icon="FILE_REFRESH")
 
-    layout.separator(factor=0.4)
-    row = layout.row(align=True)
-    row.menu("DUMB_MB_MT_starred_folders", text="Starred", icon="SOLO_ON")
-    row.menu("DUMB_MB_MT_recent_folders", text="Recent", icon="RECOVER_LAST")
 
-    layout.separator(factor=0.6)
-    row = layout.row(align=True)
-    row.prop(wm, "dumb_mb_media_type", expand=True)
+def _wrapped_node_header_draw(self, context):
+    if is_ours(context):
+        _draw_mb_header(self, context)
+        return
+    if _ORIG_NODE_HT_DRAW is not None:
+        _ORIG_NODE_HT_DRAW(self, context)
 
-    layout.separator(factor=0.6)
-    row = layout.row(align=True)
-    row.prop(wm, "dumb_mb_collapse_seq", text="Seq", toggle=True)
 
-    layout.separator(factor=0.6)
-    row = layout.row(align=True)
-    row.ui_units_x = 9.0
-    row.prop(wm, "dumb_mb_search", text="", icon="VIEWZOOM")
-
-    layout.separator(factor=0.6)
-    row = layout.row(align=True)
-    row.ui_units_x = 6.0
-    row.prop(wm, "dumb_mb_thumb_size", text="Size", slider=True)
+def _restore_header_visible():
+    try:
+        wm = bpy.context.window_manager
+        for win in wm.windows:
+            for area in win.screen.areas:
+                if area.type == "NODE_EDITOR":
+                    sp = getattr(area.spaces, "active", None)
+                    if getattr(sp, "tree_type", None) == TREE_ID and not getattr(sp, "show_region_header", True):
+                        sp.show_region_header = True
+                        area.tag_redraw()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -4922,7 +4374,6 @@ def _draw_callback():
     if (
         getattr(sp, "show_region_ui", False)
         or getattr(sp, "show_region_toolbar", False)
-        or getattr(sp, "show_region_header", False)
     ):
         _schedule_hide_regions()
 
@@ -4972,27 +4423,7 @@ def _draw_callback():
     ui.line(((0, ty0), (W, ty0)), THEME["LINE"])
     ui.hit(0, ty0, W, ty1, "block")
 
-    tx = 8.0 * u
-    ed_w = 34.0 * u
-    ed_y0, ed_y1 = ty0 + 5.0 * u, ty1 - 5.0 * u
-    ui.button(
-        tx, ed_y0, tx + ed_w, ed_y1,
-        "", kind="mb_editor_type",
-        hover=(STATE.hover_kind == "mb_editor_type"), size=10,
-    )
-    # Draw crisp 2x2 grid icon + dropdown caret matching Blender's editor switcher
-    gx0 = tx + 6.0 * u
-    gcy = (ed_y0 + ed_y1) * 0.5
-    sq = 4.2 * u
-    gap = 1.8 * u
-    ic_col = THEME["TEXT_HI"] if STATE.hover_kind == "mb_editor_type" else THEME["TEXT"]
-    ui.rect(gx0, gcy + gap * 0.5, gx0 + sq, gcy + gap * 0.5 + sq, ic_col)
-    ui.rect(gx0 + sq + gap, gcy + gap * 0.5, gx0 + sq * 2.0 + gap, gcy + gap * 0.5 + sq, ic_col)
-    ui.rect(gx0, gcy - gap * 0.5 - sq, gx0 + sq, gcy - gap * 0.5, ic_col)
-    ui.rect(gx0 + sq + gap, gcy - gap * 0.5 - sq, gx0 + sq * 2.0 + gap, gcy - gap * 0.5, ic_col)
-    ui.text(tx + ed_w - 5.0 * u, ed_y0, ed_y1, "▾", THEME["TEXT_DIM"], size=10 * u, align="RIGHT")
-    tx += ed_w + 6.0 * u
-
+    tx = 10.0 * u
     st_menu_w = 64.0 * u
     ui.button(
         tx, ty0 + 5.0 * u, tx + st_menu_w, ty1 - 5.0 * u,
@@ -5573,10 +5004,6 @@ class DUMB_MB_OT_click(bpy.types.Operator):
                         subprocess.Popen(["xdg-open", os.path.dirname(data["path"])])
                 except Exception:
                     pass
-                return {"FINISHED"}
-
-            if kind == "mb_editor_type":
-                context.window_manager.popup_menu(_draw_editor_type_menu, title="Editor Type")
                 return {"FINISHED"}
 
             if kind == "mb_choose_folder":
@@ -9470,112 +8897,55 @@ class DUMB_MB_MT_starred_folders(bpy.types.Menu):
         layout.menu("DUMB_MB_MT_unstar_folders", text="Unstar Folder...", icon="X")
 
 
-_EDITOR_TYPE_GROUPS = (
-    (
-        "General",
-        (
-            ("VIEW_3D", "3D Viewport", "VIEW3D"),
-            ("IMAGE_EDITOR", "Image Editor", "IMAGE"),
-            ("UV", "UV Editor", "UV"),
-            ("CompositorNodeTree", "Compositor", "NODE_COMPOSITING"),
-            ("ShaderNodeTree", "Shader Editor", "NODE_MATERIAL"),
-            ("GeometryNodeTree", "Geometry Node Editor", "GEOMETRY_NODES"),
-            ("SEQUENCE_EDITOR", "Video Sequencer", "SEQUENCE"),
-            ("CLIP_EDITOR", "Movie Clip Editor", "TRACKER"),
-        ),
-    ),
-    (
-        "Animation",
-        (
-            ("DOPESHEET", "Dope Sheet", "ACTION"),
-            ("TIMELINE", "Timeline", "TIME"),
-            ("FCURVES", "Graph Editor", "GRAPH"),
-            ("NLA_EDITOR", "Nonlinear Animation", "NLA"),
-        ),
-    ),
-    (
-        "Scripting & Data",
-        (
-            ("TEXT_EDITOR", "Text Editor", "TEXT"),
-            ("CONSOLE", "Python Console", "CONSOLE"),
-            ("INFO", "Info", "INFO"),
-            ("OUTLINER", "Outliner", "OUTLINER"),
-            ("PROPERTIES", "Properties", "PROPERTIES"),
-            ("FILES", "File Browser", "FILEBROWSER"),
-            ("ASSETS", "Asset Browser", "ASSET_MANAGER"),
-            ("SPREADSHEET", "Spreadsheet", "SPREADSHEET"),
-            ("PREFERENCES", "Preferences", "PREFERENCES"),
-        ),
-    ),
-)
+class DUMB_MB_MT_menu_media(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_menu_media"
+    bl_label = "Media"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("dumb_mb.choose_folder", text="Browse Folder...", icon="FILE_FOLDER")
+        layout.operator("dumb_mb.refresh", text="Refresh", icon="FILE_REFRESH")
+        layout.separator()
+        cur = STATE.folder or bpy.path.abspath(context.window_manager.dumb_mb_folder or "").strip()
+        is_st = STATE.is_folder_starred(cur) if cur else False
+        layout.operator(
+            "dumb_mb.toggle_star_folder",
+            text="Unstar Current Folder" if is_st else "Star Current Folder",
+            icon="SOLO_ON" if is_st else "SOLO_OFF",
+        )
+        layout.menu("DUMB_MB_MT_starred_folders", text="Starred Folders", icon="SOLO_ON")
+        layout.menu("DUMB_MB_MT_recent_folders", text="Recent Folders", icon="RECOVER_LAST")
+        layout.separator()
+        layout.operator("dumb_mb.copy_selects", text="Copy to Selects", icon="DUPLICATE")
+        layout.operator("dumb_mb.open_selected", text="Open in Default App", icon="URL")
+        layout.operator("dumb_mb.delete_selected", text="Delete Selected...", icon="TRASH")
 
 
-class DUMB_MB_OT_switch_editor(bpy.types.Operator):
-    bl_idname = "dumb_mb.switch_editor"
-    bl_label = "Switch Editor Type"
-    bl_description = "Switch this area to another Blender editor"
+class DUMB_MB_MT_menu_export(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_menu_export"
+    bl_label = "Export"
 
-    ui_type: bpy.props.StringProperty()
-
-    def execute(self, context):
-        area = getattr(context, "area", None)
-        if not area or not self.ui_type:
-            return {"CANCELLED"}
-        if self.ui_type != TREE_ID:
-            spaces = getattr(area, "spaces", None)
-            sp = getattr(spaces, "active", None) if spaces else None
-            if sp is not None and hasattr(sp, "show_region_header"):
-                try:
-                    sp.show_region_header = True
-                except Exception:
-                    pass
-        try:
-            area.ui_type = self.ui_type
-        except Exception as e:
-            self.report({"WARNING"}, f"Could not switch editor: {e}")
-            return {"CANCELLED"}
-        return {"FINISHED"}
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("dumb_mb.add_to_sequencer", text="Add to Sequencer", icon="SEQUENCE")
+        layout.operator("dumb_mb.save_as_mp4", text="Save as MP4...", icon="RENDER_ANIMATION")
+        layout.operator("dumb_mb.export_pdf", text="Export PDF...", icon="FILE_TEXT")
+        layout.operator("dumb_mb.save_stamped", text="Save Stamped Images", icon="IMAGE_DATA")
 
 
-def _draw_editor_type_menu(self, context):
-    layout = self.layout
-    area = getattr(context, "area", None)
-    valid_ids = None
-    extra_items = []
-    known_ids = {uid for _g, items in _EDITOR_TYPE_GROUPS for uid, _lbl, _ic in items}
-    try:
-        enum_items = area.bl_rna.properties["ui_type"].enum_items
-        valid_ids = {it.identifier for it in enum_items}
-        for it in enum_items:
-            if it.identifier not in known_ids and it.identifier != TREE_ID:
-                extra_items.append((it.identifier, it.name, getattr(it, "icon", "NONE")))
-    except Exception:
-        valid_ids = None
+class DUMB_MB_MT_menu_view(bpy.types.Menu):
+    bl_idname = "DUMB_MB_MT_menu_view"
+    bl_label = "View"
 
-    row = layout.row()
-    for grp_title, items in _EDITOR_TYPE_GROUPS:
-        col = row.column()
-        col.label(text=grp_title)
-        col.separator()
-        for uid, label, icon in items:
-            if valid_ids is not None and uid not in valid_ids:
-                continue
-            try:
-                op = col.operator("dumb_mb.switch_editor", text=label, icon=icon)
-            except TypeError:
-                op = col.operator("dumb_mb.switch_editor", text=label)
-            op.ui_type = uid
-
-    if extra_items:
-        col = row.column()
-        col.label(text="Other")
-        col.separator()
-        for uid, label, icon in extra_items:
-            try:
-                op = col.operator("dumb_mb.switch_editor", text=label, icon=icon or "NONE")
-            except TypeError:
-                op = col.operator("dumb_mb.switch_editor", text=label)
-            op.ui_type = uid
+    def draw(self, context):
+        layout = self.layout
+        wm = context.window_manager
+        layout.prop(wm, "dumb_mb_collapse_seq", text="Collapse Sequences")
+        layout.prop(wm, "dumb_mb_media_type", text="Media Type")
+        layout.prop(wm, "dumb_mb_thumb_size", text="Thumbnail Size")
+        layout.separator()
+        layout.operator("dumb_mb.copy_annots_to_selected", text="Copy Annotations to Selected", icon="COPYDOWN")
+        layout.operator("dumb_mb.clear_media_annots", text="Clear Media Annotations...", icon="TRASH")
 
 
 class DUMB_MediaBrowserTree(bpy.types.NodeTree):
@@ -9599,13 +8969,15 @@ _CLASSES = (
     DUMB_MB_OT_annot_xform,
     DUMB_MB_OT_type_text,
     DUMB_MB_OT_choose_folder,
-    DUMB_MB_OT_switch_editor,
     DUMB_MB_OT_open_folder,
     DUMB_MB_OT_toggle_star_folder,
     DUMB_MB_OT_clear_recent,
     DUMB_MB_MT_recent_folders,
     DUMB_MB_MT_unstar_folders,
     DUMB_MB_MT_starred_folders,
+    DUMB_MB_MT_menu_media,
+    DUMB_MB_MT_menu_export,
+    DUMB_MB_MT_menu_view,
     DUMB_MB_OT_copy_selects,
     DUMB_MB_OT_copy_annots_to_selected,
     DUMB_MB_OT_delete_selected,
@@ -9800,7 +9172,13 @@ def register():
             name="Media Browser Folder", subtype="DIR_PATH", default=""
         )
 
-    bpy.types.NODE_HT_header.append(_draw_header)
+    global _ORIG_NODE_HT_DRAW
+    if hasattr(bpy.types, "NODE_HT_header"):
+        cur_draw = getattr(bpy.types.NODE_HT_header, "draw", None)
+        if cur_draw is not None and cur_draw is not _wrapped_node_header_draw:
+            _ORIG_NODE_HT_DRAW = cur_draw
+            bpy.types.NODE_HT_header.draw = _wrapped_node_header_draw
+    _restore_header_visible()
     _DRAW_HANDLE = bpy.types.SpaceNodeEditor.draw_handler_add(
         _draw_callback, (), "WINDOW", "POST_PIXEL"
     )
@@ -9827,7 +9205,8 @@ def unregister():
     STATE.decoder.close_all()
     _cleanup_all_temp_images()
 
-    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick, _hide_regions_tick, _restore_folder_from_scene):
+    dumb_ui.unregister_hide_regions(TREE_ID)
+    for timer_fn in (_loader_tick, _playback_tick, _prefetch_tick, _restore_folder_from_scene):
         try:
             if bpy.app.timers.is_registered(timer_fn):
                 bpy.app.timers.unregister(timer_fn)
@@ -9848,10 +9227,13 @@ def unregister():
             pass
         _DRAW_HANDLE = None
 
-    try:
-        bpy.types.NODE_HT_header.remove(_draw_header)
-    except Exception:
-        pass
+    global _ORIG_NODE_HT_DRAW
+    if hasattr(bpy.types, "NODE_HT_header") and _ORIG_NODE_HT_DRAW is not None:
+        try:
+            bpy.types.NODE_HT_header.draw = _ORIG_NODE_HT_DRAW
+        except Exception:
+            pass
+        _ORIG_NODE_HT_DRAW = None
 
     if hasattr(bpy.app.handlers, "load_pre") and _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)

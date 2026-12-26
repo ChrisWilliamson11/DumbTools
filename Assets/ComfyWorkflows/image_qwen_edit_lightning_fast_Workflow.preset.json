@@ -1,0 +1,58 @@
+{
+  "name": "Qwen Image Edit Fast (4-Step Lightning FP8)",
+  "description": "Fast 4-step image editing using Qwen-Image-Edit FP8 + Qwen-Image-Lightning-4steps LoRA.",
+  "workflow": "image_qwen_edit_lightning_fast_Workflow.json",
+  "prompt": {
+    "node_id": "8",
+    "input_name": "prompt"
+  },
+  "source_image": {
+    "node_id": "6",
+    "input_name": "image"
+  },
+  "output": {
+    "node_id": "13",
+    "input_name": "filename_prefix"
+  },
+  "seeds": [
+    {
+      "node_id": "11",
+      "input_name": "seed"
+    }
+  ],
+  "extra_params": [
+    {
+      "key": "megapixels",
+      "label": "Target Megapixels",
+      "type": "float",
+      "node_id": "7",
+      "input_name": "megapixels",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 4.0,
+      "description": "Canvas scale in megapixels (1.0 MP is fastest for local edits)."
+    },
+    {
+      "key": "steps",
+      "label": "Steps",
+      "type": "int",
+      "node_id": "11",
+      "input_name": "steps",
+      "default": 4,
+      "min": 1,
+      "max": 20,
+      "description": "Sampling steps (4 for Lightning-4steps, 8 for Lightning-8steps)."
+    },
+    {
+      "key": "cfg",
+      "label": "CFG",
+      "type": "float",
+      "node_id": "11",
+      "input_name": "cfg",
+      "default": 1.0,
+      "min": 1.0,
+      "max": 8.0,
+      "description": "Classifier-Free Guidance (keep 1.0 for Lightning 4-step LoRA)."
+    }
+  ]
+}

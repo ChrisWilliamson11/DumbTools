@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 
 import numpy as np
 
@@ -803,6 +804,243 @@ def comfy_extract_error(status):
     return None
 
 
+def comfy_get_system_stats(server_url, timeout=5):
+    """Query ComfyUI GET /system_stats and return (ok, info_dict_or_error)."""
+    url = (server_url or "").strip().rstrip("/")
+    if not url:
+        return False, {"error": "Server URL is empty."}
+    try:
+        code, data = comfy_http_json(f"{url}/system_stats", timeout=timeout)
+        if code != 200 or not isinstance(data, dict):
+            return False, {"error": f"HTTP {code}"}
+        sys_info = data.get("system") or {}
+        devs = data.get("devices") or []
+        gpu_info = devs[0] if devs else {}
+        v_free = float(gpu_info.get("vram_free", 0)) / (1024.0 ** 3)
+        v_tot = float(gpu_info.get("vram_total", 0)) / (1024.0 ** 3)
+        return True, {
+            "version": sys_info.get("comfyui_version", ""),
+            "gpu_name": gpu_info.get("name", ""),
+            "vram_free_gb": v_free,
+            "vram_total_gb": v_tot,
+        }
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
+def comfy_interrupt(server_url, timeout=10):
+    """Interrupt the currently running ComfyUI generation."""
+    url = (server_url or "").strip().rstrip("/")
+    try:
+        code, _ = comfy_http_json(f"{url}/interrupt", method="POST", payload={}, timeout=timeout)
+        return (code == 200), (f"Interrupt sent" if code == 200 else f"HTTP {code}")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def comfy_free_vram(server_url, timeout=15):
+    """Ask ComfyUI to unload models and free GPU VRAM."""
+    url = (server_url or "").strip().rstrip("/")
+    try:
+        code, _ = comfy_http_json(
+            f"{url}/free",
+            method="POST",
+            payload={"unload_models": True, "free_memory": True},
+            timeout=timeout,
+        )
+        return (code == 200), ("VRAM freed" if code == 200 else f"HTTP {code}")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def comfy_push_workflow(server_url, wf_data, workflow_filename, timeout=15):
+    """Push a workflow JSON into ComfyUI's userdata/workflows/ sidebar."""
+    url = (server_url or "").strip().rstrip("/")
+    fname = os.path.basename(workflow_filename or "image_refiner_workflow.json")
+    if not fname.lower().endswith(".json"):
+        fname += ".json"
+    encoded_path = urllib.parse.quote(f"workflows/{fname}", safe="")
+    target_url = f"{url}/userdata/{encoded_path}?overwrite=true"
+    data = json.dumps(wf_data, indent=2).encode("utf-8")
+    req = urllib.request.Request(
+        target_url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return (200 <= resp.status < 300), f"Pushed '{fname}' to ComfyUI Workflows"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')[:120]}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def comfy_extract_workflow_models(wf_data):
+    """Extract unique {name, url, directory} model specs from UI workflow nodes[*].properties.models."""
+    models = []
+    seen = set()
+    if not isinstance(wf_data, dict):
+        return models
+    for node in wf_data.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        for m in (node.get("properties") or {}).get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            name = (m.get("name") or "").strip()
+            url = (m.get("url") or "").strip()
+            directory = (m.get("directory") or "").strip()
+            if not name:
+                continue
+            key = (directory, name)
+            if key in seen:
+                continue
+            seen.add(key)
+            models.append({"name": name, "url": url, "directory": directory})
+    return models
+
+
+def _normalize_model_names(names_list):
+    out = set()
+    for n in names_list or []:
+        if isinstance(n, str) and n.strip():
+            norm = n.replace("\\", "/").strip().lower()
+            out.add(norm)
+            out.add(os.path.basename(norm))
+    return out
+
+
+def comfy_check_workflow(server_url, wf_data, timeout=20, http_fn=None):
+    """Check a workflow against ComfyUI /object_info and /models/<dir> for missing nodes & models."""
+    fetcher = http_fn or comfy_http_json
+    url = (server_url or "").strip().rstrip("/")
+    if not url:
+        return {"ok": False, "error": "Server URL is empty.", "missing_nodes": [], "missing_models": []}
+
+    code, obj_info = fetcher(f"{url}/object_info", timeout=timeout)
+    if code != 200 or not isinstance(obj_info, dict):
+        return {"ok": False, "error": f"/object_info returned HTTP {code}", "missing_nodes": [], "missing_models": []}
+
+    api_prompt = convert_ui_workflow_to_api(wf_data)
+    missing_nodes = []
+    seen_nodes = set()
+    for _nid, node in api_prompt.items():
+        if not isinstance(node, dict):
+            continue
+        ctype = node.get("class_type", "")
+        if ctype and ctype not in obj_info and ctype not in seen_nodes:
+            seen_nodes.add(ctype)
+            missing_nodes.append(ctype)
+
+    # Gather available models from /models/<dir> and loader dropdowns in /object_info
+    dir_cache = {}
+    loader_choices = set()
+    for loader_type, field_name in (
+        ("UNETLoader", "unet_name"),
+        ("CheckpointLoaderSimple", "ckpt_name"),
+        ("CLIPLoader", "clip_name"),
+        ("VAELoader", "vae_name"),
+        ("LoraLoader", "lora_name"),
+        ("LoraLoaderModelOnly", "lora_name"),
+    ):
+        spec = ((obj_info.get(loader_type) or {}).get("input") or {}).get("required") or {}
+        choices = spec.get(field_name)
+        if isinstance(choices, list) and choices and isinstance(choices[0], list):
+            loader_choices.update(_normalize_model_names(choices[0]))
+
+    missing_models = []
+    for m in comfy_extract_workflow_models(wf_data):
+        m_dir = m["directory"]
+        m_name = m["name"]
+        m_norm = os.path.basename(m_name.replace("\\", "/").lower())
+        if m_dir and m_dir not in dir_cache:
+            m_code, m_list = fetcher(f"{url}/models/{urllib.parse.quote(m_dir)}", timeout=timeout)
+            dir_cache[m_dir] = _normalize_model_names(m_list) if m_code == 200 and isinstance(m_list, list) else set()
+        avail = dir_cache.get(m_dir, set()) | loader_choices
+        if m_norm not in avail:
+            missing_models.append(m)
+
+    return {
+        "ok": True,
+        "missing_nodes": sorted(missing_nodes),
+        "missing_models": missing_models,
+    }
+
+
+def comfy_download_model_file(url, dest_path, progress_cb=None, timeout=60):
+    """Stream-download a model file atomically via a .part temp file."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    part_path = dest_path + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    downloaded = 0
+    with opener.open(req, timeout=timeout) as resp, open(part_path, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            downloaded += len(chunk)
+            if progress_cb is not None:
+                progress_cb(downloaded, total)
+    os.replace(part_path, dest_path)
+    return dest_path
+
+
+def comfy_install_nodes_via_manager(server_url, missing_node_types, timeout=30):
+    """Attempt to install missing custom node packs via ComfyUI-Manager HTTP endpoints."""
+    url = (server_url or "").strip().rstrip("/")
+    if not missing_node_types:
+        return 0, [], "No missing nodes."
+
+    mappings = None
+    for mode in ("local", "cache"):
+        code, data = comfy_http_json(f"{url}/customnode/getmappings?mode={mode}", timeout=timeout)
+        if code == 200 and isinstance(data, dict):
+            mappings = data
+            break
+    if mappings is None:
+        return 0, list(missing_node_types), "ComfyUI-Manager endpoints not available on this server."
+
+    # mappings: {repo_url: [[node_names...], metadata]}
+    node_to_repo = {}
+    for repo_url, info in mappings.items():
+        if isinstance(info, list) and info and isinstance(info[0], list):
+            for ntype in info[0]:
+                node_to_repo[str(ntype)] = repo_url
+
+    repos_to_install = {}
+    unresolved = []
+    for ntype in missing_node_types:
+        repo = node_to_repo.get(ntype)
+        if repo:
+            repos_to_install.setdefault(repo, []).append(ntype)
+        else:
+            unresolved.append(ntype)
+
+    installed = 0
+    for repo_url in repos_to_install:
+        code, _ = comfy_http_json(
+            f"{url}/customnode/install",
+            method="POST",
+            payload={"id": repo_url, "reference": repo_url, "mode": "remote"},
+            timeout=120,
+        )
+        if code == 200:
+            installed += 1
+        else:
+            unresolved.extend(repos_to_install[repo_url])
+
+    msg = f"Installed {installed} pack(s) via ComfyUI-Manager."
+    if installed > 0:
+        msg += " Restart ComfyUI to load new nodes."
+    return installed, unresolved, msg
+
+
 # ---------------------------------------------------------------------------
 # Pure-Numpy Image Resizing & Feathered Compositing
 # ---------------------------------------------------------------------------
@@ -1077,6 +1315,8 @@ if bpy is not None:
         active_variant=0,
         pending_confirm=False,
         mask_image_name="",
+        refine_stage="",
+        home_bbox_uv=None,
     ):
         return {
             "id": uuid.uuid4().hex[:10],
@@ -1098,7 +1338,21 @@ if bpy is not None:
             "active_variant": int(active_variant or 0),
             "pending_confirm": bool(pending_confirm),
             "mask_image_name": str(mask_image_name or ""),
+            "refine_stage": str(refine_stage or ""),
+            "home_bbox_uv": list(home_bbox_uv) if home_bbox_uv else None,
         }
+
+    def _is_refine_frame(lyr):
+        return lyr is not None and lyr.get("kind") == "REFINE" and lyr.get("refine_stage") == "FRAME"
+
+    def _is_layer_transform_locked(lyr):
+        if lyr is None or lyr.get("kind") == "BASE":
+            return True
+        if lyr.get("refine_stage") in ("GENERATING", "REVIEW"):
+            return True
+        if bool(lyr.get("pending_confirm", False)):
+            return True
+        return False
 
     class RefinerState:
         def __init__(self):
@@ -1128,6 +1382,13 @@ if bpy is not None:
             self.hover_kind = ""
             self.hover_data = {}
             self.pressed_kind = ""
+            self.server_status_text = ""
+            self.server_gpu_text = ""
+            self.checked_preset_id = ""
+            self.missing_nodes = []
+            self.missing_models = []
+            self.download_active = False
+            self.download_status = ""
             self.cursor_canvas_px = None
             self.cursor_screen = None
             self.status_msg = ""
@@ -1388,7 +1649,11 @@ if bpy is not None:
             lyr = state.layers[idx]
             if not lyr.get("visible", True):
                 continue
+            if lyr.get("refine_stage") in ("FRAME", "GENERATING"):
+                continue
             mode, fpath, bname = state.get_layer_source(lyr)
+            if mode == "FILE" and not fpath:
+                continue
             try:
                 if mode == "FILE":
                     patch = _load_file_rgba_numpy(fpath)
@@ -1699,8 +1964,63 @@ if bpy is not None:
     def _get_pools_cache_path():
         return os.path.join(_get_config_dir(), "comfy2deadline_pools_cache.json")
 
+    _SYNCING_PROMPT_TEMPLATES = False
+
     def _get_user_config_path():
         return os.path.join(_get_config_dir(), "comfy2deadline_config.json")
+
+    def _get_prompt_templates_path():
+        return os.path.join(_get_config_dir(), "image_refiner_prompt_templates.json")
+
+    def _load_prompt_templates():
+        path = _get_prompt_templates_path()
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                raw = data.get("templates", []) if isinstance(data, dict) else []
+                if isinstance(raw, list):
+                    return [t.strip() for t in raw if isinstance(t, str) and t.strip()]
+            except Exception:
+                pass
+        return []
+
+    def _save_prompt_templates(templates):
+        try:
+            cleaned = [t.strip() for t in templates if isinstance(t, str) and t.strip()]
+            with open(_get_prompt_templates_path(), "w", encoding="utf-8") as f:
+                json.dump({"templates": cleaned}, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _sync_prompt_templates_to_scene(scene):
+        global _SYNCING_PROMPT_TEMPLATES
+        if scene is None or not hasattr(scene, "dumb_ir"):
+            return
+        _SYNCING_PROMPT_TEMPLATES = True
+        try:
+            props = scene.dumb_ir
+            props.prompt_templates.clear()
+            for txt in _load_prompt_templates():
+                item = props.prompt_templates.add()
+                item.text = txt
+            if len(props.prompt_templates) == 0:
+                props.active_prompt_template_index = 0
+            elif props.active_prompt_template_index >= len(props.prompt_templates):
+                props.active_prompt_template_index = len(props.prompt_templates) - 1
+            elif props.active_prompt_template_index < 0:
+                props.active_prompt_template_index = 0
+        finally:
+            _SYNCING_PROMPT_TEMPLATES = False
+
+    def _on_ui_prompt_template_text_update(self, context):
+        if _SYNCING_PROMPT_TEMPLATES:
+            return
+        scene = getattr(context, "scene", None)
+        if scene is None or not hasattr(scene, "dumb_ir"):
+            return
+        templates = [it.text for it in scene.dumb_ir.prompt_templates if it.text.strip()]
+        _save_prompt_templates(templates)
 
     def _load_pools_cache():
         for path in (_get_pools_cache_path(), os.path.join(_get_config_dir(), "blender_deadline_pools.json")):
@@ -1761,6 +2081,7 @@ if bpy is not None:
         comfy_url=None,
         direct_outputs=None,
         match_crop_size=None,
+        comfy_models_dir=None,
     ):
         try:
             existing = _load_comfy_user_prefs()
@@ -1775,6 +2096,8 @@ if bpy is not None:
                 existing["direct_outputs"] = int(direct_outputs)
             if match_crop_size is not None:
                 existing["match_crop_size"] = bool(match_crop_size)
+            if comfy_models_dir is not None:
+                existing["comfy_models_dir"] = comfy_models_dir
             with open(_get_user_config_path(), "w", encoding="utf-8") as f:
                 json.dump(existing, f, indent=2)
         except Exception:
@@ -1852,15 +2175,22 @@ if bpy is not None:
                     variants=found,
                     active_variant=0,
                     pending_confirm=True,
+                    refine_stage="REVIEW",
+                    home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
                 )
                 STATE.layers.append(lyr)
                 STATE.active_layer_idx = len(STATE.layers) - 1
                 job["layer_id"] = lyr["id"]
                 changed = True
             else:
-                if lyr.get("variants") != found:
+                if lyr.get("variants") != found or lyr.get("refine_stage") == "GENERATING":
                     lyr["variants"] = found
                     lyr["filepath"] = found[max(0, min(len(found) - 1, int(lyr.get("active_variant", 0))))]
+                    if lyr.get("refine_stage") == "GENERATING":
+                        lyr["refine_stage"] = "REVIEW"
+                        lyr["pending_confirm"] = True
+                        if not lyr.get("home_bbox_uv"):
+                            lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
                     changed = True
 
         if changed:
@@ -2013,12 +2343,21 @@ if bpy is not None:
                             variants=found,
                             active_variant=0,
                             pending_confirm=True,
+                            refine_stage="REVIEW",
+                            home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
                         )
                         STATE.layers.append(lyr)
                         STATE.active_layer_idx = len(STATE.layers) - 1
                         job["layer_id"] = lyr["id"]
                     else:
                         lyr["variants"] = found
+                        if lyr.get("refine_stage") == "GENERATING" or not lyr.get("filepath"):
+                            lyr["filepath"] = found[0]
+                            lyr["active_variant"] = 0
+                            lyr["pending_confirm"] = True
+                            lyr["refine_stage"] = "REVIEW"
+                            if not lyr.get("home_bbox_uv"):
+                                lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
                     changed = True
             elif etype == "done":
                 job["status_text"] = "Done"
@@ -2028,6 +2367,10 @@ if bpy is not None:
             elif etype == "error":
                 job["status_text"] = "Error"
                 job["is_active_direct"] = False
+                lid = job.get("layer_id", "")
+                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
+                    lyr["refine_stage"] = "FRAME"
                 STATE.status_msg = f"ComfyUI Error: {ev.get('error', '')[:80]}"
                 print(f"ImageRefiner Direct ComfyUI error: {ev.get('error')}")
                 changed = True
@@ -2055,6 +2398,72 @@ if bpy is not None:
         if not _DIRECT_WORKER_RUNNING:
             _DIRECT_WORKER_RUNNING = True
             bpy.app.timers.register(_direct_worker_tick, first_interval=0.25)
+
+    _DOWNLOAD_EVENTS = queue.Queue()
+    _DOWNLOAD_WORKER_RUNNING = False
+
+    def _run_model_download_worker(models_list, models_dir):
+        total_models = len(models_list)
+        try:
+            for idx, m in enumerate(models_list, 1):
+                name = m["name"]
+                url = m.get("url", "")
+                subdir = m.get("directory", "")
+                if not url:
+                    _DOWNLOAD_EVENTS.put({"type": "status", "text": f"Skipped {name} (no URL)"})
+                    continue
+                dest_dir = os.path.join(models_dir, subdir) if subdir else models_dir
+                dest_path = os.path.join(dest_dir, os.path.basename(name))
+                if os.path.isfile(dest_path):
+                    _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] Already exists: {name}"})
+                    continue
+
+                def _prog(dl, tot):
+                    mb = dl / (1024.0 * 1024.0)
+                    if tot > 0:
+                        pct = int(round((dl / tot) * 100.0))
+                        t_mb = tot / (1024.0 * 1024.0)
+                        _DOWNLOAD_EVENTS.put({
+                            "type": "status",
+                            "text": f"[{idx}/{total_models}] {name}: {pct}% ({mb:.0f}/{t_mb:.0f} MB)",
+                        })
+                    else:
+                        _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] {name}: {mb:.0f} MB"})
+
+                _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] Starting {name}..."})
+                comfy_download_model_file(url, dest_path, progress_cb=_prog, timeout=120)
+
+            _DOWNLOAD_EVENTS.put({"type": "done", "text": f"Downloaded {total_models} model(s)."})
+        except Exception as exc:
+            _DOWNLOAD_EVENTS.put({"type": "error", "text": f"Download error: {str(exc)[:80]}"})
+
+    def _download_worker_tick():
+        global _DOWNLOAD_WORKER_RUNNING
+        changed = False
+        while True:
+            try:
+                ev = _DOWNLOAD_EVENTS.get_nowait()
+            except queue.Empty:
+                break
+            etype = ev.get("type")
+            STATE.download_status = ev.get("text", "")
+            changed = True
+            if etype in ("done", "error"):
+                STATE.download_active = False
+                if etype == "done":
+                    STATE.missing_models = []
+        if changed:
+            _tag_redraw_all()
+        if not STATE.download_active and _DOWNLOAD_EVENTS.empty():
+            _DOWNLOAD_WORKER_RUNNING = False
+            return None
+        return 0.4
+
+    def _ensure_download_worker_timer():
+        global _DOWNLOAD_WORKER_RUNNING
+        if not _DOWNLOAD_WORKER_RUNNING:
+            _DOWNLOAD_WORKER_RUNNING = True
+            bpy.app.timers.register(_download_worker_tick, first_interval=0.25)
 
     def _auto_check_tick():
         global _AUTO_CHECK_RUNNING
@@ -2191,13 +2600,23 @@ if bpy is not None:
     def _draw_box_handles(ui, bx0, by0, bx1, by1, color, kind_prefix):
         u = ui.u
         hs = 5.0 * u
+        cx = (bx0 + bx1) * 0.5
+        cy = (by0 + by1) * 0.5
+        arm = 5.0 * u
+        ui.line(((cx - arm, cy), (cx + arm, cy)), color, width=1.2)
+        ui.line(((cx, cy - arm), (cx, cy + arm)), color, width=1.2)
         handles = (
             ("TL", bx0, by1), ("TR", bx1, by1), ("BL", bx0, by0), ("BR", bx1, by0),
-            ("T", (bx0 + bx1) * 0.5, by1), ("B", (bx0 + bx1) * 0.5, by0),
-            ("L", bx0, (by0 + by1) * 0.5), ("R", bx1, (by0 + by1) * 0.5),
+            ("T", cx, by1), ("B", cx, by0),
+            ("L", bx0, cy), ("R", bx1, cy),
         )
         for hname, hx, hy in handles:
-            ui.rect(hx - hs, hy - hs, hx + hs, hy + hs, THEME["BG_DARK"])
+            is_hov = (
+                STATE.hover_kind == f"{kind_prefix}_handle"
+                and STATE.hover_data.get("handle") == hname
+            )
+            fill_col = color if is_hov else (0.92, 0.92, 0.92, 1.0)
+            ui.rect(hx - hs, hy - hs, hx + hs, hy + hs, fill_col)
             ui.box(hx - hs, hy - hs, hx + hs, hy + hs, color, width=1.4)
             ui.hit(hx - hs - 3, hy - hs - 3, hx + hs + 3, hy + hs + 3, f"{kind_prefix}_handle", handle=hname)
 
@@ -2273,6 +2692,13 @@ if bpy is not None:
                 lyr = STATE.layers[idx]
                 if not lyr.get("visible", True):
                     continue
+                if lyr.get("refine_stage") in ("FRAME", "GENERATING"):
+                    if _is_refine_frame(lyr) and idx != STATE.active_layer_idx:
+                        fu0, fv0, fu1, fv1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                        fx0, fy0 = _uv_to_screen(min(fu0, fu1), min(fv0, fv1), crect)
+                        fx1, fy1 = _uv_to_screen(max(fu0, fu1), max(fv0, fv1), crect)
+                        ui.dashed_box(fx0, fy0, fx1, fy1, (0.22, 0.78, 0.62, 0.45), width=1.2)
+                    continue
                 tex, lw, lh = STATE.get_layer_texture(lyr, scene=ctx.scene)
                 if tex is None:
                     continue
@@ -2304,15 +2730,58 @@ if bpy is not None:
                 ui.text(jx0 + 4 * u, jy1 + 2 * u, jy1 + 16 * u, f"{st_lbl}: {job.get('filename_prefix', '')}",
                         THEME["PENDING"], size=10 * u, shadow=True)
 
-            # Transform handles on active non-base layer
+            # Active Refine Frame OR Transform handles on active unlocked non-base layer
             act = STATE.get_active_layer()
-            if STATE.tool == TOOL_TRANSFORM and act is not None and act.get("kind") != "BASE":
+            if _is_refine_frame(act):
+                ru0, rv0, ru1, rv1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                rx0, ry0 = _uv_to_screen(min(ru0, ru1), min(rv0, rv1), crect)
+                rx1, ry1 = _uv_to_screen(max(ru0, ru1), max(rv0, rv1), crect)
+                ui.rect(rx0, ry0, rx1, ry1, (0.22, 0.78, 0.62, 0.08))
+                ui.box(rx0, ry0, rx1, ry1, THEME["REFINE"], width=2.0)
+                ui.hit(rx0, ry0, rx1, ry1, "xform_move")
+                _draw_box_handles(ui, rx0, ry0, rx1, ry1, THEME["REFINE"], "xform")
+
+                px0, py0, px1, py1 = uv_to_pixel_bbox(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h)
+                badge_txt = f"{px1 - px0} x {py1 - py0} px"
+                ui.rrect(rx0, ry1 + 4 * u, rx0 + 96 * u, ry1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
+                ui.text(rx0 + 48 * u, ry1 + 4 * u, ry1 + 22 * u, badge_txt, THEME["REFINE"], size=10 * u, align="CENTER")
+
+                fb_y1 = ry0 - 6 * u
+                fb_y0 = fb_y1 - 24 * u
+                hov_ref = (STATE.hover_kind == "submit_active_frame")
+                ui.button(rx0, fb_y0, rx0 + 90 * u, fb_y1, "Refine",
+                          kind="submit_active_frame",
+                          active=True,
+                          hover=hov_ref,
+                          pressed=(STATE.pressed_kind == "submit_active_frame" and hov_ref),
+                          size=10)
+                hov_clr = (STATE.hover_kind == "delete_active_frame")
+                ui.button(rx0 + 94 * u, fb_y0, rx0 + 148 * u, fb_y1, "Delete",
+                          kind="delete_active_frame",
+                          hover=hov_clr,
+                          pressed=(STATE.pressed_kind == "delete_active_frame" and hov_clr),
+                          size=10)
+            elif (
+                act is not None
+                and not _is_layer_transform_locked(act)
+                and (
+                    STATE.tool == TOOL_TRANSFORM
+                    or (STATE.tool == TOOL_SELECT and getattr(getattr(ctx.scene, "dumb_ir", None), "show_transform_controls", True))
+                )
+            ):
                 u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
                 tx0, ty0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
                 tx1, ty1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
                 ui.box(tx0, ty0, tx1, ty1, THEME["ACCENT"], width=1.8)
                 ui.hit(tx0, ty0, tx1, ty1, "xform_move")
                 _draw_box_handles(ui, tx0, ty0, tx1, ty1, THEME["ACCENT"], "xform")
+                w_px = max(1, int(round(abs(u1 - u0) * STATE.canvas_w)))
+                h_px = max(1, int(round(abs(v1 - v0) * STATE.canvas_h)))
+                ref_w, _ref_h = _get_layer_ref_size_px(act, ctx.scene)
+                sx_pct = (w_px / max(1.0, ref_w)) * 100.0
+                badge_txt = f"{w_px} x {h_px} px  ({sx_pct:.0f}%)"
+                ui.rrect(tx0, ty1 + 4 * u, tx0 + 132 * u, ty1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
+                ui.text(tx0 + 66 * u, ty1 + 4 * u, ty1 + 22 * u, badge_txt, THEME["ACCENT"], size=10 * u, align="CENTER")
 
             # Floating Variant Review & Confirm bar below active unconfirmed REFINE layer
             if act is not None and act.get("kind") == "REFINE" and act.get("pending_confirm", False) and act.get("variants"):
@@ -2328,34 +2797,31 @@ if bpy is not None:
                 if len(variants) > 1:
                     hov_prev = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == -1)
                     hov_next = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == 1)
-                    bg_dark = THEME["BG_DARK"]
                     ui.button(bx, bar_y0, bx + 22 * u, bar_y1, "<", kind="layer_var",
                               hover=hov_prev,
-                              color=(bg_dark[0], bg_dark[1], bg_dark[2], 0.94 if hov_prev else 0.68),
+                              pressed=(STATE.pressed_kind == "layer_var" and hov_prev),
                               idx=STATE.active_layer_idx, delta=-1, size=10)
                     bx += 24 * u
-                    ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, (0.08, 0.08, 0.08, 0.72), r=3 * u)
+                    ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, THEME["BG_DARK"], r=3 * u)
                     ui.text(bx + 21 * u, bar_y0, bar_y1, f"{vi + 1}/{len(variants)}", THEME["TEXT_HI"], size=10 * u, align="CENTER")
                     bx += 44 * u
                     ui.button(bx, bar_y0, bx + 22 * u, bar_y1, ">", kind="layer_var",
                               hover=hov_next,
-                              color=(bg_dark[0], bg_dark[1], bg_dark[2], 0.94 if hov_next else 0.68),
+                              pressed=(STATE.pressed_kind == "layer_var" and hov_next),
                               idx=STATE.active_layer_idx, delta=1, size=10)
                     bx += 26 * u
                 hov_conf = (STATE.hover_kind == "layer_confirm")
-                c_ref = THEME["REFINE"]
                 ui.button(bx, bar_y0, bx + 68 * u, bar_y1, "Confirm", kind="layer_confirm",
+                          active=True,
                           hover=hov_conf,
                           pressed=(STATE.pressed_kind == "layer_confirm" and hov_conf),
-                          color=(c_ref[0], c_ref[1], c_ref[2], 0.94 if hov_conf else 0.72),
-                          text_color=(0.08, 0.08, 0.08, 1.0), size=10)
+                          size=10)
                 bx += 72 * u
                 hov_disc = (STATE.hover_kind == "layer_discard")
-                c_dng = THEME["DANGER"]
                 ui.button(bx, bar_y0, bx + 60 * u, bar_y1, "Discard", kind="layer_discard",
                           hover=hov_disc,
                           pressed=(STATE.pressed_kind == "layer_discard" and hov_disc),
-                          color=(c_dng[0], c_dng[1], c_dng[2], 0.94 if hov_disc else 0.72),
+                          color=THEME["DANGER"],
                           text_color=THEME["TEXT_HI"], size=10)
 
             # Mask Paint brush cursor
@@ -2368,41 +2834,6 @@ if bpy is not None:
                     inner_r = max(1.0, r_scr * _clamp01(STATE.brush_hardness))
                     if inner_r > 2.0 and STATE.brush_hardness < 0.98:
                         ui.circle_outline(csx, csy, inner_r, (bcol[0], bcol[1], bcol[2], 0.45), segs=24, width=1.0)
-
-            # Active Refine Area Box
-            if STATE.refine_box_uv is not None:
-                ru0, rv0, ru1, rv1 = STATE.refine_box_uv
-                rx0, ry0 = _uv_to_screen(min(ru0, ru1), min(rv0, rv1), crect)
-                rx1, ry1 = _uv_to_screen(max(ru0, ru1), max(rv0, rv1), crect)
-                ui.rect(rx0, ry0, rx1, ry1, (0.22, 0.78, 0.62, 0.08))
-                ui.box(rx0, ry0, rx1, ry1, THEME["REFINE"], width=2.0)
-                ui.hit(rx0, ry0, rx1, ry1, "refine_move")
-                _draw_box_handles(ui, rx0, ry0, rx1, ry1, THEME["REFINE"], "refine")
-
-                px0, py0, px1, py1 = uv_to_pixel_bbox(STATE.refine_box_uv, STATE.canvas_w, STATE.canvas_h)
-                badge_txt = f"{px1 - px0} x {py1 - py0} px"
-                ui.rrect(rx0, ry1 + 4 * u, rx0 + 96 * u, ry1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
-                ui.text(rx0 + 48 * u, ry1 + 4 * u, ry1 + 22 * u, badge_txt, THEME["REFINE"], size=10 * u, align="CENTER")
-
-                # Floating action bar below refine box
-                fb_y1 = ry0 - 6 * u
-                fb_y0 = fb_y1 - 24 * u
-                hov_ref = (STATE.hover_kind == "open_refine_dialog")
-                c_ref = THEME["REFINE"]
-                ui.button(rx0, fb_y0, rx0 + 148 * u, fb_y1, "Refine with ComfyUI...",
-                          kind="open_refine_dialog",
-                          hover=hov_ref,
-                          pressed=(STATE.pressed_kind == "open_refine_dialog" and hov_ref),
-                          color=(c_ref[0], c_ref[1], c_ref[2], 0.94 if hov_ref else 0.72),
-                          text_color=(0.08, 0.08, 0.08, 1.0), size=10)
-                hov_clr = (STATE.hover_kind == "clear_refine_box")
-                c_bg = THEME["BG_DARK"]
-                ui.button(rx0 + 152 * u, fb_y0, rx0 + 200 * u, fb_y1, "Clear",
-                          kind="clear_refine_box",
-                          hover=hov_clr,
-                          pressed=(STATE.pressed_kind == "clear_refine_box" and hov_clr),
-                          color=(c_bg[0], c_bg[1], c_bg[2], 0.94 if hov_clr else 0.68),
-                          size=10)
 
             if STATE.before_after:
                 ui.rrect(cx0 + 12 * u, cy1 - 32 * u, cx0 + 140 * u, cy1 - 10 * u, THEME["PENDING"], r=4 * u)
@@ -2586,7 +3017,7 @@ if bpy is not None:
             kind, data, hrect = hit if hit else ("", {}, (0, 0, 0, 0))
 
             # Tool / Action buttons
-            if kind in ("open_base_btn", "open_refine_dialog", "job_pick_file", "layer_add", "layer_blend"):
+            if kind in ("open_base_btn", "submit_active_frame", "delete_active_frame", "job_pick_file", "layer_add", "layer_blend"):
                 return self._wait_release(context, kind, data)
             if kind == "tool_select":
                 STATE.tool = TOOL_SELECT
@@ -2610,11 +3041,6 @@ if bpy is not None:
                 return {"FINISHED"}
             if kind == "tool_before_after":
                 STATE.before_after = not STATE.before_after
-                region.tag_redraw()
-                return {"FINISHED"}
-            if kind == "clear_refine_box":
-                STATE.refine_box_uv = None
-                _save_state_to_scene(context.scene)
                 region.tag_redraw()
                 return {"FINISHED"}
             if kind == "locate_all":
@@ -2678,11 +3104,13 @@ if bpy is not None:
                         act["variants"] = [best_path]
                         act["active_variant"] = 0
                     act["pending_confirm"] = False
+                    act["refine_stage"] = ""
                     for job in STATE.pending_jobs:
                         if job.get("layer_id") == act.get("id"):
                             job["status_text"] = "Confirmed"
                     STATE.status_msg = f"Confirmed {act.get('name', 'Refine')}"
                     _save_state_to_scene(context.scene)
+                    _sync_state_to_ui_props(context.scene)
                     if STATE.auto_sync_comp:
                         sync_compositor_graph(context.scene, STATE)
                 region.tag_redraw()
@@ -2783,21 +3211,10 @@ if bpy is not None:
                 context.window_manager.modal_handler_add(self)
                 return {"RUNNING_MODAL"}
 
-            # Refine Box / Transform handles
-            if kind == "refine_handle" and STATE.refine_box_uv is not None:
-                self._drag_mode = "REFINE_RESIZE"
-                self._handle = data.get("handle", "BR")
-                self._start_uv = list(STATE.refine_box_uv)
-                context.window_manager.modal_handler_add(self)
-                return {"RUNNING_MODAL"}
-            if kind == "refine_move" and STATE.refine_box_uv is not None:
-                self._drag_mode = "REFINE_MOVE"
-                self._start_uv = list(STATE.refine_box_uv)
-                context.window_manager.modal_handler_add(self)
-                return {"RUNNING_MODAL"}
+            # Transform / Refine Frame handles
             if kind == "xform_handle":
                 act = STATE.get_active_layer()
-                if act is not None and act.get("kind") != "BASE":
+                if act is not None and not _is_layer_transform_locked(act):
                     self._drag_mode = "XFORM_RESIZE"
                     self._handle = data.get("handle", "BR")
                     self._start_uv = list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
@@ -2805,7 +3222,7 @@ if bpy is not None:
                     return {"RUNNING_MODAL"}
             if kind == "xform_move":
                 act = STATE.get_active_layer()
-                if act is not None and act.get("kind") != "BASE":
+                if act is not None and not _is_layer_transform_locked(act):
                     self._drag_mode = "XFORM_MOVE"
                     self._start_uv = list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
                     context.window_manager.modal_handler_add(self)
@@ -2825,7 +3242,22 @@ if bpy is not None:
                     crect = _canvas_screen_rect()
                     u0, v0 = _screen_to_uv(mx, my, crect)
                     u0, v0 = _clamp01(u0), _clamp01(v0)
-                    STATE.refine_box_uv = [u0, v0, u0, v0]
+                    self._prev_active_idx = STATE.active_layer_idx
+                    frame_num = sum(1 for l in STATE.layers if l.get("kind") == "REFINE") + 1
+                    lyr = _make_layer(
+                        name=f"Refine Frame {frame_num}",
+                        kind="REFINE",
+                        source_mode="FILE",
+                        filepath="",
+                        bbox_uv=[u0, v0, u0, v0],
+                        opacity=1.0,
+                        blend_mode="NORMAL",
+                        feather=24.0,
+                        refine_stage="FRAME",
+                    )
+                    STATE.layers.append(lyr)
+                    STATE.active_layer_idx = len(STATE.layers) - 1
+                    self._drawing_layer_id = lyr["id"]
                     self._drag_mode = "REFINE_DRAW"
                     self._start_uv = [u0, v0, u0, v0]
                     context.window_manager.modal_handler_add(self)
@@ -2887,23 +3319,64 @@ if bpy is not None:
             elif self._drag_mode == "slider_feather":
                 act["feather"] = round(t * 200.0, 1)
 
-        def _apply_box_resize(self, base_uv, du, dv, clamp_01=True):
+        def _apply_box_resize(self, base_uv, du, dv, clamp_01=True, keep_aspect=False, from_center=False):
             u0, v0, u1, v1 = base_uv
-            h = self._handle
-            if "L" in h:
-                u0 += du
-            if "R" in h:
-                u1 += du
-            if "B" in h:
-                v0 += dv
-            if "T" in h:
-                v1 += dv
             ua, ub = min(u0, u1), max(u0, u1)
             va, vb = min(v0, v1), max(v0, v1)
+            bw = max(1e-4, ub - ua)
+            bh = max(1e-4, vb - va)
+            h = self._handle
+            is_corner = h in ("TL", "TR", "BL", "BR")
+
+            if keep_aspect and is_corner:
+                sx_dir = -1.0 if "L" in h else 1.0
+                sy_dir = -1.0 if "B" in h else 1.0
+                mult = 2.0 if from_center else 1.0
+                fx = (bw + sx_dir * du * mult) / bw
+                fy = (bh + sy_dir * dv * mult) / bh
+                scale = fx if abs(fx - 1.0) >= abs(fy - 1.0) else fy
+                min_s = max(4.0 / max(1.0, STATE.canvas_w * bw), 4.0 / max(1.0, STATE.canvas_h * bh))
+                scale = max(min_s, scale)
+                nw = bw * scale
+                nh = bh * scale
+                if from_center:
+                    cx, cy = (ua + ub) * 0.5, (va + vb) * 0.5
+                    nu0, nu1 = cx - nw * 0.5, cx + nw * 0.5
+                    nv0, nv1 = cy - nh * 0.5, cy + nh * 0.5
+                else:
+                    nu0, nu1 = (ub - nw, ub) if "L" in h else (ua, ua + nw)
+                    nv0, nv1 = (vb - nh, vb) if "B" in h else (va, va + nh)
+            else:
+                nu0, nu1, nv0, nv1 = ua, ub, va, vb
+                if from_center:
+                    if "L" in h:
+                        nu0 += du
+                        nu1 -= du
+                    if "R" in h:
+                        nu1 += du
+                        nu0 -= du
+                    if "B" in h:
+                        nv0 += dv
+                        nv1 -= dv
+                    if "T" in h:
+                        nv1 += dv
+                        nv0 -= dv
+                else:
+                    if "L" in h:
+                        nu0 += du
+                    if "R" in h:
+                        nu1 += du
+                    if "B" in h:
+                        nv0 += dv
+                    if "T" in h:
+                        nv1 += dv
+
+            ra, rb = min(nu0, nu1), max(nu0, nu1)
+            va_out, vb_out = min(nv0, nv1), max(nv0, nv1)
             if clamp_01:
-                ua, ub = _clamp01(ua), _clamp01(ub)
-                va, vb = _clamp01(va), _clamp01(vb)
-            return [ua, va, ub, vb]
+                ra, rb = _clamp01(ra), _clamp01(rb)
+                va_out, vb_out = _clamp01(va_out), _clamp01(vb_out)
+            return [ra, va_out, rb, vb_out]
 
         def modal(self, context, event):
             region = context.region
@@ -2930,8 +3403,10 @@ if bpy is not None:
                         return {"CANCELLED"}
                     if pk == "open_base_btn":
                         bpy.ops.dumb_ir.open_base_image("INVOKE_DEFAULT")
-                    elif pk == "open_refine_dialog":
-                        bpy.ops.dumb_ir.submit_refine("INVOKE_DEFAULT")
+                    elif pk == "submit_active_frame":
+                        bpy.ops.dumb_ir.submit_refine("EXEC_DEFAULT")
+                    elif pk == "delete_active_frame":
+                        bpy.ops.dumb_ir.layer_action("EXEC_DEFAULT", action="DEL")
                     elif pk == "job_pick_file":
                         bpy.ops.dumb_ir.pick_job_output("INVOKE_DEFAULT", job_id=pd.get("job_id", ""))
                     elif pk == "layer_add":
@@ -2951,17 +3426,24 @@ if bpy is not None:
                         _save_state_to_scene(context.scene)
                         if STATE.auto_sync_comp:
                             sync_compositor_graph(context.scene, STATE)
-                if self._drag_mode == "REFINE_DRAW" and STATE.refine_box_uv is not None:
-                    ru0, rv0, ru1, rv1 = STATE.refine_box_uv
-                    if abs(ru1 - ru0) * STATE.canvas_w < 8 or abs(rv1 - rv0) * STATE.canvas_h < 8:
-                        STATE.refine_box_uv = None
-                if self._drag_mode in (
-                    "slider_opacity", "slider_feather",
-                    "REFINE_DRAW", "REFINE_MOVE", "REFINE_RESIZE",
-                    "XFORM_MOVE", "XFORM_RESIZE",
-                ):
+                if self._drag_mode == "REFINE_DRAW":
+                    dlid = getattr(self, "_drawing_layer_id", "")
+                    d_idx, d_lyr = STATE.get_layer_by_id(dlid) if dlid else (-1, None)
+                    if d_lyr is not None:
+                        ru0, rv0, ru1, rv1 = d_lyr.get("bbox_uv", [0.0, 0.0, 0.0, 0.0])
+                        if abs(ru1 - ru0) * STATE.canvas_w < 8 or abs(rv1 - rv0) * STATE.canvas_h < 8:
+                            STATE.layers.pop(d_idx)
+                            prev_idx = getattr(self, "_prev_active_idx", 0)
+                            STATE.active_layer_idx = max(0, min(prev_idx, len(STATE.layers) - 1))
                     _save_state_to_scene(context.scene)
-                    if self._drag_mode != "REFINE_DRAW" and STATE.auto_sync_comp:
+                    _sync_state_to_ui_props(context.scene)
+                if self._drag_mode in ("slider_opacity", "slider_feather", "XFORM_MOVE", "XFORM_RESIZE"):
+                    act = STATE.get_active_layer()
+                    _save_state_to_scene(context.scene)
+                    _sync_state_to_ui_props(context.scene)
+                    if self._drag_mode in ("XFORM_MOVE", "XFORM_RESIZE") and _is_refine_frame(act):
+                        pass
+                    elif STATE.auto_sync_comp:
                         sync_compositor_graph(context.scene, STATE)
                 region.tag_redraw()
                 return {"FINISHED"}
@@ -2984,26 +3466,42 @@ if bpy is not None:
                     du, dv = cu - su0, cv - sv0
 
                     if self._drag_mode == "REFINE_DRAW":
-                        u0, v0 = self._start_uv[0], self._start_uv[1]
-                        cu, cv = _clamp01(cu), _clamp01(cv)
-                        STATE.refine_box_uv = [min(u0, cu), min(v0, cv), max(u0, cu), max(v0, cv)]
-                    elif self._drag_mode == "REFINE_MOVE":
-                        u0, v0, u1, v1 = self._start_uv
-                        bw, bh = u1 - u0, v1 - v0
-                        nu0 = max(0.0, min(1.0 - bw, u0 + du))
-                        nv0 = max(0.0, min(1.0 - bh, v0 + dv))
-                        STATE.refine_box_uv = [nu0, nv0, nu0 + bw, nv0 + bh]
-                    elif self._drag_mode == "REFINE_RESIZE":
-                        STATE.refine_box_uv = self._apply_box_resize(self._start_uv, du, dv, clamp_01=True)
+                        dlid = getattr(self, "_drawing_layer_id", "")
+                        _d_idx, d_lyr = STATE.get_layer_by_id(dlid) if dlid else (-1, None)
+                        if d_lyr is not None:
+                            u0, v0 = self._start_uv[0], self._start_uv[1]
+                            cu, cv = _clamp01(cu), _clamp01(cv)
+                            d_lyr["bbox_uv"] = [min(u0, cu), min(v0, cv), max(u0, cu), max(v0, cv)]
                     elif self._drag_mode == "XFORM_MOVE":
                         act = STATE.get_active_layer()
                         if act is not None:
                             u0, v0, u1, v1 = self._start_uv
-                            act["bbox_uv"] = [u0 + du, v0 + dv, u1 + du, v1 + dv]
+                            if event.shift:
+                                if abs(du) >= abs(dv):
+                                    dv = 0.0
+                                else:
+                                    du = 0.0
+                            if _is_refine_frame(act):
+                                bw, bh = u1 - u0, v1 - v0
+                                nu0 = max(0.0, min(1.0 - bw, u0 + du))
+                                nv0 = max(0.0, min(1.0 - bh, v0 + dv))
+                                act["bbox_uv"] = [nu0, nv0, nu0 + bw, nv0 + bh]
+                            else:
+                                act["bbox_uv"] = [u0 + du, v0 + dv, u1 + du, v1 + dv]
                     elif self._drag_mode == "XFORM_RESIZE":
                         act = STATE.get_active_layer()
                         if act is not None:
-                            act["bbox_uv"] = self._apply_box_resize(self._start_uv, du, dv, clamp_01=False)
+                            is_frame = _is_refine_frame(act)
+                            lock_aspect = getattr(getattr(context.scene, "dumb_ir", None), "transform_lock_aspect", True)
+                            keep_aspect = bool(event.shift) if is_frame else (bool(lock_aspect) != bool(event.shift))
+                            act["bbox_uv"] = self._apply_box_resize(
+                                self._start_uv,
+                                du,
+                                dv,
+                                clamp_01=is_frame,
+                                keep_aspect=keep_aspect,
+                                from_center=bool(event.alt),
+                            )
                 region.tag_redraw()
             return {"RUNNING_MODAL"}
 
@@ -3049,8 +3547,12 @@ if bpy is not None:
             elif act == "BEFORE_AFTER":
                 STATE.before_after = not STATE.before_after
             elif act == "CLEAR_BOX":
-                STATE.refine_box_uv = None
-                _save_state_to_scene(context.scene)
+                cur = STATE.get_active_layer()
+                if _is_refine_frame(cur) and 1 <= STATE.active_layer_idx < len(STATE.layers):
+                    STATE.layers.pop(STATE.active_layer_idx)
+                    STATE.active_layer_idx = min(STATE.active_layer_idx, len(STATE.layers) - 1)
+                    _save_state_to_scene(context.scene)
+                    _sync_state_to_ui_props(context.scene)
             context.region.tag_redraw()
             return {"FINISHED"}
 
@@ -3181,6 +3683,7 @@ if bpy is not None:
             STATE.layers.append(lyr)
             STATE.active_layer_idx = len(STATE.layers) - 1
             _save_state_to_scene(context.scene)
+            _sync_state_to_ui_props(context.scene)
             if STATE.auto_sync_comp:
                 sync_compositor_graph(context.scene, STATE)
             _tag_redraw_all()
@@ -3310,6 +3813,9 @@ if bpy is not None:
                     filename_prefix=job.get("filename_prefix", ""),
                     variants=found,
                     active_variant=len(found) - 1,
+                    pending_confirm=True,
+                    refine_stage="REVIEW",
+                    home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
                 )
                 STATE.layers.append(lyr)
                 STATE.active_layer_idx = len(STATE.layers) - 1
@@ -3318,8 +3824,14 @@ if bpy is not None:
                 lyr["variants"] = found
                 lyr["active_variant"] = len(found) - 1
                 lyr["filepath"] = abs_p
+                if lyr.get("refine_stage") == "GENERATING":
+                    lyr["refine_stage"] = "REVIEW"
+                    lyr["pending_confirm"] = True
+                if not lyr.get("home_bbox_uv"):
+                    lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
 
             _save_state_to_scene(context.scene)
+            _sync_state_to_ui_props(context.scene)
             if STATE.auto_sync_comp:
                 sync_compositor_graph(context.scene, STATE)
             _tag_redraw_all()
@@ -3351,167 +3863,48 @@ if bpy is not None:
 
     class DUMB_IR_OT_submit_refine(bpy.types.Operator):
         bl_idname = "dumb_ir.submit_refine"
-        bl_label = "Refine Area with ComfyUI"
-        bl_description = "Crop the selected area and send to ComfyUI (Direct Server or Deadline Farm)"
+        bl_label = "Refine Active Frame"
+        bl_description = "Crop the active Refine Frame and send to ComfyUI (Direct Server or Deadline Farm)"
 
-        backend: EnumProperty(
-            name="Backend",
-            items=[
-                ("COMFY_DIRECT", "ComfyUI Server (Direct)", "Send directly to a running ComfyUI HTTP server and auto-load results"),
-                ("DEADLINE", "Deadline Farm", "Submit parallel tasks to Thinkbox Deadline"),
-            ],
-            default="COMFY_DIRECT",
-        )
-        comfy_url: StringProperty(name="ComfyUI URL", default="http://127.0.0.1:8188")
-        direct_outputs: IntProperty(name="Outputs (Batch)", default=2, min=1, max=20)
-        preset: EnumProperty(name="Preset", items=_get_preset_items)
-        prompt: StringProperty(name="Edit Instruction", default="")
-        ref_image_path: StringProperty(name="Reference Image (<Picture 2>)", subtype="FILE_PATH", default="")
-        match_crop_size: BoolProperty(
-            name="Match Crop Pixel Size",
-            description="Generate at the crop's native pixel size (nearest valid model multiple) instead of Target Megapixels",
-            default=False,
-        )
-        megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=0.05, max=24.0)
-        steps: IntProperty(name="Steps", default=4, min=1, max=50)
-        cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
-        enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
-        feather: FloatProperty(name="Edge Feather (px)", default=24.0, min=0.0, max=200.0)
-        output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="")
-        filename_prefix: StringProperty(name="Filename Prefix", default="")
-        num_tasks: IntProperty(name="Tasks", default=1, min=1, max=50)
-        batch_size: IntProperty(name="Batch Size", default=1, min=1, max=20)
-        seed_mode: EnumProperty(
-            name="Seed Mode",
-            items=[
-                ("randomize", "Randomize", ""),
-                ("increment", "Increment", ""),
-                ("fixed", "Fixed", ""),
-            ],
-            default="randomize",
-        )
-        base_seed: IntProperty(name="Base Seed", default=42, min=0, max=2147483647)
-        deadline_pool: EnumProperty(name="Pool", items=_get_pool_items)
-        job_priority: IntProperty(name="Priority", default=50, min=1, max=100)
-
-        def invoke(self, context, event):
-            if not STATE.has_canvas() or STATE.refine_box_uv is None:
-                self.report({"ERROR"}, "Draw a Refine Box on the canvas first.")
+        def execute(self, context):
+            if not STATE.has_canvas():
+                self.report({"ERROR"}, "Open a base image first.")
+                return {"CANCELLED"}
+            act = STATE.get_active_layer()
+            if not _is_refine_frame(act):
+                self.report({"ERROR"}, "Select an empty Refine Frame layer first (draw one with B).")
+                return {"CANCELLED"}
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            if ir_p is None:
                 return {"CANCELLED"}
 
             _refresh_preset_cache()
-            prefs = _load_comfy_user_prefs()
-            if prefs.get("backend") in ("COMFY_DIRECT", "DEADLINE"):
-                self.backend = prefs["backend"]
-            if prefs.get("comfy_url"):
-                self.comfy_url = prefs["comfy_url"]
-            if prefs.get("direct_outputs"):
-                self.direct_outputs = int(prefs["direct_outputs"])
-            if "match_crop_size" in prefs:
-                self.match_crop_size = bool(prefs["match_crop_size"])
-            if not self.output_dir and prefs.get("output_dir"):
-                self.output_dir = prefs["output_dir"]
-            if prefs.get("priority"):
-                self.job_priority = int(prefs["priority"])
-            pool = prefs.get("pool")
-            if pool and pool in {x[0] for x in _get_pool_items(self, context)}:
-                self.deadline_pool = pool
-
-            stamp = datetime.datetime.now().strftime("%H%M%S")
-            self.filename_prefix = f"refine_{stamp}"
-
-            preset_obj = _PRESET_OBJECTS.get(self.preset)
-            if preset_obj and os.path.isfile(preset_obj.get("workflow_path", "")) and not self.prompt:
-                try:
-                    with open(preset_obj["workflow_path"], "r", encoding="utf-8") as f:
-                        wf_data = json.load(f)
-                    defs = extract_preset_defaults(wf_data, preset_obj)
-                    self.prompt = defs.get("prompt", "")
-                except Exception:
-                    pass
-
-            try:
-                return context.window_manager.invoke_props_dialog(self, width=480, confirm_text="Submit")
-            except TypeError:
-                return context.window_manager.invoke_props_dialog(self, width=480)
-
-        def draw(self, context):
-            layout = self.layout
-            px0, py0, px1, py1 = uv_to_pixel_bbox(STATE.refine_box_uv, STATE.canvas_w, STATE.canvas_h)
-            cw, ch = px1 - px0, py1 - py0
-            eff_mp = crop_megapixels(cw, ch) if self.match_crop_size else self.megapixels
-            out_dims = compute_output_dimensions(cw, ch, eff_mp)
-
-            box = layout.box()
-            info = f"Crop Region: {cw} x {ch} px  (at {px0},{py0})"
-            if out_dims:
-                info += f"  ->  ComfyUI: {out_dims[0]} x {out_dims[1]} px"
-            box.label(text=info, icon="IMAGE_PLANE")
-
-            layout.prop(self, "backend", expand=True)
-            layout.prop(self, "preset")
-            layout.prop(self, "prompt")
-            layout.prop(self, "ref_image_path")
-
-            layout.prop(self, "match_crop_size")
-            row = layout.row(align=True)
-            sub_mp = row.row(align=True)
-            sub_mp.enabled = not self.match_crop_size
-            sub_mp.prop(self, "megapixels")
-            preset_obj = _PRESET_OBJECTS.get(self.preset)
-            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
-            if "enable_pe" in extra_keys:
-                row.prop(self, "enable_pe")
-            if "steps" in extra_keys or "cfg" in extra_keys:
-                row2 = layout.row(align=True)
-                if "steps" in extra_keys:
-                    row2.prop(self, "steps")
-                if "cfg" in extra_keys:
-                    row2.prop(self, "cfg")
-            layout.prop(self, "feather")
-
-            box = layout.box()
-            is_in_wf_batch = bool(preset_obj and preset_obj.get("prompt_batch"))
-            if is_in_wf_batch:
-                box.label(
-                    text="In-Workflow JSON Batch: generates all variations in 1 pass (no model reload)",
-                    icon="INFO",
-                )
-            if self.backend == "COMFY_DIRECT":
-                row = box.row(align=True)
-                row.prop(self, "comfy_url")
-                op = row.operator("dumb_ir.test_comfy_server", text="Test", icon="LINKED")
-                op.server_url = self.comfy_url
-                box.prop(self, "output_dir", text="Local Output (Optional)")
-                box.prop(self, "filename_prefix")
-                row = box.row(align=True)
-                row.prop(self, "direct_outputs")
-                row.prop(self, "seed_mode")
-                if self.seed_mode in ("increment", "fixed"):
-                    box.prop(self, "base_seed")
-            else:
-                box.prop(self, "output_dir")
-                box.prop(self, "filename_prefix")
-                row = box.row(align=True)
-                row.prop(self, "num_tasks")
-                row.prop(self, "batch_size")
-                row = box.row(align=True)
-                row.prop(self, "seed_mode")
-                if self.seed_mode in ("increment", "fixed"):
-                    row.prop(self, "base_seed")
-                row = box.row(align=True)
-                row.prop(self, "deadline_pool")
-                row.operator("dumb_ir.refresh_pools", text="", icon="FILE_REFRESH")
-                box.prop(self, "job_priority", slider=True)
-
-        def execute(self, context):
-            preset = _PRESET_OBJECTS.get(self.preset)
+            preset_id = ir_p.submit_preset
+            preset = _PRESET_OBJECTS.get(preset_id)
             if not preset:
                 self.report({"ERROR"}, "No valid ComfyUI preset selected.")
                 return {"CANCELLED"}
 
-            raw_out_dir = (self.output_dir or "").strip()
-            if self.backend == "COMFY_DIRECT":
+            backend = ir_p.submit_backend
+            comfy_url = ir_p.comfy_url
+            prompt_text = ir_p.submit_prompt
+            ref_image_path = ir_p.submit_ref_image_path
+            match_crop_size = bool(ir_p.submit_match_crop_size)
+            megapixels = float(ir_p.submit_megapixels)
+            steps = int(ir_p.submit_steps)
+            cfg = float(ir_p.submit_cfg)
+            enable_pe = bool(ir_p.submit_enable_pe)
+            feather = float(ir_p.submit_feather)
+            raw_out_dir = (ir_p.submit_output_dir or "").strip()
+            direct_outputs = max(1, int(ir_p.submit_direct_outputs))
+            num_tasks = max(1, int(ir_p.submit_num_tasks))
+            batch_size = max(1, int(ir_p.submit_batch_size))
+            seed_mode = ir_p.submit_seed_mode
+            base_seed = int(ir_p.submit_base_seed)
+            deadline_pool = ir_p.submit_deadline_pool
+            job_priority = int(ir_p.submit_job_priority)
+
+            if backend == "COMFY_DIRECT":
                 if raw_out_dir:
                     out_dir = os.path.normpath(bpy.path.abspath(raw_out_dir))
                 elif bpy.data.filepath:
@@ -3530,9 +3923,10 @@ if bpy is not None:
                 self.report({"ERROR"}, f"Cannot access Output Folder '{out_dir}': {exc}")
                 return {"CANCELLED"}
 
-            bbox_uv = list(STATE.refine_box_uv)
+            bbox_uv = list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
             px0, py0, px1, py1 = uv_to_pixel_bbox(bbox_uv, STATE.canvas_w, STATE.canvas_h)
-            prefix = (self.filename_prefix or f"refine_{int(time.time())}").strip()
+            stamp = datetime.datetime.now().strftime("%H%M%S")
+            prefix = (ir_p.submit_filename_prefix or f"refine_{stamp}").strip()
 
             try:
                 with open(preset["workflow_path"], "r", encoding="utf-8") as f:
@@ -3546,49 +3940,64 @@ if bpy is not None:
                 out_spec = preset.get("output") or {}
                 out_node_ids = [str(out_spec["node_id"])] if out_spec.get("node_id") else None
 
-                if self.backend == "COMFY_DIRECT":
-                    ok, msg = comfy_test_connection(self.comfy_url, timeout=4)
+                max_flat_idx = max(0, STATE.active_layer_idx - 1)
+                canvas_arr = flatten_canvas_rgba(STATE, context.scene, max_layer_index=max_flat_idx)
+                crop_arr = canvas_arr[py0:py1, px0:px1, :]
+
+                def _lock_active_frame():
+                    act["home_bbox_uv"] = list(bbox_uv)
+                    act["refine_stage"] = "GENERATING"
+                    act["feather"] = feather
+                    act["prompt"] = prompt_text
+                    act["filename_prefix"] = prefix
+                    act["output_dir"] = out_dir
+                    if act.get("name", "").startswith("Refine Frame"):
+                        short_p = (prompt_text or "Refine").strip()
+                        if len(short_p) > 22:
+                            short_p = short_p[:19] + "..."
+                        act["name"] = f"Refine: {short_p}"
+
+                if backend == "COMFY_DIRECT":
+                    ok, msg = comfy_test_connection(comfy_url, timeout=4)
                     if not ok:
-                        self.report({"ERROR"}, f"Cannot reach ComfyUI at {self.comfy_url}: {msg}")
+                        self.report({"ERROR"}, f"Cannot reach ComfyUI at {comfy_url}: {msg}")
                         return {"CANCELLED"}
 
                     tmp_dir = tempfile.mkdtemp(prefix="ir_direct_")
-                    canvas_arr = flatten_canvas_rgba(STATE, context.scene)
-                    crop_arr = canvas_arr[py0:py1, px0:px1, :]
                     crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
                     _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
 
                     staged_images = [crop_png]
                     ref_filenames = []
-                    if self.ref_image_path and self.ref_image_path.strip():
-                        abs_ref = os.path.normpath(bpy.path.abspath(self.ref_image_path))
+                    if ref_image_path and ref_image_path.strip():
+                        abs_ref = os.path.normpath(bpy.path.abspath(ref_image_path))
                         if not os.path.isfile(abs_ref):
                             shutil.rmtree(tmp_dir, ignore_errors=True)
-                            raise ValueError(f"Reference image not found: {self.ref_image_path}")
+                            raise ValueError(f"Reference image not found: {ref_image_path}")
                         ref_dest = os.path.join(tmp_dir, f"pic2_{os.path.basename(abs_ref)}")
                         shutil.copy2(abs_ref, ref_dest)
                         staged_images.append(ref_dest)
                         ref_filenames.append(os.path.basename(ref_dest))
 
                     is_in_wf_batch = bool(preset.get("prompt_batch"))
-                    total_outputs = max(1, int(self.direct_outputs))
-                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if self.match_crop_size else float(self.megapixels)
+                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if match_crop_size else megapixels
                     api_wf = build_patched_api_workflow(
                         wf_data=wf_data,
                         preset=preset,
-                        prompt_text=self.prompt,
+                        prompt_text=prompt_text,
                         source_image_filename=os.path.basename(crop_png),
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
                             "megapixels": eff_mp,
-                            "enable_pe": bool(self.enable_pe),
-                            "steps": int(self.steps),
-                            "cfg": float(self.cfg),
+                            "enable_pe": enable_pe,
+                            "steps": steps,
+                            "cfg": cfg,
                         },
-                        batch_count=total_outputs if is_in_wf_batch else None,
+                        batch_count=direct_outputs if is_in_wf_batch else None,
                     )
 
+                    _lock_active_frame()
                     jid = uuid.uuid4().hex[:10]
                     job_rec = {
                         "id": jid,
@@ -3598,33 +4007,33 @@ if bpy is not None:
                         "bbox_uv": bbox_uv,
                         "bbox_px": [px0, py0, px1, py1],
                         "canvas_size": [STATE.canvas_w, STATE.canvas_h],
-                        "feather": float(self.feather),
-                        "prompt": self.prompt,
-                        "expected_count": total_outputs,
+                        "feather": feather,
+                        "prompt": prompt_text,
+                        "expected_count": direct_outputs,
                         "submitted_at": time.time(),
-                        "layer_id": "",
+                        "layer_id": act["id"],
                         "found_files": [],
                         "is_active_direct": True,
                         "status_text": "Queued...",
                     }
                     STATE.pending_jobs.append(job_rec)
-                    STATE.refine_box_uv = None
-                    STATE.status_msg = f"Direct ComfyUI: {prefix} ({total_outputs} output(s))"
+                    STATE.status_msg = f"Direct ComfyUI: {prefix} ({direct_outputs} output(s))"
                     _save_comfy_user_prefs(
-                        raw_out_dir, self.deadline_pool, self.job_priority,
-                        backend=self.backend, comfy_url=self.comfy_url,
-                        direct_outputs=total_outputs, match_crop_size=self.match_crop_size,
+                        raw_out_dir, deadline_pool, job_priority,
+                        backend=backend, comfy_url=comfy_url,
+                        direct_outputs=direct_outputs, match_crop_size=match_crop_size,
                     )
                     _save_state_to_scene(context.scene)
+                    _sync_state_to_ui_props(context.scene)
 
                     worker_spec = {
                         "id": jid,
-                        "server_url": self.comfy_url,
+                        "server_url": comfy_url,
                         "api_prompt": api_wf,
                         "output_dir": out_dir,
-                        "num_outputs": 1 if is_in_wf_batch else total_outputs,
-                        "seed_mode": self.seed_mode,
-                        "base_seed": int(self.base_seed),
+                        "num_outputs": 1 if is_in_wf_batch else direct_outputs,
+                        "seed_mode": seed_mode,
+                        "base_seed": base_seed,
                         "seed_targets": seed_targets,
                         "filename_prefix": prefix,
                         "output_node_ids": out_node_ids,
@@ -3634,7 +4043,7 @@ if bpy is not None:
                     threading.Thread(target=_run_direct_comfy_worker, args=(worker_spec,), daemon=True).start()
                     _ensure_direct_worker_timer()
                     _tag_redraw_all()
-                    self.report({"INFO"}, f"Sent '{prefix}' ({total_outputs} output(s)) to ComfyUI at {self.comfy_url}")
+                    self.report({"INFO"}, f"Sent '{prefix}' ({direct_outputs} output(s)) to ComfyUI at {comfy_url}")
                     return {"FINISHED"}
 
                 # --- Deadline Farm Backend ---
@@ -3644,40 +4053,36 @@ if bpy is not None:
                     return {"CANCELLED"}
 
                 with tempfile.TemporaryDirectory(prefix="ir_comfy_") as tmp_dir:
-                    canvas_arr = flatten_canvas_rgba(STATE, context.scene)
-                    crop_arr = canvas_arr[py0:py1, px0:px1, :]
                     crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
                     _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
 
                     staged_images = [crop_png]
                     ref_filenames = []
-                    if self.ref_image_path and self.ref_image_path.strip():
-                        abs_ref = os.path.normpath(bpy.path.abspath(self.ref_image_path))
+                    if ref_image_path and ref_image_path.strip():
+                        abs_ref = os.path.normpath(bpy.path.abspath(ref_image_path))
                         if not os.path.isfile(abs_ref):
-                            raise ValueError(f"Reference image not found: {self.ref_image_path}")
+                            raise ValueError(f"Reference image not found: {ref_image_path}")
                         ref_dest = os.path.join(tmp_dir, f"pic2_{os.path.basename(abs_ref)}")
                         shutil.copy2(abs_ref, ref_dest)
                         staged_images.append(ref_dest)
                         ref_filenames.append(os.path.basename(ref_dest))
 
                     is_in_wf_batch = bool(preset.get("prompt_batch"))
-                    num_tasks = max(1, int(self.num_tasks))
-                    batch_size = max(1, int(self.batch_size))
                     total_outputs = num_tasks * batch_size
-                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if self.match_crop_size else float(self.megapixels)
+                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if match_crop_size else megapixels
 
                     api_wf = build_patched_api_workflow(
                         wf_data=wf_data,
                         preset=preset,
-                        prompt_text=self.prompt,
+                        prompt_text=prompt_text,
                         source_image_filename=os.path.basename(crop_png),
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
                             "megapixels": eff_mp,
-                            "enable_pe": bool(self.enable_pe),
-                            "steps": int(self.steps),
-                            "cfg": float(self.cfg),
+                            "enable_pe": enable_pe,
+                            "steps": steps,
+                            "cfg": cfg,
                         },
                         batch_count=batch_size if is_in_wf_batch else None,
                     )
@@ -3699,8 +4104,8 @@ if bpy is not None:
                         else:
                             f.write(f"Frames=1-{total_outputs}\n")
                             f.write(f"ChunkSize={batch_size}\n")
-                        f.write(f"Priority={int(self.job_priority)}\n")
-                        f.write(f"Pool={self.deadline_pool}\n")
+                        f.write(f"Priority={job_priority}\n")
+                        f.write(f"Pool={deadline_pool}\n")
                         f.write(f"OutputDirectory0={out_dir}\n")
 
                     out_node_ids_str = str(out_spec.get("node_id", "")) if out_spec.get("node_id") else ""
@@ -3708,8 +4113,8 @@ if bpy is not None:
                         f.write("WorkflowFile=workflow_api.json\n")
                         f.write(f"OutputDirectory={out_dir}\n")
                         f.write(f"FilenamePrefix={prefix}\n")
-                        f.write(f"SeedMode={self.seed_mode}\n")
-                        f.write(f"BaseSeed={int(self.base_seed)}\n")
+                        f.write(f"SeedMode={seed_mode}\n")
+                        f.write(f"BaseSeed={base_seed}\n")
                         if seed_targets:
                             f.write(f"SeedTargetsJson={json.dumps(seed_targets)}\n")
                         if out_node_ids_str:
@@ -3747,8 +4152,8 @@ if bpy is not None:
                                 "bbox_uv": bbox_uv,
                                 "bbox_px": [px0, py0, px1, py1],
                                 "canvas_size": [STATE.canvas_w, STATE.canvas_h],
-                                "feather": float(self.feather),
-                                "prompt": self.prompt,
+                                "feather": feather,
+                                "prompt": prompt_text,
                                 "filename_prefix": prefix,
                             },
                             f,
@@ -3757,6 +4162,7 @@ if bpy is not None:
                 except Exception:
                     pass
 
+                _lock_active_frame()
                 STATE.pending_jobs.append({
                     "id": uuid.uuid4().hex[:10],
                     "job_id": job_id,
@@ -3765,20 +4171,20 @@ if bpy is not None:
                     "bbox_uv": bbox_uv,
                     "bbox_px": [px0, py0, px1, py1],
                     "canvas_size": [STATE.canvas_w, STATE.canvas_h],
-                    "feather": float(self.feather),
-                    "prompt": self.prompt,
+                    "feather": feather,
+                    "prompt": prompt_text,
                     "expected_count": total_outputs,
                     "submitted_at": time.time(),
-                    "layer_id": "",
+                    "layer_id": act["id"],
                     "found_files": [],
                 })
-                STATE.refine_box_uv = None
                 STATE.status_msg = f"Submitted {prefix} ({total_outputs} outputs)"
                 _save_comfy_user_prefs(
-                    out_dir, self.deadline_pool, self.job_priority,
-                    backend=self.backend, comfy_url=self.comfy_url, match_crop_size=self.match_crop_size,
+                    out_dir, deadline_pool, job_priority,
+                    backend=backend, comfy_url=comfy_url, match_crop_size=match_crop_size,
                 )
                 _save_state_to_scene(context.scene)
+                _sync_state_to_ui_props(context.scene)
                 _ensure_auto_check_timer()
                 _tag_redraw_all()
                 self.report({"INFO"}, f"Submitted ComfyUI refine job '{prefix}' (JobID: {job_id or 'unknown'})")
@@ -3793,9 +4199,10 @@ if bpy is not None:
     # -----------------------------------------------------------------------
 
     _SYNCING_UI_PROPS = False
+    _SUBMIT_PREFS_LOADED = False
 
     def _sync_state_to_ui_props(scene=None):
-        global _SYNCING_UI_PROPS
+        global _SYNCING_UI_PROPS, _SUBMIT_PREFS_LOADED
         sc = scene or getattr(bpy.context, "scene", None)
         if sc is None or not hasattr(sc, "dumb_ir"):
             return
@@ -3810,8 +4217,14 @@ if bpy is not None:
                 item.kind = lyr.get("kind", "IMAGE")
                 item.visible = bool(lyr.get("visible", True))
                 item.pending_confirm = bool(lyr.get("pending_confirm", False))
+                item.refine_stage = lyr.get("refine_stage", "")
+                item.locked = _is_layer_transform_locked(lyr)
                 vs = lyr.get("variants", [])
-                if item.kind == "REFINE" and len(vs) > 1:
+                if item.refine_stage == "FRAME":
+                    item.variant_info = "Frame"
+                elif item.refine_stage == "GENERATING":
+                    item.variant_info = "Generating..."
+                elif item.kind == "REFINE" and len(vs) > 1:
                     vi = max(0, min(len(vs) - 1, int(lyr.get("active_variant", 0))))
                     item.variant_info = f"{vi + 1}/{len(vs)}"
                 else:
@@ -3824,6 +4237,19 @@ if bpy is not None:
                     ir_p.active_blend_mode = act.get("blend_mode", "NORMAL")
                     ir_p.active_opacity = float(act.get("opacity", 1.0))
                     ir_p.active_feather = float(act.get("feather", 0.0))
+                    if STATE.has_canvas():
+                        u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                        ua, ub = min(u0, u1), max(u0, u1)
+                        va, vb = min(v0, v1), max(v0, v1)
+                        w_px = max(1.0, (ub - ua) * STATE.canvas_w)
+                        h_px = max(1.0, (vb - va) * STATE.canvas_h)
+                        ref_w, ref_h = _get_layer_ref_size_px(act, sc)
+                        ir_p.transform_x = ua * STATE.canvas_w
+                        ir_p.transform_y = va * STATE.canvas_h
+                        ir_p.transform_w = w_px
+                        ir_p.transform_h = h_px
+                        ir_p.transform_scale_x = (w_px / max(1.0, ref_w)) * 100.0
+                        ir_p.transform_scale_y = (h_px / max(1.0, ref_h)) * 100.0
             else:
                 ir_p.active_layer_index = 0
 
@@ -3834,6 +4260,27 @@ if bpy is not None:
             ir_p.before_after = bool(STATE.before_after)
             ir_p.auto_check_outputs = bool(STATE.auto_check_outputs)
             ir_p.auto_sync_comp = bool(STATE.auto_sync_comp)
+            prefs = _load_comfy_user_prefs()
+            if not ir_p.comfy_url and prefs.get("comfy_url"):
+                ir_p.comfy_url = prefs["comfy_url"]
+            if not ir_p.comfy_models_dir and prefs.get("comfy_models_dir"):
+                ir_p.comfy_models_dir = prefs["comfy_models_dir"]
+            if not _SUBMIT_PREFS_LOADED:
+                if prefs.get("backend") in ("COMFY_DIRECT", "DEADLINE"):
+                    ir_p.submit_backend = prefs["backend"]
+                if prefs.get("direct_outputs"):
+                    ir_p.submit_direct_outputs = int(prefs["direct_outputs"])
+                if "match_crop_size" in prefs:
+                    ir_p.submit_match_crop_size = bool(prefs["match_crop_size"])
+                if not ir_p.submit_output_dir and prefs.get("output_dir"):
+                    ir_p.submit_output_dir = prefs["output_dir"]
+                if prefs.get("priority"):
+                    ir_p.submit_job_priority = int(prefs["priority"])
+                pool = prefs.get("pool")
+                if pool and pool in {x[0] for x in _get_pool_items(ir_p, bpy.context)}:
+                    ir_p.submit_deadline_pool = pool
+                _sync_prompt_templates_to_scene(sc)
+                _SUBMIT_PREFS_LOADED = True
         except Exception:
             pass
         finally:
@@ -3899,6 +4346,110 @@ if bpy is not None:
         _save_state_to_scene(context.scene)
         _tag_redraw_all()
 
+    def _get_layer_ref_size_px(lyr, scene=None):
+        if lyr is None or not STATE.has_canvas():
+            return (1.0, 1.0)
+        home = lyr.get("home_bbox_uv")
+        if home and len(home) == 4:
+            return (
+                max(1.0, abs(home[2] - home[0]) * STATE.canvas_w),
+                max(1.0, abs(home[3] - home[1]) * STATE.canvas_h),
+            )
+        _tex, lw, lh = STATE.get_layer_texture(lyr, scene=scene)
+        if lw > 0 and lh > 0:
+            return (float(lw), float(lh))
+        return (max(1.0, float(STATE.canvas_w)), max(1.0, float(STATE.canvas_h)))
+
+    def _apply_transform_bbox(context, lyr, new_bbox_uv):
+        ua, ub = min(new_bbox_uv[0], new_bbox_uv[2]), max(new_bbox_uv[0], new_bbox_uv[2])
+        va, vb = min(new_bbox_uv[1], new_bbox_uv[3]), max(new_bbox_uv[1], new_bbox_uv[3])
+        if _is_refine_frame(lyr):
+            bw = min(1.0, max(1e-4, ub - ua))
+            bh = min(1.0, max(1e-4, vb - va))
+            ua = max(0.0, min(1.0 - bw, ua))
+            va = max(0.0, min(1.0 - bh, va))
+            ub, vb = ua + bw, va + bh
+        lyr["bbox_uv"] = [ua, va, ub, vb]
+        _save_state_to_scene(context.scene)
+        _sync_state_to_ui_props(context.scene)
+        if STATE.auto_sync_comp and not _is_refine_frame(lyr):
+            sync_compositor_graph(context.scene, STATE)
+        _tag_redraw_all()
+
+    def _on_ui_transform_pos_changed(self, context):
+        if _SYNCING_UI_PROPS or not STATE.has_canvas():
+            return
+        act = STATE.get_active_layer()
+        if act is None or _is_layer_transform_locked(act):
+            return
+        u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+        bw = abs(u1 - u0)
+        bh = abs(v1 - v0)
+        nu0 = float(self.transform_x) / max(1.0, float(STATE.canvas_w))
+        nv0 = float(self.transform_y) / max(1.0, float(STATE.canvas_h))
+        _apply_transform_bbox(context, act, [nu0, nv0, nu0 + bw, nv0 + bh])
+
+    def _on_ui_transform_size_changed(self, context, axis):
+        if _SYNCING_UI_PROPS or not STATE.has_canvas():
+            return
+        act = STATE.get_active_layer()
+        if act is None or _is_layer_transform_locked(act):
+            return
+        u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+        cur_w = max(1.0, abs(u1 - u0) * STATE.canvas_w)
+        cur_h = max(1.0, abs(v1 - v0) * STATE.canvas_h)
+        nw_px = max(1.0, float(self.transform_w))
+        nh_px = max(1.0, float(self.transform_h))
+        if self.transform_lock_aspect:
+            if axis == "W":
+                nh_px = max(1.0, nw_px * (cur_h / cur_w))
+            else:
+                nw_px = max(1.0, nh_px * (cur_w / cur_h))
+        cx = (u0 + u1) * 0.5
+        cy = (v0 + v1) * 0.5
+        bw = nw_px / max(1.0, float(STATE.canvas_w))
+        bh = nh_px / max(1.0, float(STATE.canvas_h))
+        _apply_transform_bbox(context, act, [cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5])
+
+    def _on_ui_transform_scale_changed(self, context, axis):
+        if _SYNCING_UI_PROPS or not STATE.has_canvas():
+            return
+        act = STATE.get_active_layer()
+        if act is None or _is_layer_transform_locked(act):
+            return
+        ref_w, ref_h = _get_layer_ref_size_px(act, context.scene)
+        sx = max(0.01, float(self.transform_scale_x) / 100.0)
+        sy = max(0.01, float(self.transform_scale_y) / 100.0)
+        if self.transform_lock_aspect:
+            if axis == "X":
+                sy = sx
+            else:
+                sx = sy
+        u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+        cx = (u0 + u1) * 0.5
+        cy = (v0 + v1) * 0.5
+        bw = max(1.0, ref_w * sx) / max(1.0, float(STATE.canvas_w))
+        bh = max(1.0, ref_h * sy) / max(1.0, float(STATE.canvas_h))
+        _apply_transform_bbox(context, act, [cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5])
+
+    def _on_ui_transform_toggle_changed(self, context):
+        _tag_redraw_all()
+
+    def _on_ui_server_changed(self, context):
+        if _SYNCING_UI_PROPS:
+            return
+        prefs = _load_comfy_user_prefs()
+        _save_comfy_user_prefs(
+            prefs.get("output_dir", ""),
+            prefs.get("pool", "none"),
+            prefs.get("priority", 50),
+            comfy_url=self.comfy_url,
+            comfy_models_dir=self.comfy_models_dir,
+        )
+
+    class DUMB_IR_PromptTemplateItem(bpy.types.PropertyGroup):
+        text: StringProperty(name="Prompt", default="", update=_on_ui_prompt_template_text_update)
+
     class DUMB_IR_LayerUIItem(bpy.types.PropertyGroup):
         layer_id: StringProperty(default="")
         name: StringProperty(name="Name", default="Layer", update=_on_ui_item_name_update)
@@ -3906,10 +4457,124 @@ if bpy is not None:
         visible: BoolProperty(name="Visible", default=True, update=_on_ui_item_visible_update)
         variant_info: StringProperty(default="")
         pending_confirm: BoolProperty(default=False)
+        refine_stage: StringProperty(default="")
+        locked: BoolProperty(default=False)
 
     class DUMB_IR_SceneProps(bpy.types.PropertyGroup):
         layers: CollectionProperty(type=DUMB_IR_LayerUIItem)
         active_layer_index: IntProperty(name="Active Layer", default=0, update=_on_ui_active_layer_changed)
+        submit_backend: EnumProperty(
+            name="Backend",
+            items=[
+                ("COMFY_DIRECT", "ComfyUI Server (Direct)", "Send directly to a running ComfyUI HTTP server and auto-load results"),
+                ("DEADLINE", "Deadline Farm", "Submit parallel tasks to Thinkbox Deadline"),
+            ],
+            default="COMFY_DIRECT",
+        )
+        submit_preset: EnumProperty(name="Preset", items=_get_preset_items)
+        submit_prompt: StringProperty(name="Edit Instruction", default="")
+        submit_ref_image_path: StringProperty(name="Reference Image (<Picture 2>)", subtype="FILE_PATH", default="")
+        submit_match_crop_size: BoolProperty(
+            name="Match Crop Pixel Size",
+            description="Generate at the crop's native pixel size (nearest valid model multiple) instead of Target Megapixels",
+            default=False,
+        )
+        submit_megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=0.05, max=24.0)
+        submit_steps: IntProperty(name="Steps", default=4, min=1, max=50)
+        submit_cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
+        submit_enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
+        submit_feather: FloatProperty(name="Edge Feather (px)", default=24.0, min=0.0, max=200.0)
+        submit_output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="")
+        submit_filename_prefix: StringProperty(name="Filename Prefix", default="")
+        submit_direct_outputs: IntProperty(name="Outputs (Batch)", default=2, min=1, max=20)
+        submit_num_tasks: IntProperty(name="Tasks", default=1, min=1, max=50)
+        submit_batch_size: IntProperty(name="Batch Size", default=1, min=1, max=20)
+        submit_seed_mode: EnumProperty(
+            name="Seed Mode",
+            items=[
+                ("randomize", "Randomize", ""),
+                ("increment", "Increment", ""),
+                ("fixed", "Fixed", ""),
+            ],
+            default="randomize",
+        )
+        submit_base_seed: IntProperty(name="Base Seed", default=42, min=0, max=2147483647)
+        submit_deadline_pool: EnumProperty(name="Pool", items=_get_pool_items)
+        submit_job_priority: IntProperty(name="Priority", default=50, min=1, max=100)
+        prompt_templates: CollectionProperty(type=DUMB_IR_PromptTemplateItem)
+        active_prompt_template_index: IntProperty(name="Active Prompt Template", default=0)
+        show_prompt_templates: BoolProperty(name="Prompt Templates", default=True)
+        show_transform_controls: BoolProperty(
+            name="Show Transform Controls",
+            description="Show bounding box transform handles on the active layer in Select mode",
+            default=True,
+            update=_on_ui_transform_toggle_changed,
+        )
+        transform_lock_aspect: BoolProperty(
+            name="Lock Aspect Ratio",
+            description="Maintain proportions when scaling (hold Shift in viewport to temporarily toggle)",
+            default=True,
+        )
+        transform_x: FloatProperty(
+            name="X",
+            description="Layer left position in canvas pixels",
+            default=0.0,
+            step=100,
+            precision=1,
+            subtype="PIXEL",
+            update=_on_ui_transform_pos_changed,
+        )
+        transform_y: FloatProperty(
+            name="Y",
+            description="Layer bottom position in canvas pixels",
+            default=0.0,
+            step=100,
+            precision=1,
+            subtype="PIXEL",
+            update=_on_ui_transform_pos_changed,
+        )
+        transform_w: FloatProperty(
+            name="W",
+            description="Layer width in canvas pixels",
+            default=100.0,
+            min=1.0,
+            step=100,
+            precision=1,
+            subtype="PIXEL",
+            update=lambda s, c: _on_ui_transform_size_changed(s, c, "W"),
+        )
+        transform_h: FloatProperty(
+            name="H",
+            description="Layer height in canvas pixels",
+            default=100.0,
+            min=1.0,
+            step=100,
+            precision=1,
+            subtype="PIXEL",
+            update=lambda s, c: _on_ui_transform_size_changed(s, c, "H"),
+        )
+        transform_scale_x: FloatProperty(
+            name="Scale X",
+            description="Horizontal scale (%) relative to home or native image size",
+            default=100.0,
+            min=1.0,
+            max=2000.0,
+            step=100,
+            precision=1,
+            subtype="PERCENTAGE",
+            update=lambda s, c: _on_ui_transform_scale_changed(s, c, "X"),
+        )
+        transform_scale_y: FloatProperty(
+            name="Scale Y",
+            description="Vertical scale (%) relative to home or native image size",
+            default=100.0,
+            min=1.0,
+            max=2000.0,
+            step=100,
+            precision=1,
+            subtype="PERCENTAGE",
+            update=lambda s, c: _on_ui_transform_scale_changed(s, c, "Y"),
+        )
         active_blend_mode: EnumProperty(
             name="Blend",
             items=[(m[0], m[1], "") for m in BLEND_MODES],
@@ -3940,20 +4605,136 @@ if bpy is not None:
         before_after: BoolProperty(name="Before / After", default=False, update=_on_ui_option_changed)
         auto_check_outputs: BoolProperty(name="Auto-Check Outputs", default=True, update=_on_ui_option_changed)
         auto_sync_comp: BoolProperty(name="Auto-Sync Compositor", default=True, update=_on_ui_option_changed)
+        comfy_url: StringProperty(name="Server URL", default="http://127.0.0.1:8188", update=_on_ui_server_changed)
+        comfy_models_dir: StringProperty(
+            name="Models Folder",
+            description="Path to ComfyUI/models directory for one-click model downloads",
+            subtype="DIR_PATH",
+            default="",
+            update=_on_ui_server_changed,
+        )
+        check_preset: EnumProperty(name="Workflow", items=_get_preset_items)
 
     class DUMB_IR_UL_layers(bpy.types.UIList):
         def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
             if self.layout_type in {"DEFAULT", "COMPACT"}:
                 row = layout.row(align=True)
-                kind_icon = "RENDERLAYERS" if item.kind == "BASE" else ("SHADERFX" if item.kind == "REFINE" else "IMAGE_DATA")
+                if item.kind == "BASE":
+                    kind_icon = "RENDERLAYERS"
+                elif item.refine_stage == "FRAME":
+                    kind_icon = "SELECT_SET"
+                elif item.kind == "REFINE":
+                    kind_icon = "SHADERFX"
+                else:
+                    kind_icon = "IMAGE_DATA"
                 row.prop(item, "name", text="", emboss=False, icon=kind_icon)
                 if item.variant_info:
                     row.label(text=item.variant_info)
+                if item.locked and item.kind == "REFINE":
+                    row.label(text="", icon="LOCKED")
                 vis_icon = "HIDE_OFF" if item.visible else "HIDE_ON"
                 row.prop(item, "visible", text="", emboss=False, icon=vis_icon)
             elif self.layout_type == "GRID":
                 layout.alignment = "CENTER"
                 layout.label(text=item.name)
+
+    class DUMB_IR_UL_prompt_templates(bpy.types.UIList):
+        def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+            if self.layout_type in {"DEFAULT", "COMPACT"}:
+                row = layout.row(align=True)
+                row.prop(item, "text", text="", emboss=False)
+                op_use = row.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN", emboss=False)
+                op_use.action = "USE"
+                op_use.index = index
+                op_del = row.operator("dumb_ir.prompt_template_action", text="", icon="X", emboss=False)
+                op_del.action = "REMOVE"
+                op_del.index = index
+            elif self.layout_type == "GRID":
+                layout.alignment = "CENTER"
+                layout.label(text=item.text)
+
+    class DUMB_IR_OT_prompt_template_action(bpy.types.Operator):
+        bl_idname = "dumb_ir.prompt_template_action"
+        bl_label = "Prompt Template"
+        bl_options = {"INTERNAL"}
+
+        action: EnumProperty(
+            items=[
+                ("SAVE", "Save", ""),
+                ("USE", "Use", ""),
+                ("USE_ACTIVE", "Use Active", ""),
+                ("REMOVE", "Remove", ""),
+                ("REMOVE_ACTIVE", "Remove Active", ""),
+                ("MOVE_UP", "Move Up", ""),
+                ("MOVE_DOWN", "Move Down", ""),
+            ]
+        )
+        index: IntProperty(default=-1)
+
+        @classmethod
+        def description(cls, context, properties):
+            act = getattr(properties, "action", "")
+            return {
+                "SAVE": "Save current prompt to templates",
+                "USE": "Use this prompt template",
+                "USE_ACTIVE": "Use selected prompt template",
+                "REMOVE": "Remove prompt template",
+                "REMOVE_ACTIVE": "Remove selected prompt template",
+                "MOVE_UP": "Move template up",
+                "MOVE_DOWN": "Move template down",
+            }.get(act, "Manage prompt templates")
+
+        def execute(self, context):
+            scene = getattr(context, "scene", None)
+            if scene is None or not hasattr(scene, "dumb_ir"):
+                return {"CANCELLED"}
+            props = scene.dumb_ir
+            items = [it.text.strip() for it in props.prompt_templates if it.text.strip()]
+
+            if self.action == "SAVE":
+                txt = (props.submit_prompt or "").strip()
+                if not txt:
+                    self.report({"WARNING"}, "Enter an edit instruction first.")
+                    return {"CANCELLED"}
+                if txt in items:
+                    props.active_prompt_template_index = items.index(txt)
+                    self.report({"INFO"}, "Prompt is already saved in templates.")
+                else:
+                    items.append(txt)
+                    _save_prompt_templates(items)
+                    _sync_prompt_templates_to_scene(scene)
+                    props.active_prompt_template_index = max(0, len(props.prompt_templates) - 1)
+                    props.show_prompt_templates = True
+            elif self.action in ("USE", "USE_ACTIVE"):
+                idx = self.index if (self.action == "USE" and self.index >= 0) else props.active_prompt_template_index
+                if 0 <= idx < len(props.prompt_templates):
+                    props.submit_prompt = props.prompt_templates[idx].text
+                    props.active_prompt_template_index = idx
+            elif self.action in ("REMOVE", "REMOVE_ACTIVE"):
+                idx = self.index if (self.action == "REMOVE" and self.index >= 0) else props.active_prompt_template_index
+                if 0 <= idx < len(items):
+                    items.pop(idx)
+                    _save_prompt_templates(items)
+                    _sync_prompt_templates_to_scene(scene)
+                    if props.active_prompt_template_index >= len(props.prompt_templates):
+                        props.active_prompt_template_index = max(0, len(props.prompt_templates) - 1)
+            elif self.action == "MOVE_UP":
+                idx = props.active_prompt_template_index
+                if 0 < idx < len(items):
+                    items[idx - 1], items[idx] = items[idx], items[idx - 1]
+                    _save_prompt_templates(items)
+                    _sync_prompt_templates_to_scene(scene)
+                    props.active_prompt_template_index = idx - 1
+            elif self.action == "MOVE_DOWN":
+                idx = props.active_prompt_template_index
+                if 0 <= idx < len(items) - 1:
+                    items[idx + 1], items[idx] = items[idx], items[idx + 1]
+                    _save_prompt_templates(items)
+                    _sync_prompt_templates_to_scene(scene)
+                    props.active_prompt_template_index = idx + 1
+
+            _tag_redraw_all()
+            return {"FINISHED"}
 
     class DUMB_IR_OT_toggle_before_after(bpy.types.Operator):
         bl_idname = "dumb_ir.toggle_before_after"
@@ -3997,7 +4778,39 @@ if bpy is not None:
                         job["layer_id"] = ""
                 STATE.layers.pop(idx)
                 STATE.active_layer_idx = min(idx, len(STATE.layers) - 1)
-            elif act_name == "RESET_BOUNDS" and act is not None and act.get("kind") != "BASE":
+            elif act_name == "ADD_FRAME":
+                if not STATE.has_canvas():
+                    return {"CANCELLED"}
+                frame_num = sum(1 for l in STATE.layers if l.get("kind") == "REFINE") + 1
+                lyr = _make_layer(
+                    name=f"Refine Frame {frame_num}",
+                    kind="REFINE",
+                    source_mode="FILE",
+                    filepath="",
+                    bbox_uv=[0.25, 0.25, 0.75, 0.75],
+                    opacity=1.0,
+                    blend_mode="NORMAL",
+                    feather=24.0,
+                    refine_stage="FRAME",
+                )
+                STATE.layers.append(lyr)
+                STATE.active_layer_idx = len(STATE.layers) - 1
+            elif act_name == "SNAP_HOME" and act is not None and act.get("home_bbox_uv") and not _is_layer_transform_locked(act):
+                act["bbox_uv"] = list(act["home_bbox_uv"])
+            elif act_name == "NATIVE_SIZE" and act is not None and not _is_layer_transform_locked(act) and STATE.has_canvas():
+                lw, lh = _get_layer_ref_size_px(act, context.scene)
+                u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                cx, cy = (u0 + u1) * 0.5, (v0 + v1) * 0.5
+                bw = lw / max(1.0, float(STATE.canvas_w))
+                bh = lh / max(1.0, float(STATE.canvas_h))
+                act["bbox_uv"] = [cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5]
+            elif act_name == "FIT_CANVAS" and act is not None and not _is_layer_transform_locked(act) and STATE.has_canvas():
+                lw, lh = _get_layer_ref_size_px(act, context.scene)
+                scale = min(STATE.canvas_w / max(1.0, lw), STATE.canvas_h / max(1.0, lh))
+                bw = (lw * scale) / max(1.0, float(STATE.canvas_w))
+                bh = (lh * scale) / max(1.0, float(STATE.canvas_h))
+                act["bbox_uv"] = [0.5 - bw * 0.5, 0.5 - bh * 0.5, 0.5 + bw * 0.5, 0.5 + bh * 0.5]
+            elif act_name == "RESET_BOUNDS" and act is not None and not _is_layer_transform_locked(act):
                 act["bbox_uv"] = [0.0, 0.0, 1.0, 1.0]
             elif act_name == "CONFIRM" and act is not None and act.get("kind") == "REFINE":
                 variants = act.get("variants", [])
@@ -4008,6 +4821,7 @@ if bpy is not None:
                     act["variants"] = [best]
                     act["active_variant"] = 0
                 act["pending_confirm"] = False
+                act["refine_stage"] = ""
                 for job in STATE.pending_jobs:
                     if job.get("layer_id") == act.get("id"):
                         job["status_text"] = "Confirmed"
@@ -4031,6 +4845,7 @@ if bpy is not None:
                 return {"CANCELLED"}
 
             _save_state_to_scene(context.scene)
+            _sync_state_to_ui_props(context.scene)
             if STATE.auto_sync_comp:
                 sync_compositor_graph(context.scene, STATE)
             _tag_redraw_all()
@@ -4067,6 +4882,7 @@ if bpy is not None:
                         pass
                 act["mask_image_name"] = ""
             _save_state_to_scene(context.scene)
+            _sync_state_to_ui_props(context.scene)
             if STATE.auto_sync_comp:
                 sync_compositor_graph(context.scene, STATE)
             _tag_redraw_all()
@@ -4108,6 +4924,7 @@ if bpy is not None:
             row.template_list("DUMB_IR_UL_layers", "", ir_p, "layers", ir_p, "active_layer_index", rows=5)
             col = row.column(align=True)
             col.operator("dumb_ir.add_image_layer", text="", icon="ADD")
+            col.operator("dumb_ir.layer_action", text="", icon="SELECT_SET").action = "ADD_FRAME"
             col.operator("dumb_ir.layer_action", text="", icon="REMOVE").action = "DEL"
             col.separator()
             col.operator("dumb_ir.layer_action", text="", icon="TRIA_UP").action = "UP"
@@ -4134,12 +4951,78 @@ if bpy is not None:
 
             box = layout.box()
             if act.get("kind") != "BASE":
+                if _is_layer_transform_locked(act) and act.get("kind") == "REFINE":
+                    box.label(text="Transform locked until confirmed", icon="LOCKED")
                 row = box.row(align=True)
                 row.prop(ir_p, "active_blend_mode", text="")
-                row.operator("dumb_ir.layer_action", text="Reset", icon="LOOP_BACK").action = "RESET_BOUNDS"
+                if act.get("home_bbox_uv"):
+                    snap_sub = row.row(align=True)
+                    snap_sub.enabled = not _is_layer_transform_locked(act)
+                    snap_sub.operator("dumb_ir.layer_action", text="Snap to Home", icon="HOME").action = "SNAP_HOME"
+                else:
+                    row.operator("dumb_ir.layer_action", text="Reset", icon="LOOP_BACK").action = "RESET_BOUNDS"
             box.prop(ir_p, "active_opacity", slider=True)
             if act.get("kind") != "BASE":
                 box.prop(ir_p, "active_feather", slider=True)
+
+    class DUMB_IR_PT_transform(bpy.types.Panel):
+        bl_label = "Layer Transform"
+        bl_idname = "DUMB_IR_PT_transform"
+        bl_space_type = "NODE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Refiner"
+
+        @classmethod
+        def poll(cls, context):
+            return is_ours(context)
+
+        def draw(self, context):
+            layout = self.layout
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            if ir_p is None:
+                return
+
+            layout.prop(ir_p, "show_transform_controls")
+            act = STATE.get_active_layer()
+            if act is None or not STATE.has_canvas():
+                layout.label(text="No active layer", icon="INFO")
+                return
+            if act.get("kind") == "BASE":
+                layout.label(text="Base layer is fixed to canvas", icon="LOCKED")
+                return
+            if _is_layer_transform_locked(act):
+                layout.label(text="Transform locked until confirmed", icon="LOCKED")
+                return
+
+            col = layout.column(align=True)
+            row = col.row(align=True)
+            row.prop(ir_p, "transform_x")
+            row.prop(ir_p, "transform_y")
+
+            row = col.row(align=True)
+            row.prop(ir_p, "transform_w")
+            row.prop(ir_p, "transform_h")
+            row.prop(
+                ir_p,
+                "transform_lock_aspect",
+                text="",
+                icon="LOCKED" if ir_p.transform_lock_aspect else "UNLOCKED",
+                toggle=True,
+            )
+
+            row = col.row(align=True)
+            row.prop(ir_p, "transform_scale_x")
+            row.prop(ir_p, "transform_scale_y")
+
+            qrow = layout.row(align=True)
+            qrow.operator("dumb_ir.layer_action", text="1:1 Native").action = "NATIVE_SIZE"
+            qrow.operator("dumb_ir.layer_action", text="Fit").action = "FIT_CANVAS"
+            if act.get("home_bbox_uv"):
+                qrow.operator("dumb_ir.layer_action", text="Home", icon="HOME").action = "SNAP_HOME"
+            else:
+                qrow.operator("dumb_ir.layer_action", text="Fill", icon="LOOP_BACK").action = "RESET_BOUNDS"
+
+            layout.label(text="Drag handles | Shift: Aspect/Axis | Alt: Center", icon="INFO")
 
     class DUMB_IR_PT_mask(bpy.types.Panel):
         bl_label = "Layer Mask"
@@ -4186,19 +5069,139 @@ if bpy is not None:
         def draw(self, context):
             layout = self.layout
             ir_p = getattr(context.scene, "dumb_ir", None)
-            has_box = STATE.has_canvas() and STATE.refine_box_uv is not None
+            if ir_p is None:
+                return
+
+            _refresh_preset_cache()
+            act = STATE.get_active_layer()
+            is_frame = _is_refine_frame(act)
+
+            fbox = layout.box()
+            if is_frame and STATE.has_canvas():
+                px0, py0, px1, py1 = uv_to_pixel_bbox(
+                    act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h
+                )
+                cw, ch = px1 - px0, py1 - py0
+                eff_mp = crop_megapixels(cw, ch) if ir_p.submit_match_crop_size else ir_p.submit_megapixels
+                out_dims = compute_output_dimensions(cw, ch, eff_mp)
+                info = f"{act.get('name', 'Frame')}: {cw}x{ch} px"
+                if out_dims:
+                    info += f" -> {out_dims[0]}x{out_dims[1]}"
+                fbox.label(text=info, icon="IMAGE_PLANE")
+            elif act is not None and act.get("refine_stage") in ("GENERATING", "REVIEW"):
+                fbox.label(text=f"{act.get('name', 'Refine')}: Locked ({act.get('refine_stage').title()})", icon="LOCKED")
+            else:
+                fbox.label(text="Draw a Refine Frame (B) or select one in Layers", icon="SELECT_SET")
 
             col = layout.column(align=True)
-            col.enabled = has_box
-            col.operator("dumb_ir.submit_refine", text="Refine Selected Area...", icon="SHADERFX")
-            if not has_box:
-                layout.label(text="Draw a Refine Box first (B)", icon="SELECT_SET")
+            col.scale_y = 1.35
+            col.enabled = bool(STATE.has_canvas() and is_frame)
+            col.operator("dumb_ir.submit_refine", text="Refine Active Frame", icon="SHADERFX")
 
+            layout.prop(ir_p, "submit_backend", expand=True)
+            layout.prop(ir_p, "submit_preset")
+
+            prow = layout.row(align=True)
+            prow.prop(ir_p, "submit_prompt", text="Edit Instruction")
+            cur_txt = (ir_p.submit_prompt or "").strip()
+            is_saved = bool(cur_txt) and any(it.text.strip() == cur_txt for it in ir_p.prompt_templates)
+            op_star = prow.operator(
+                "dumb_ir.prompt_template_action",
+                text="",
+                icon="SOLO_ON" if is_saved else "SOLO_OFF",
+            )
+            op_star.action = "SAVE"
+
+            tbox = layout.box()
+            hdr = tbox.row(align=True)
+            hdr.prop(
+                ir_p,
+                "show_prompt_templates",
+                text=f"Prompt Templates ({len(ir_p.prompt_templates)})",
+                icon="TRIA_DOWN" if ir_p.show_prompt_templates else "TRIA_RIGHT",
+                emboss=False,
+            )
+            if ir_p.show_prompt_templates:
+                lrow = tbox.row()
+                lrow.template_list(
+                    "DUMB_IR_UL_prompt_templates",
+                    "",
+                    ir_p,
+                    "prompt_templates",
+                    ir_p,
+                    "active_prompt_template_index",
+                    rows=3,
+                    maxrows=8,
+                )
+                scol = lrow.column(align=True)
+                op_use = scol.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN")
+                op_use.action = "USE_ACTIVE"
+                op_rem = scol.operator("dumb_ir.prompt_template_action", text="", icon="REMOVE")
+                op_rem.action = "REMOVE_ACTIVE"
+                scol.separator()
+                op_up = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_UP")
+                op_up.action = "MOVE_UP"
+                op_dn = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_DOWN")
+                op_dn.action = "MOVE_DOWN"
+
+            layout.prop(ir_p, "submit_ref_image_path")
+            layout.prop(ir_p, "submit_match_crop_size")
+            row = layout.row(align=True)
+            sub_mp = row.row(align=True)
+            sub_mp.enabled = not ir_p.submit_match_crop_size
+            sub_mp.prop(ir_p, "submit_megapixels")
+
+            preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
+            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
+            if "enable_pe" in extra_keys:
+                row.prop(ir_p, "submit_enable_pe")
+            if "steps" in extra_keys or "cfg" in extra_keys:
+                row2 = layout.row(align=True)
+                if "steps" in extra_keys:
+                    row2.prop(ir_p, "submit_steps")
+                if "cfg" in extra_keys:
+                    row2.prop(ir_p, "submit_cfg")
+            layout.prop(ir_p, "submit_feather")
+
+            sbox = layout.box()
+            is_in_wf_batch = bool(preset_obj and preset_obj.get("prompt_batch"))
+            if is_in_wf_batch:
+                sbox.label(
+                    text="In-Workflow JSON Batch: generates all variations in 1 pass",
+                    icon="INFO",
+                )
+            if ir_p.submit_backend == "COMFY_DIRECT":
+                row = sbox.row(align=True)
+                row.prop(ir_p, "comfy_url")
+                op = row.operator("dumb_ir.test_comfy_server", text="Test", icon="LINKED")
+                op.server_url = ir_p.comfy_url
+                sbox.prop(ir_p, "submit_output_dir", text="Local Output (Optional)")
+                sbox.prop(ir_p, "submit_filename_prefix")
+                row = sbox.row(align=True)
+                row.prop(ir_p, "submit_direct_outputs")
+                row.prop(ir_p, "submit_seed_mode")
+                if ir_p.submit_seed_mode in ("increment", "fixed"):
+                    sbox.prop(ir_p, "submit_base_seed")
+            else:
+                sbox.prop(ir_p, "submit_output_dir")
+                sbox.prop(ir_p, "submit_filename_prefix")
+                row = sbox.row(align=True)
+                row.prop(ir_p, "submit_num_tasks")
+                row.prop(ir_p, "submit_batch_size")
+                row = sbox.row(align=True)
+                row.prop(ir_p, "submit_seed_mode")
+                if ir_p.submit_seed_mode in ("increment", "fixed"):
+                    row.prop(ir_p, "submit_base_seed")
+                row = sbox.row(align=True)
+                row.prop(ir_p, "submit_deadline_pool")
+                row.operator("dumb_ir.refresh_pools", text="", icon="FILE_REFRESH")
+                sbox.prop(ir_p, "submit_job_priority", slider=True)
+
+            layout.separator()
             row = layout.row(align=True)
             row.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
-            if ir_p is not None:
-                row.prop(ir_p, "auto_check_outputs", text="Auto", toggle=True)
-                layout.prop(ir_p, "auto_sync_comp")
+            row.prop(ir_p, "auto_check_outputs", text="Auto", toggle=True)
+            layout.prop(ir_p, "auto_sync_comp")
 
             if STATE.pending_jobs:
                 layout.separator()
@@ -4217,6 +5220,213 @@ if bpy is not None:
                     rm = row.operator("dumb_ir.job_action", text="", icon="X")
                     rm.action = "REMOVE"
                     rm.index = idx
+
+    def _get_panel_preset_wf(context):
+        ir_p = getattr(context.scene, "dumb_ir", None)
+        _refresh_preset_cache()
+        pid = ir_p.check_preset if ir_p is not None else ""
+        preset = _PRESET_OBJECTS.get(pid) or (next(iter(_PRESET_OBJECTS.values()), None))
+        if not preset or not os.path.isfile(preset.get("workflow_path", "")):
+            return None, None
+        with open(preset["workflow_path"], "r", encoding="utf-8") as f:
+            return preset, json.load(f)
+
+    class DUMB_IR_OT_comfy_refresh_stats(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_refresh_stats"
+        bl_label = "Refresh ComfyUI Stats"
+        bl_description = "Check ComfyUI server status and GPU VRAM usage"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            ok, info = comfy_get_system_stats(ir_p.comfy_url)
+            if ok:
+                ver = info.get("version") or "OK"
+                STATE.server_status_text = f"Connected (v{ver})"
+                gpu_n = info.get("gpu_name", "GPU")
+                vf, vt = info.get("vram_free_gb", 0.0), info.get("vram_total_gb", 0.0)
+                STATE.server_gpu_text = f"{gpu_n[:26]}: {vf:.1f}/{vt:.1f} GB free" if vt > 0 else gpu_n
+            else:
+                STATE.server_status_text = f"Offline: {info.get('error', '')}"
+                STATE.server_gpu_text = ""
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_OT_comfy_interrupt(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_interrupt"
+        bl_label = "Interrupt ComfyUI"
+        bl_description = "Stop the currently running generation on ComfyUI"
+
+        def execute(self, context):
+            ok, msg = comfy_interrupt(context.scene.dumb_ir.comfy_url)
+            self.report({"INFO"} if ok else {"ERROR"}, msg)
+            return {"FINISHED"}
+
+    class DUMB_IR_OT_comfy_free_vram(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_free_vram"
+        bl_label = "Free ComfyUI VRAM"
+        bl_description = "Unload ComfyUI models from GPU VRAM (useful before Cycles rendering)"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            ok, msg = comfy_free_vram(ir_p.comfy_url)
+            if ok:
+                bpy.ops.dumb_ir.comfy_refresh_stats()
+            self.report({"INFO"} if ok else {"ERROR"}, msg)
+            return {"FINISHED"}
+
+    class DUMB_IR_OT_comfy_open_in_browser(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_open_in_browser"
+        bl_label = "Open in ComfyUI"
+        bl_description = "Push the selected workflow into ComfyUI's Workflows sidebar and open in browser"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            try:
+                preset, wf_data = _get_panel_preset_wf(context)
+                if preset is None:
+                    self.report({"ERROR"}, "No workflow preset found.")
+                    return {"CANCELLED"}
+                ok, msg = comfy_push_workflow(ir_p.comfy_url, wf_data, os.path.basename(preset["workflow_path"]))
+                if not ok:
+                    self.report({"WARNING"}, f"Could not push workflow ({msg}); opening ComfyUI anyway.")
+                else:
+                    self.report({"INFO"}, msg)
+                webbrowser.open(ir_p.comfy_url.strip())
+                return {"FINISHED"}
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+    class DUMB_IR_OT_comfy_check_workflow(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_check_workflow"
+        bl_label = "Check Workflow"
+        bl_description = "Inspect the ComfyUI server for missing custom nodes and missing models"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            try:
+                preset, wf_data = _get_panel_preset_wf(context)
+                if preset is None:
+                    self.report({"ERROR"}, "No workflow preset found.")
+                    return {"CANCELLED"}
+                res = comfy_check_workflow(ir_p.comfy_url, wf_data)
+                if not res.get("ok"):
+                    STATE.server_status_text = f"Check failed: {res.get('error', '')}"
+                    self.report({"ERROR"}, STATE.server_status_text)
+                    return {"CANCELLED"}
+                STATE.checked_preset_id = preset["id"]
+                STATE.missing_nodes = res.get("missing_nodes", [])
+                STATE.missing_models = res.get("missing_models", [])
+                STATE.server_status_text = (
+                    "Ready (all nodes & models found)"
+                    if not STATE.missing_nodes and not STATE.missing_models
+                    else f"{len(STATE.missing_nodes)} missing node(s), {len(STATE.missing_models)} missing model(s)"
+                )
+                _tag_redraw_all()
+                return {"FINISHED"}
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+
+    class DUMB_IR_OT_comfy_download_models(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_download_models"
+        bl_label = "Download Missing Models"
+        bl_description = "Download all missing models for this workflow into ComfyUI/models/"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            models_dir = os.path.normpath(bpy.path.abspath((ir_p.comfy_models_dir or "").strip()))
+            if not models_dir or not os.path.isdir(models_dir):
+                self.report({"ERROR"}, "Please set a valid ComfyUI/models folder first.")
+                return {"CANCELLED"}
+            if not STATE.missing_models:
+                self.report({"INFO"}, "No missing models to download.")
+                return {"FINISHED"}
+            if STATE.download_active:
+                self.report({"WARNING"}, "A model download is already in progress.")
+                return {"CANCELLED"}
+            STATE.download_active = True
+            STATE.download_status = f"Starting download of {len(STATE.missing_models)} model(s)..."
+            threading.Thread(
+                target=_run_model_download_worker,
+                args=(list(STATE.missing_models), models_dir),
+                daemon=True,
+            ).start()
+            _ensure_download_worker_timer()
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_OT_comfy_install_nodes(bpy.types.Operator):
+        bl_idname = "dumb_ir.comfy_install_nodes"
+        bl_label = "Install Missing Nodes"
+        bl_description = "Install missing custom nodes via ComfyUI-Manager (if installed on the server)"
+
+        def execute(self, context):
+            ir_p = context.scene.dumb_ir
+            installed, unresolved, msg = comfy_install_nodes_via_manager(ir_p.comfy_url, STATE.missing_nodes)
+            STATE.missing_nodes = unresolved
+            STATE.server_status_text = msg
+            self.report({"INFO"} if installed > 0 else {"WARNING"}, msg)
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_PT_comfy_server(bpy.types.Panel):
+        bl_label = "ComfyUI Server"
+        bl_idname = "DUMB_IR_PT_comfy_server"
+        bl_space_type = "NODE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Refiner"
+        bl_options = {"DEFAULT_CLOSED"}
+
+        @classmethod
+        def poll(cls, context):
+            return is_ours(context)
+
+        def draw(self, context):
+            layout = self.layout
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            if ir_p is None:
+                return
+
+            row = layout.row(align=True)
+            row.prop(ir_p, "comfy_url", text="")
+            row.operator("dumb_ir.comfy_refresh_stats", text="", icon="FILE_REFRESH")
+
+            if STATE.server_status_text:
+                layout.label(text=STATE.server_status_text, icon="INFO")
+            if STATE.server_gpu_text:
+                layout.label(text=STATE.server_gpu_text, icon="MEMORY")
+
+            row = layout.row(align=True)
+            row.operator("dumb_ir.comfy_interrupt", text="Interrupt", icon="CANCEL")
+            row.operator("dumb_ir.comfy_free_vram", text="Free VRAM", icon="TRASH")
+            row.operator("dumb_ir.comfy_open_in_browser", text="Open UI", icon="URL")
+
+            layout.separator()
+            layout.prop(ir_p, "check_preset", text="")
+            layout.operator("dumb_ir.comfy_check_workflow", text="Check Missing Nodes & Models", icon="VIEWZOOM")
+
+            if STATE.missing_nodes:
+                box = layout.box()
+                box.label(text=f"Missing Nodes ({len(STATE.missing_nodes)}):", icon="ERROR")
+                for ntype in STATE.missing_nodes[:6]:
+                    box.label(text=f"  • {ntype}")
+                if len(STATE.missing_nodes) > 6:
+                    box.label(text=f"  ... +{len(STATE.missing_nodes) - 6} more")
+                box.operator("dumb_ir.comfy_install_nodes", text="Install via ComfyUI-Manager", icon="IMPORT")
+
+            if STATE.missing_models:
+                box = layout.box()
+                box.label(text=f"Missing Models ({len(STATE.missing_models)}):", icon="ERROR")
+                for m in STATE.missing_models:
+                    box.label(text=f"  • {m['directory']}/{m['name']}")
+                box.prop(ir_p, "comfy_models_dir", text="Models Dir")
+                col = box.column()
+                col.enabled = not STATE.download_active
+                col.operator("dumb_ir.comfy_download_models", text="Download All Missing Models", icon="IMPORT")
+
+            if STATE.download_status:
+                layout.label(text=STATE.download_status, icon="SORTTIME" if STATE.download_active else "CHECKMARK")
 
     class DUMB_IR_OT_fit_view(bpy.types.Operator):
         bl_idname = "dumb_ir.fit_view"
@@ -4263,7 +5473,7 @@ if bpy is not None:
 
         def draw(self, context):
             layout = self.layout
-            layout.operator("dumb_ir.submit_refine", text="Refine Selected Area...", icon="SHADERFX")
+            layout.operator("dumb_ir.submit_refine", text="Refine Active Frame", icon="SHADERFX")
             layout.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
             layout.separator()
             layout.operator("dumb_ir.sync_comp", text="Sync Compositor Graph", icon="NODETREE")
@@ -4288,9 +5498,12 @@ if bpy is not None:
 
     _CLASSES = (
         DUMB_ImageRefinerTree,
+        DUMB_IR_PromptTemplateItem,
         DUMB_IR_LayerUIItem,
         DUMB_IR_SceneProps,
         DUMB_IR_UL_layers,
+        DUMB_IR_UL_prompt_templates,
+        DUMB_IR_OT_prompt_template_action,
         DUMB_IR_OT_hover,
         DUMB_IR_OT_wheel,
         DUMB_IR_OT_click,
@@ -4316,8 +5529,17 @@ if bpy is not None:
         DUMB_IR_OT_test_comfy_server,
         DUMB_IR_OT_submit_refine,
         DUMB_IR_PT_layers,
+        DUMB_IR_PT_transform,
         DUMB_IR_PT_mask,
         DUMB_IR_PT_comfy,
+        DUMB_IR_OT_comfy_refresh_stats,
+        DUMB_IR_OT_comfy_interrupt,
+        DUMB_IR_OT_comfy_free_vram,
+        DUMB_IR_OT_comfy_open_in_browser,
+        DUMB_IR_OT_comfy_check_workflow,
+        DUMB_IR_OT_comfy_download_models,
+        DUMB_IR_OT_comfy_install_nodes,
+        DUMB_IR_PT_comfy_server,
         DUMB_IR_MT_menu_image,
         DUMB_IR_MT_menu_layer,
         DUMB_IR_MT_menu_refine,
@@ -4416,6 +5638,8 @@ if bpy is not None:
         global _DRAW_HANDLE, _AUTO_CHECK_RUNNING, _DIRECT_WORKER_RUNNING
         _AUTO_CHECK_RUNNING = False
         _DIRECT_WORKER_RUNNING = False
+        global _DOWNLOAD_WORKER_RUNNING
+        _DOWNLOAD_WORKER_RUNNING = False
         STATE.tex_cache.clear()
         STATE.mask_arrays.clear()
         STATE.mask_textures.clear()
@@ -4423,7 +5647,7 @@ if bpy is not None:
 
         dumb_ui.unregister_hide_regions(TREE_ID)
 
-        for t_fn in (_auto_check_tick, _direct_worker_tick):
+        for t_fn in (_auto_check_tick, _direct_worker_tick, _download_worker_tick):
             try:
                 if bpy.app.timers.is_registered(t_fn):
                     bpy.app.timers.unregister(t_fn)

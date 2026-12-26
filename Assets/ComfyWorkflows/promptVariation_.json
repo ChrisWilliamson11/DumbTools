@@ -1,0 +1,1898 @@
+{
+  "id": "6e5d96b7-1687-4e3d-8559-6c3e5468c193",
+  "revision": 0,
+  "last_node_id": 88,
+  "last_link_id": 122,
+  "nodes": [
+    {
+      "id": 9,
+      "type": "SaveImage",
+      "pos": [
+        1570,
+        50
+      ],
+      "size": [
+        1310,
+        990
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 27,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 61
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            94
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "image_minimax_h3_variations"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "image_minimax_h3_variations"
+      }
+    },
+    {
+      "id": 27,
+      "type": "MarkdownNote",
+      "pos": [
+        958.2885680646939,
+        896.8510956414475
+      ],
+      "size": [
+        460.9374351638909,
+        560.2646767958782
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Note: size and Reference Images",
+      "properties": {},
+      "widgets_values": [
+        "MiniMax H3 Image is native at about 16 MP, so this workflow edits at 16 MP: the megapixel value sets the canvas, the output size and the reference latent, and the input picture is upscaled to it first. Effective range is about 4 MP to 20 MP; drop `scale total pixels` to 4 MP for a faster, smaller run.\n\n**Settings** - 6 steps, CFG 1.0, `euler` + `simple`, fixed by the CFG-distilled checkpoint. The negative is a `Conditioning Zero Out` and is never read. `Boolean (Enable PE?)` is **on**, so `Generate Text` (Qwen3.5 9B) rewrites each Gemma 4 variation instruction first."
+      ],
+      "widgets_values_named": {
+        "text": "MiniMax H3 Image is native at about 16 MP, so this workflow edits at 16 MP: the megapixel value sets the canvas, the output size and the reference latent, and the input picture is upscaled to it first. Effective range is about 4 MP to 20 MP; drop `scale total pixels` to 4 MP for a faster, smaller run.\n\n**Settings** - 6 steps, CFG 1.0, `euler` + `simple`, fixed by the CFG-distilled checkpoint. The negative is a `Conditioning Zero Out` and is never read. `Boolean (Enable PE?)` is **on**, so `Generate Text` (Qwen3.5 9B) rewrites each Gemma 4 variation instruction first."
+      },
+      "color": "#222",
+      "bgcolor": "#000"
+    },
+    {
+      "id": 29,
+      "type": "UNETLoader",
+      "pos": [
+        -460,
+        0
+      ],
+      "size": [
+        590,
+        90
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            54
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 30,
+      "type": "CLIPLoader",
+      "pos": [
+        -460,
+        170
+      ],
+      "size": [
+        590,
+        120
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            49
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 31,
+      "type": "VAELoader",
+      "pos": [
+        -460,
+        360
+      ],
+      "size": [
+        590,
+        70
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            50,
+            60
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_image_vae_fp16.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      }
+    },
+    {
+      "id": 32,
+      "type": "MiniMaxH3ImageConditioning",
+      "pos": [
+        290,
+        -10
+      ],
+      "size": [
+        440,
+        400
+      ],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 49
+        },
+        {
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 50
+        },
+        {
+          "name": "images.image_0",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": 89
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": 78
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": 79
+        },
+        {
+          "name": "images.image_1",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 80
+        },
+        {
+          "name": "images.image_2",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "images.image_3",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "images.image_4",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "images.image_5",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            52,
+            55
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            57
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageConditioning"
+      },
+      "widgets_values": [
+        "",
+        3104,
+        3104
+      ],
+      "widgets_values_named": {
+        "prompt": "",
+        "width": 3104,
+        "height": 3104
+      }
+    },
+    {
+      "id": 33,
+      "type": "ConditioningZeroOut",
+      "pos": [
+        440,
+        430
+      ],
+      "size": [
+        300,
+        50
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 52
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            56
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ConditioningZeroOut"
+      }
+    },
+    {
+      "id": 34,
+      "type": "TextGenerateV2",
+      "pos": [
+        176.01618300049404,
+        1663.2439580415073
+      ],
+      "size": [
+        400,
+        540
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "showAdvanced": true,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 67
+        },
+        {
+          "name": "images.image1",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 81
+        },
+        {
+          "name": "images.image2",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "videos.video1",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "audios.audio1",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "audios.audio2",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "audios.audio3",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "system_prompt",
+          "shape": 7,
+          "type": "STRING",
+          "link": 68
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": 69
+        },
+        {
+          "name": "sampling_mode.seed",
+          "type": "INT",
+          "widget": {
+            "name": "sampling_mode.seed"
+          },
+          "link": 122
+        }
+      ],
+      "outputs": [
+        {
+          "name": "generated_text",
+          "type": "STRING",
+          "links": [
+            65
+          ]
+        },
+        {
+          "name": "thinking",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TextGenerateV2"
+      },
+      "widgets_values": [
+        "",
+        8196,
+        "on",
+        1,
+        20,
+        0.95,
+        0,
+        1,
+        0,
+        0,
+        true,
+        true,
+        "auto"
+      ],
+      "widgets_values_named": {
+        "prompt": "",
+        "max_length": 8196,
+        "sampling_mode": "on",
+        "sampling_mode.temperature": 1,
+        "sampling_mode.top_k": 20,
+        "sampling_mode.top_p": 0.95,
+        "sampling_mode.min_p": 0,
+        "sampling_mode.repetition_penalty": 1,
+        "sampling_mode.presence_penalty": 0,
+        "sampling_mode.seed": 0,
+        "thinking": true,
+        "use_default_template": true,
+        "mtp": "auto"
+      }
+    },
+    {
+      "id": 35,
+      "type": "CLIPLoader",
+      "pos": [
+        -463.4363988432017,
+        1607.6575179908305
+      ],
+      "size": [
+        560,
+        140
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            67
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3.5_9b_w4a8_gptq.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "color": "#322",
+      "bgcolor": "#533"
+    },
+    {
+      "id": 36,
+      "type": "PrimitiveStringMultiline",
+      "pos": [
+        -470,
+        1800
+      ],
+      "size": [
+        570,
+        170
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            68
+          ]
+        }
+      ],
+      "title": "Text (system_prompt)",
+      "properties": {
+        "Node name for S&R": "PrimitiveStringMultiline"
+      },
+      "widgets_values": [
+        "Reason in the thinking section first. The visible final content must be exactly one JSON object with exactly two keys: expanded_caption and aspect_ratio. Every ASCII double quotation mark used as caption content inside expanded_caption must be serialized as the JSON escape sequence \\\". Do not output text outside that object."
+      ],
+      "widgets_values_named": {
+        "value": "Reason in the thinking section first. The visible final content must be exactly one JSON object with exactly two keys: expanded_caption and aspect_ratio. Every ASCII double quotation mark used as caption content inside expanded_caption must be serialized as the JSON escape sequence \\\". Do not output text outside that object."
+      }
+    },
+    {
+      "id": 37,
+      "type": "PreviewAny",
+      "pos": [
+        1148.5212302941263,
+        1622.528281123297
+      ],
+      "size": [
+        460,
+        620
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 53
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            89
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "PreviewAny"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 38,
+      "type": "KSampler",
+      "pos": [
+        840,
+        -10
+      ],
+      "size": [
+        320,
+        510
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 54
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 55
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 56
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 57
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            59
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        257835172405840,
+        "randomize",
+        6,
+        1,
+        "euler",
+        "simple",
+        1
+      ],
+      "widgets_values_named": {
+        "seed": 257835172405840,
+        "control_after_generate": "randomize",
+        "steps": 6,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      }
+    },
+    {
+      "id": 39,
+      "type": "PrimitiveStringMultiline",
+      "pos": [
+        -470,
+        2040
+      ],
+      "size": [
+        572.5282515274826,
+        206.86803872415354
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            58
+          ]
+        }
+      ],
+      "title": "Text (task_prompt)",
+      "properties": {
+        "Node name for S&R": "PrimitiveStringMultiline"
+      },
+      "widgets_values": [
+        "You are an expert at enhancing a short image-editing instruction into a rich, vivid, reference-conditioned description of the intended finished target image.\n\n## What you are given\n- Input image(s), labeled sequentially starting from <Picture 1>. These are the user's source and reference images.\n- One short editing instruction. It may be terse, vague, informal, or phrased as a desired result rather than an imperative. The final text part supplies it as User Editing Instruction (JSON string).\n- User Aspect Ratio Selection: any concrete positive-integer W:H ratio, or adaptive, supplied in the final text part.\n- Each input image is immediately preceded by a Reference Media text part containing its  label and aspect_ratio W:H. The caller has already reduced the image's original display width and height to their exact lowest integer ratio, after EXIF orientation and before preview resizing or padding. No pixel dimensions are supplied in this metadata. The ratio applies only to the immediately following image. The supplied aspect_ratio is the reference image's exact ratio, not necessarily the final target ratio. Use it as given; do not estimate the source ratio from the preview. Determine the final target ratio using the rules below. If the original dimensions are unknown, the metadata says aspect_ratio unavailable.\n- There is no target image. Construct the intended target from the visible source evidence and the instruction; never pretend to have observed a hidden result.\n\n## Response format\nReturn exactly one valid JSON object with exactly these two keys, both with string values:\n{\"expanded_caption\":\"COMPLETE_DESCRIPTION\",\"target_aspect_ratio\":\"W:H\"}\nResolve target_aspect_ratio using the rules below. Put the complete description in expanded_caption as one continuous paragraph with no actual line breaks. All narration, language, Subject, literal-text, and three-part rules below apply to expanded_caption, not to the outer JSON syntax or target_aspect_ratio. The JSON object itself must contain exactly these keys in the response.\n\nOutput only the required two-field JSON object.\nUser input: {input text}\noutput_text:\n"
+      ],
+      "widgets_values_named": {
+        "value": "You are an expert at enhancing a short image-editing instruction into a rich, vivid, reference-conditioned description of the intended finished target image.\n\n## What you are given\n- Input image(s), labeled sequentially starting from <Picture 1>. These are the user's source and reference images.\n- One short editing instruction. It may be terse, vague, informal, or phrased as a desired result rather than an imperative. The final text part supplies it as User Editing Instruction (JSON string).\n- User Aspect Ratio Selection: any concrete positive-integer W:H ratio, or adaptive, supplied in the final text part.\n- Each input image is immediately preceded by a Reference Media text part containing its  label and aspect_ratio W:H. The caller has already reduced the image's original display width and height to their exact lowest integer ratio, after EXIF orientation and before preview resizing or padding. No pixel dimensions are supplied in this metadata. The ratio applies only to the immediately following image. The supplied aspect_ratio is the reference image's exact ratio, not necessarily the final target ratio. Use it as given; do not estimate the source ratio from the preview. Determine the final target ratio using the rules below. If the original dimensions are unknown, the metadata says aspect_ratio unavailable.\n- There is no target image. Construct the intended target from the visible source evidence and the instruction; never pretend to have observed a hidden result.\n\n## Response format\nReturn exactly one valid JSON object with exactly these two keys, both with string values:\n{\"expanded_caption\":\"COMPLETE_DESCRIPTION\",\"target_aspect_ratio\":\"W:H\"}\nResolve target_aspect_ratio using the rules below. Put the complete description in expanded_caption as one continuous paragraph with no actual line breaks. All narration, language, Subject, literal-text, and three-part rules below apply to expanded_caption, not to the outer JSON syntax or target_aspect_ratio. The JSON object itself must contain exactly these keys in the response.\n\nOutput only the required two-field JSON object.\nUser input: {input text}\noutput_text:\n"
+      }
+    },
+    {
+      "id": 40,
+      "type": "StringReplace",
+      "pos": [
+        -296.6592522127378,
+        2274.66515577121
+      ],
+      "size": [
+        400,
+        200
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "string",
+          "type": "STRING",
+          "widget": {
+            "name": "string"
+          },
+          "link": 58
+        },
+        {
+          "name": "replace",
+          "type": "STRING",
+          "widget": {
+            "name": "replace"
+          },
+          "link": 119
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            69
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "StringReplace"
+      },
+      "widgets_values": [
+        "",
+        "{input text}",
+        ""
+      ],
+      "widgets_values_named": {
+        "string": "",
+        "find": "{input text}",
+        "replace": ""
+      }
+    },
+    {
+      "id": 41,
+      "type": "ComfySwitchNode",
+      "pos": [
+        749.6469303803602,
+        1602.0883726651757
+      ],
+      "size": [
+        270,
+        80
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "on_false",
+          "shape": 7,
+          "type": "STRING",
+          "link": 120
+        },
+        {
+          "name": "on_true",
+          "shape": 7,
+          "type": "STRING",
+          "link": 66
+        },
+        {
+          "name": "switch",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "switch"
+          },
+          "link": 92
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "STRING",
+          "links": [
+            53
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ComfySwitchNode"
+      },
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "switch": true
+      }
+    },
+    {
+      "id": 42,
+      "type": "VAEDecode",
+      "pos": [
+        1200,
+        0
+      ],
+      "size": [
+        230,
+        60
+      ],
+      "flags": {},
+      "order": 26,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 59
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 60
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            61
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      }
+    },
+    {
+      "id": 44,
+      "type": "JsonExtractString",
+      "pos": [
+        310,
+        2250
+      ],
+      "size": [
+        410,
+        200
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 20,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "json_string",
+          "type": "STRING",
+          "widget": {
+            "name": "json_string"
+          },
+          "link": 65
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            66
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "JsonExtractString"
+      },
+      "widgets_values": [
+        "",
+        "expanded_caption"
+      ],
+      "widgets_values_named": {
+        "json_string": "",
+        "key": "expanded_caption"
+      }
+    },
+    {
+      "id": 45,
+      "type": "LoadImage",
+      "pos": [
+        146.4022720739896,
+        823.928120856282
+      ],
+      "size": [
+        412.09933726478783,
+        347.34743019169264
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            87
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "image.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "image.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 48,
+      "type": "ResizeImageMaskNode",
+      "pos": [
+        627.4043825657902,
+        668.0661797149122
+      ],
+      "size": [
+        270,
+        110
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "input",
+          "type": "IMAGE,MASK",
+          "link": 88
+        }
+      ],
+      "outputs": [
+        {
+          "name": "resized",
+          "type": "IMAGE",
+          "links": [
+            77,
+            80,
+            81,
+            95,
+            112
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ResizeImageMaskNode"
+      },
+      "widgets_values": [
+        "scale to multiple",
+        32,
+        "area"
+      ],
+      "widgets_values_named": {
+        "resize_type": "scale to multiple",
+        "resize_type.multiple": 32,
+        "scale_method": "area"
+      }
+    },
+    {
+      "id": 50,
+      "type": "GetImageSize",
+      "pos": [
+        918.5644382739256,
+        680
+      ],
+      "size": [
+        140,
+        70
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 77
+        }
+      ],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": [
+            78
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": [
+            79
+          ]
+        },
+        {
+          "name": "batch_size",
+          "type": "INT",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetImageSize"
+      }
+    },
+    {
+      "id": 56,
+      "type": "ResizeImageMaskNode",
+      "pos": [
+        590.6084973853183,
+        870.9393504359678
+      ],
+      "size": [
+        270,
+        110
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "input",
+          "type": "IMAGE,MASK",
+          "link": 87
+        }
+      ],
+      "outputs": [
+        {
+          "name": "resized",
+          "type": "IMAGE",
+          "links": [
+            88
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ResizeImageMaskNode"
+      },
+      "widgets_values": [
+        "scale total pixels",
+        16,
+        "area"
+      ],
+      "widgets_values_named": {
+        "resize_type": "scale total pixels",
+        "resize_type.megapixels": 16,
+        "scale_method": "area"
+      }
+    },
+    {
+      "id": 61,
+      "type": "PrimitiveBoolean",
+      "pos": [
+        -436.5938236387842,
+        1377.5676803932895
+      ],
+      "size": [
+        410,
+        70
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "BOOLEAN",
+          "type": "BOOLEAN",
+          "links": [
+            92
+          ]
+        }
+      ],
+      "title": "Boolean (Enable PE?)",
+      "properties": {
+        "Node name for S&R": "PrimitiveBoolean"
+      },
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "value": true
+      },
+      "color": "#322",
+      "bgcolor": "#533"
+    },
+    {
+      "id": 62,
+      "type": "ImageCompare",
+      "pos": [
+        2528.7860448131573,
+        59.26565736123109
+      ],
+      "size": [
+        1180,
+        990
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 28,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image_a",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 95
+        },
+        {
+          "name": "image_b",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 94
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "ImageCompare"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 64,
+      "type": "easy showAnything",
+      "pos": [
+        -489.7454489390545,
+        830.2098151714331
+      ],
+      "size": [
+        579.6325393531297,
+        375.57583074822776
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "anything",
+          "shape": 7,
+          "type": "*",
+          "link": 113
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "*",
+          "links": null
+        }
+      ],
+      "title": "Preview Gemma 4 Raw Output",
+      "properties": {
+        "Node name for S&R": "easy showAnything"
+      },
+      "widgets_values": [
+        "{\n  \"p1\": \"Outfit the character in a translucent, glowing teal-blue hazmat suit and heavy industrial respirator mask, both rendered in the same iridescent material as the body, to represent a hazardous waste technician.\",\n  \"p2\": \"Dress the character in a translucent, glowing white lab coat and oversized safety goggles with a glowing orange tint, consistent with the character's iridescent texture, to represent a high-tech chemist.\",\n  \"p3\": \"Equip the character with a translucent, glowing neon-orange construction hard hat and a heavy-duty high-visibility vest, both maintaining the refractive, translucent style of the body, to represent a construction worker.\",\n  \"p4\": \"Place a translucent, glowing silver pilot's headset and a sleek aviator jacket over the character, ensuring all materials maintain the iridescent, crystalline glow of the original body, to represent a spaceship pilot.\",\n  \"p5\": \"Outfit the character in a translucent, glowing navy blue surgical scrub set and a face shield, both rendered in the same ethereal, glowing material as the body, to represent a robotic surgeon.\",\n  \"p6\": \"Dress the character in a translucent, glowing yellow welding mask and thick protective gloves, both featuring the same refractive and iridescent properties as the body, to represent a metal fabricator.\",\n  \"p7\": \"Equip the character with a translucent, glowing green technician's tool belt and a pair of glowing multi-tools, all rendered in the same translucent material as the body, to represent a maintenance engineer.\",\n  \"p8\": \"Outfit the character in a translucent, glowing white chef's hat and a double-breasted chef's coat, both rendered in the same glowing, iridescent material as the body, to represent a culinary tech.\",\n  \"p9\": \"Dress the character in a translucent, glowing gray security uniform with a glowing badge and a radio clipped to the shoulder, both maintaining the refractive, translucent style of the body, to represent a security officer.\",\n  \"p10\": \"Equip the character with a translucent, glowing orange firefighter's helmet and a heavy-duty protective suit, both rendered in the same iridescent, glowing material as the character's body, to represent a structural firefighter.\"\n}"
+      ],
+      "widgets_values_named": {
+        "text": "{\n  \"p1\": \"Outfit the character in a translucent, glowing teal-blue hazmat suit and heavy industrial respirator mask, both rendered in the same iridescent material as the body, to represent a hazardous waste technician.\",\n  \"p2\": \"Dress the character in a translucent, glowing white lab coat and oversized safety goggles with a glowing orange tint, consistent with the character's iridescent texture, to represent a high-tech chemist.\",\n  \"p3\": \"Equip the character with a translucent, glowing neon-orange construction hard hat and a heavy-duty high-visibility vest, both maintaining the refractive, translucent style of the body, to represent a construction worker.\",\n  \"p4\": \"Place a translucent, glowing silver pilot's headset and a sleek aviator jacket over the character, ensuring all materials maintain the iridescent, crystalline glow of the original body, to represent a spaceship pilot.\",\n  \"p5\": \"Outfit the character in a translucent, glowing navy blue surgical scrub set and a face shield, both rendered in the same ethereal, glowing material as the body, to represent a robotic surgeon.\",\n  \"p6\": \"Dress the character in a translucent, glowing yellow welding mask and thick protective gloves, both featuring the same refractive and iridescent properties as the body, to represent a metal fabricator.\",\n  \"p7\": \"Equip the character with a translucent, glowing green technician's tool belt and a pair of glowing multi-tools, all rendered in the same translucent material as the body, to represent a maintenance engineer.\",\n  \"p8\": \"Outfit the character in a translucent, glowing white chef's hat and a double-breasted chef's coat, both rendered in the same glowing, iridescent material as the body, to represent a culinary tech.\",\n  \"p9\": \"Dress the character in a translucent, glowing gray security uniform with a glowing badge and a radio clipped to the shoulder, both maintaining the refractive, translucent style of the body, to represent a security officer.\",\n  \"p10\": \"Equip the character with a translucent, glowing orange firefighter's helmet and a heavy-duty protective suit, both rendered in the same iridescent, glowing material as the character's body, to represent a structural firefighter.\"\n}"
+      }
+    },
+    {
+      "id": 76,
+      "type": "OllamaGenerateV2",
+      "pos": [
+        -1349.962470701796,
+        531.8911569011697
+      ],
+      "size": [
+        464.2566129053681,
+        615.7740954070234
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "connectivity",
+          "shape": 7,
+          "type": "OLLAMA_CONNECTIVITY",
+          "link": 111
+        },
+        {
+          "name": "options",
+          "shape": 7,
+          "type": "OLLAMA_OPTIONS",
+          "link": 121
+        },
+        {
+          "name": "images",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 112
+        },
+        {
+          "name": "context",
+          "shape": 7,
+          "type": "OLLAMA_CONTEXT",
+          "link": null
+        },
+        {
+          "name": "meta",
+          "shape": 7,
+          "type": "OLLAMA_META",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "result",
+          "type": "STRING",
+          "links": [
+            113,
+            118
+          ]
+        },
+        {
+          "name": "thinking",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "name": "context",
+          "type": "OLLAMA_CONTEXT",
+          "links": null
+        },
+        {
+          "name": "meta",
+          "type": "OLLAMA_META",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "OllamaGenerateV2"
+      },
+      "widgets_values": [
+        "You are an expert concept artist generating image-editing instructions. Analyze the main character in the input image. Output ONLY valid JSON with no markdown, code fences, or conversational filler.",
+        "Generate 20 distinct image-editing instructions that try different clothing and accessory options for specific jobs such as office workers, tradespeople, professionals, for the character in <Picture 1>. The clothes should be integrated into the mechanical body in the same visual style as the characters glossy robotic body body. The objective is to try a bunch of different designs, that represent a huge range of technical jobs, in the same style as the original image. The clothing and accessories should be iconic of a specific technical job so you look at it and know what its job is. variation in colours and statures would also be helpful. Return a JSON object with keys \"p1\", \"p2\", \"p3\", etc to \"p20\".",
+        false,
+        false,
+        "json"
+      ],
+      "widgets_values_named": {
+        "system": "You are an expert concept artist generating image-editing instructions. Analyze the main character in the input image. Output ONLY valid JSON with no markdown, code fences, or conversational filler.",
+        "prompt": "Generate 20 distinct image-editing instructions that try different clothing and accessory options for specific jobs such as office workers, tradespeople, professionals, for the character in <Picture 1>. The clothes should be integrated into the mechanical body in the same visual style as the characters glossy robotic body body. The objective is to try a bunch of different designs, that represent a huge range of technical jobs, in the same style as the original image. The clothing and accessories should be iconic of a specific technical job so you look at it and know what its job is. variation in colours and statures would also be helpful. Return a JSON object with keys \"p1\", \"p2\", \"p3\", etc to \"p20\".",
+        "think": false,
+        "keep_context": false,
+        "format": "json"
+      }
+    },
+    {
+      "id": 77,
+      "type": "OllamaConnectivityV2",
+      "pos": [
+        -1754.2966218467404,
+        470.2350752519412
+      ],
+      "size": [
+        270,
+        154
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "connection",
+          "type": "OLLAMA_CONNECTIVITY",
+          "links": [
+            111
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "OllamaConnectivityV2"
+      },
+      "widgets_values": [
+        "http://127.0.0.1:11434",
+        "gemma4:12b",
+        5,
+        "minutes",
+        null
+      ],
+      "widgets_values_named": {
+        "url": "http://127.0.0.1:11434",
+        "model": "gemma4:12b",
+        "keep_alive": 5,
+        "keep_alive_unit": "minutes",
+        "🔄 Reconnect": null
+      }
+    },
+    {
+      "id": 86,
+      "type": "JSONOutputList",
+      "pos": [
+        -1291.7947115073634,
+        1470.0430226122746
+      ],
+      "size": [
+        445.5773755684899,
+        455.51730571088797
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "obj",
+          "shape": 7,
+          "type": "*",
+          "link": 118
+        }
+      ],
+      "outputs": [
+        {
+          "name": "key",
+          "shape": 6,
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "name": "value",
+          "shape": 6,
+          "type": "STRING",
+          "links": [
+            119,
+            120
+          ]
+        },
+        {
+          "name": "int",
+          "shape": 6,
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "float",
+          "shape": 6,
+          "type": "FLOAT",
+          "links": null
+        },
+        {
+          "name": "count",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "debug",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "JSONOutputList"
+      },
+      "widgets_values": [
+        "$.*",
+        "{\n    \"p1\": \"Outfit the character in a translucent, glowing teal-blue hazmat suit and heavy industrial respirator mask, both rendered in the same iridescent material as the body, to represent a hazardous waste technician.\",\n    \"p2\": \"Dress the character in a translucent, glowing white lab coat and oversized safety goggles with a glowing orange tint, consistent with the character's iridescent texture, to represent a high-tech chemist.\",\n    \"p3\": \"Equip the character with a translucent, glowing neon-orange construction hard hat and a heavy-duty high-visibility vest, both maintaining the refractive, translucent style of the body, to represent a construction worker.\",\n    \"p4\": \"Place a translucent, glowing silver pilot's headset and a sleek aviator jacket over the character, ensuring all materials maintain the iridescent, crystalline glow of the original body, to represent a spaceship pilot.\",\n    \"p5\": \"Outfit the character in a translucent, glowing navy blue surgical scrub set and a face shield, both rendered in the same ethereal, glowing material as the body, to represent a robotic surgeon.\",\n    \"p6\": \"Dress the character in a translucent, glowing yellow welding mask and thick protective gloves, both featuring the same refractive and iridescent properties as the body, to represent a metal fabricator.\",\n    \"p7\": \"Equip the character with a translucent, glowing green technician's tool belt and a pair of glowing multi-tools, all rendered in the same translucent material as the body, to represent a maintenance engineer.\",\n    \"p8\": \"Outfit the character in a translucent, glowing white chef's hat and a double-breasted chef's coat, both rendered in the same glowing, iridescent material as the body, to represent a culinary tech.\",\n    \"p9\": \"Dress the character in a translucent, glowing gray security uniform with a glowing badge and a radio clipped to the shoulder, both maintaining the refractive, translucent style of the body, to represent a security officer.\",\n    \"p10\": \"Equip the character with a translucent, glowing orange firefighter's helmet and a heavy-duty protective suit, both rendered in the same iridescent, glowing material as the character's body, to represent a structural firefighter.\"\n}"
+      ],
+      "widgets_values_named": {
+        "jsonpath": "$.*",
+        "json": "{\n    \"p1\": \"Outfit the character in a translucent, glowing teal-blue hazmat suit and heavy industrial respirator mask, both rendered in the same iridescent material as the body, to represent a hazardous waste technician.\",\n    \"p2\": \"Dress the character in a translucent, glowing white lab coat and oversized safety goggles with a glowing orange tint, consistent with the character's iridescent texture, to represent a high-tech chemist.\",\n    \"p3\": \"Equip the character with a translucent, glowing neon-orange construction hard hat and a heavy-duty high-visibility vest, both maintaining the refractive, translucent style of the body, to represent a construction worker.\",\n    \"p4\": \"Place a translucent, glowing silver pilot's headset and a sleek aviator jacket over the character, ensuring all materials maintain the iridescent, crystalline glow of the original body, to represent a spaceship pilot.\",\n    \"p5\": \"Outfit the character in a translucent, glowing navy blue surgical scrub set and a face shield, both rendered in the same ethereal, glowing material as the body, to represent a robotic surgeon.\",\n    \"p6\": \"Dress the character in a translucent, glowing yellow welding mask and thick protective gloves, both featuring the same refractive and iridescent properties as the body, to represent a metal fabricator.\",\n    \"p7\": \"Equip the character with a translucent, glowing green technician's tool belt and a pair of glowing multi-tools, all rendered in the same translucent material as the body, to represent a maintenance engineer.\",\n    \"p8\": \"Outfit the character in a translucent, glowing white chef's hat and a double-breasted chef's coat, both rendered in the same glowing, iridescent material as the body, to represent a culinary tech.\",\n    \"p9\": \"Dress the character in a translucent, glowing gray security uniform with a glowing badge and a radio clipped to the shoulder, both maintaining the refractive, translucent style of the body, to represent a security officer.\",\n    \"p10\": \"Equip the character with a translucent, glowing orange firefighter's helmet and a heavy-duty protective suit, both rendered in the same iridescent, glowing material as the character's body, to represent a structural firefighter.\"\n}"
+      }
+    },
+    {
+      "id": 87,
+      "type": "OllamaOptionsV2",
+      "pos": [
+        -1807.5864428079067,
+        732.573547762464
+      ],
+      "size": [
+        292.42578125,
+        754
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "options",
+          "type": "OLLAMA_OPTIONS",
+          "links": [
+            121
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "OllamaOptionsV2"
+      },
+      "widgets_values": [
+        false,
+        0,
+        false,
+        0.1,
+        false,
+        5,
+        false,
+        2048,
+        false,
+        64,
+        false,
+        1.1,
+        false,
+        0.8,
+        false,
+        1749854295,
+        "randomize",
+        false,
+        "",
+        false,
+        1,
+        false,
+        -1,
+        false,
+        40,
+        false,
+        0.9,
+        false,
+        0,
+        false
+      ],
+      "widgets_values_named": {
+        "enable_mirostat": false,
+        "mirostat": 0,
+        "enable_mirostat_eta": false,
+        "mirostat_eta": 0.1,
+        "enable_mirostat_tau": false,
+        "mirostat_tau": 5,
+        "enable_num_ctx": false,
+        "num_ctx": 2048,
+        "enable_repeat_last_n": false,
+        "repeat_last_n": 64,
+        "enable_repeat_penalty": false,
+        "repeat_penalty": 1.1,
+        "enable_temperature": false,
+        "temperature": 0.8,
+        "enable_seed": false,
+        "seed": 1749854295,
+        "control_after_generate": "randomize",
+        "enable_stop": false,
+        "stop": "",
+        "enable_tfs_z": false,
+        "tfs_z": 1,
+        "enable_num_predict": false,
+        "num_predict": -1,
+        "enable_top_k": false,
+        "top_k": 40,
+        "enable_top_p": false,
+        "top_p": 0.9,
+        "enable_min_p": false,
+        "min_p": 0,
+        "debug": false
+      }
+    },
+    {
+      "id": 88,
+      "type": "SeedNode",
+      "pos": [
+        -1007.3605655260131,
+        2070.6080311503683
+      ],
+      "size": [
+        270,
+        82
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "seed",
+          "type": "INT",
+          "links": [
+            122
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SeedNode"
+      },
+      "widgets_values": [
+        359364924199446,
+        "randomize"
+      ],
+      "widgets_values_named": {
+        "seed": 359364924199446,
+        "control_after_generate": "randomize"
+      }
+    }
+  ],
+  "links": [
+    [
+      52,
+      32,
+      0,
+      33,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      53,
+      41,
+      0,
+      37,
+      0,
+      "*"
+    ],
+    [
+      54,
+      29,
+      0,
+      38,
+      0,
+      "MODEL"
+    ],
+    [
+      55,
+      32,
+      0,
+      38,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      56,
+      33,
+      0,
+      38,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      57,
+      32,
+      1,
+      38,
+      3,
+      "LATENT"
+    ],
+    [
+      58,
+      39,
+      0,
+      40,
+      0,
+      "STRING"
+    ],
+    [
+      59,
+      38,
+      0,
+      42,
+      0,
+      "LATENT"
+    ],
+    [
+      60,
+      31,
+      0,
+      42,
+      1,
+      "VAE"
+    ],
+    [
+      61,
+      42,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      65,
+      34,
+      0,
+      44,
+      0,
+      "STRING"
+    ],
+    [
+      66,
+      44,
+      0,
+      41,
+      1,
+      "STRING"
+    ],
+    [
+      77,
+      48,
+      0,
+      50,
+      0,
+      "IMAGE"
+    ],
+    [
+      92,
+      61,
+      0,
+      41,
+      2,
+      "BOOLEAN"
+    ],
+    [
+      94,
+      9,
+      0,
+      62,
+      1,
+      "IMAGE"
+    ],
+    [
+      95,
+      48,
+      0,
+      62,
+      0,
+      "IMAGE"
+    ],
+    [
+      111,
+      77,
+      0,
+      76,
+      0,
+      "OLLAMA_CONNECTIVITY"
+    ],
+    [
+      112,
+      48,
+      0,
+      76,
+      2,
+      "IMAGE"
+    ],
+    [
+      113,
+      76,
+      0,
+      64,
+      0,
+      "STRING"
+    ],
+    [
+      118,
+      76,
+      0,
+      86,
+      0,
+      "STRING"
+    ],
+    [
+      120,
+      86,
+      1,
+      41,
+      0,
+      "STRING"
+    ],
+    [
+      121,
+      87,
+      0,
+      76,
+      1,
+      "OLLAMA_OPTIONS"
+    ],
+    [
+      49,
+      30,
+      0,
+      32,
+      0,
+      "CLIP"
+    ],
+    [
+      50,
+      31,
+      0,
+      32,
+      1,
+      "VAE"
+    ],
+    [
+      89,
+      37,
+      0,
+      32,
+      3,
+      "STRING"
+    ],
+    [
+      78,
+      50,
+      0,
+      32,
+      4,
+      "INT"
+    ],
+    [
+      79,
+      50,
+      1,
+      32,
+      5,
+      "INT"
+    ],
+    [
+      80,
+      48,
+      0,
+      32,
+      6,
+      null
+    ],
+    [
+      67,
+      35,
+      0,
+      34,
+      0,
+      "CLIP"
+    ],
+    [
+      81,
+      48,
+      0,
+      34,
+      1,
+      "IMAGE"
+    ],
+    [
+      68,
+      36,
+      0,
+      34,
+      7,
+      "STRING"
+    ],
+    [
+      69,
+      40,
+      0,
+      34,
+      8,
+      "STRING"
+    ],
+    [
+      122,
+      88,
+      0,
+      34,
+      9,
+      "INT"
+    ],
+    [
+      88,
+      56,
+      0,
+      48,
+      0,
+      "IMAGE"
+    ],
+    [
+      87,
+      45,
+      0,
+      56,
+      0,
+      "IMAGE"
+    ],
+    [
+      119,
+      86,
+      1,
+      40,
+      1,
+      "STRING"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 6,
+      "title": "Models",
+      "bounding": [
+        -490,
+        -90,
+        650,
+        620
+      ],
+      "color": "#A88",
+      "flags": {}
+    },
+    {
+      "id": 7,
+      "title": "Conditioning",
+      "bounding": [
+        190,
+        -90,
+        580,
+        620
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    },
+    {
+      "id": 8,
+      "title": "Sampling & Decoding",
+      "bounding": [
+        800,
+        -90,
+        670,
+        620
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    },
+    {
+      "id": 9,
+      "title": "Prompt Enhancer",
+      "bounding": [
+        -480,
+        1530,
+        3186.4251020359425,
+        1070.5412924347365
+      ],
+      "color": "#444",
+      "flags": {}
+    },
+    {
+      "id": 10,
+      "title": "User Inputs",
+      "bounding": [
+        -480,
+        560,
+        1696.2074887055373,
+        678.3953223736012
+      ],
+      "color": "#A88",
+      "flags": {}
+    },
+    {
+      "id": 11,
+      "title": "Output",
+      "bounding": [
+        1500,
+        -90,
+        2620,
+        1580
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.6094215514385743,
+      "offset": [
+        1637.2547018326636,
+        212.67687153662592
+      ]
+    },
+    "frontendVersion": "1.59.15",
+    "linkPresentation": {
+      "89": {
+        "hidden": true,
+        "label": "prompt output"
+      }
+    }
+  },
+  "extensions": {
+    "seed_widgets": {
+      "38": 0,
+      "87": 15,
+      "88": 0
+    }
+  },
+  "version": 0.4,
+  "seed_widgets": {
+    "38": 0,
+    "87": 15,
+    "88": 0
+  }
+}

@@ -203,6 +203,7 @@ COMMON_WIDGET_ORDER = {
     "PrimitiveFloat": ["value"],
     "StringReplace": ["string", "find", "replace"],
     "JsonExtractString": ["json_string", "key"],
+    "JSONOutputList": ["jsonpath", "json"],
     "ComfySwitchNode": ["switch"],
 }
 
@@ -435,6 +436,7 @@ def build_patched_api_workflow(
     ref_image_filenames,
     filename_prefix,
     extra_param_values=None,
+    batch_count=None,
 ):
     """Convert wf_data to API format and apply prompt, source, reference images, output prefix, and extra params."""
     api_prompt = convert_ui_workflow_to_api(wf_data)
@@ -499,6 +501,25 @@ def build_patched_api_workflow(
             raise ValueError(f"Output node ID '{nid}' not found in workflow.")
         api_prompt[nid]["inputs"][inp] = filename_prefix
 
+    pb = preset.get("prompt_batch")
+    if isinstance(pb, dict) and pb.get("mode") == "json_keys":
+        count = max(1, int(batch_count if batch_count is not None else pb.get("default_count", 4)))
+        kp = pb.get("key_prefix", "p")
+        keys_str = ", ".join(f'"{kp}{i}"' for i in range(1, count + 1))
+        last_key = f"{kp}{count}"
+        for target in pb.get("targets", []):
+            t_nid = str(target.get("node_id", ""))
+            t_inp = target.get("input_name", "")
+            if t_nid in api_prompt and t_inp in api_prompt[t_nid].get("inputs", {}):
+                val = api_prompt[t_nid]["inputs"][t_inp]
+                if isinstance(val, str):
+                    val = (
+                        val.replace("{batch_count}", str(count))
+                        .replace("{batch_keys}", keys_str)
+                        .replace("{batch_last_key}", last_key)
+                    )
+                    api_prompt[t_nid]["inputs"][t_inp] = val
+
     return api_prompt
 
 
@@ -522,6 +543,11 @@ def order_pools(pools):
     real = [p for p in cleaned if p.lower() != "none"]
     nones = [p for p in cleaned if p.lower() == "none"]
     return (real + nones) or ["none"]
+
+
+def crop_megapixels(width, height):
+    """Return exact megapixels corresponding to (width x height) pixels."""
+    return max(0.01, (max(1, int(width)) * max(1, int(height))) / (1024.0 * 1024.0))
 
 
 def compute_output_dimensions(src_w, src_h, megapixels, multiple=32):
@@ -1726,7 +1752,15 @@ if bpy is not None:
                 pass
         return {}
 
-    def _save_comfy_user_prefs(output_dir, pool, priority, backend=None, comfy_url=None, direct_outputs=None):
+    def _save_comfy_user_prefs(
+        output_dir,
+        pool,
+        priority,
+        backend=None,
+        comfy_url=None,
+        direct_outputs=None,
+        match_crop_size=None,
+    ):
         try:
             existing = _load_comfy_user_prefs()
             existing["output_dir"] = output_dir
@@ -1738,6 +1772,8 @@ if bpy is not None:
                 existing["comfy_url"] = comfy_url
             if direct_outputs is not None:
                 existing["direct_outputs"] = int(direct_outputs)
+            if match_crop_size is not None:
+                existing["match_crop_size"] = bool(match_crop_size)
             with open(_get_user_config_path(), "w", encoding="utf-8") as f:
                 json.dump(existing, f, indent=2)
         except Exception:
@@ -3221,7 +3257,12 @@ if bpy is not None:
         preset: EnumProperty(name="Preset", items=_get_preset_items)
         prompt: StringProperty(name="Edit Instruction", default="")
         ref_image_path: StringProperty(name="Reference Image (<Picture 2>)", subtype="FILE_PATH", default="")
-        megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=1.0, max=24.0)
+        match_crop_size: BoolProperty(
+            name="Match Crop Pixel Size",
+            description="Generate at the crop's native pixel size (nearest valid model multiple) instead of Target Megapixels",
+            default=False,
+        )
+        megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=0.05, max=24.0)
         steps: IntProperty(name="Steps", default=4, min=1, max=50)
         cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
         enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
@@ -3256,6 +3297,8 @@ if bpy is not None:
                 self.comfy_url = prefs["comfy_url"]
             if prefs.get("direct_outputs"):
                 self.direct_outputs = int(prefs["direct_outputs"])
+            if "match_crop_size" in prefs:
+                self.match_crop_size = bool(prefs["match_crop_size"])
             if not self.output_dir and prefs.get("output_dir"):
                 self.output_dir = prefs["output_dir"]
             if prefs.get("priority"):
@@ -3286,7 +3329,8 @@ if bpy is not None:
             layout = self.layout
             px0, py0, px1, py1 = uv_to_pixel_bbox(STATE.refine_box_uv, STATE.canvas_w, STATE.canvas_h)
             cw, ch = px1 - px0, py1 - py0
-            out_dims = compute_output_dimensions(cw, ch, self.megapixels)
+            eff_mp = crop_megapixels(cw, ch) if self.match_crop_size else self.megapixels
+            out_dims = compute_output_dimensions(cw, ch, eff_mp)
 
             box = layout.box()
             info = f"Crop Region: {cw} x {ch} px  (at {px0},{py0})"
@@ -3299,8 +3343,11 @@ if bpy is not None:
             layout.prop(self, "prompt")
             layout.prop(self, "ref_image_path")
 
+            layout.prop(self, "match_crop_size")
             row = layout.row(align=True)
-            row.prop(self, "megapixels")
+            sub_mp = row.row(align=True)
+            sub_mp.enabled = not self.match_crop_size
+            sub_mp.prop(self, "megapixels")
             preset_obj = _PRESET_OBJECTS.get(self.preset)
             extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
             if "enable_pe" in extra_keys:
@@ -3314,6 +3361,12 @@ if bpy is not None:
             layout.prop(self, "feather")
 
             box = layout.box()
+            is_in_wf_batch = bool(preset_obj and preset_obj.get("prompt_batch"))
+            if is_in_wf_batch:
+                box.label(
+                    text="In-Workflow JSON Batch: generates all variations in 1 pass (no model reload)",
+                    icon="INFO",
+                )
             if self.backend == "COMFY_DIRECT":
                 row = box.row(align=True)
                 row.prop(self, "comfy_url")
@@ -3407,6 +3460,9 @@ if bpy is not None:
                         staged_images.append(ref_dest)
                         ref_filenames.append(os.path.basename(ref_dest))
 
+                    is_in_wf_batch = bool(preset.get("prompt_batch"))
+                    total_outputs = max(1, int(self.direct_outputs))
+                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if self.match_crop_size else float(self.megapixels)
                     api_wf = build_patched_api_workflow(
                         wf_data=wf_data,
                         preset=preset,
@@ -3415,14 +3471,14 @@ if bpy is not None:
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
-                            "megapixels": float(self.megapixels),
+                            "megapixels": eff_mp,
                             "enable_pe": bool(self.enable_pe),
                             "steps": int(self.steps),
                             "cfg": float(self.cfg),
                         },
+                        batch_count=total_outputs if is_in_wf_batch else None,
                     )
 
-                    total_outputs = max(1, int(self.direct_outputs))
                     jid = uuid.uuid4().hex[:10]
                     job_rec = {
                         "id": jid,
@@ -3446,7 +3502,8 @@ if bpy is not None:
                     STATE.status_msg = f"Direct ComfyUI: {prefix} ({total_outputs} output(s))"
                     _save_comfy_user_prefs(
                         raw_out_dir, self.deadline_pool, self.job_priority,
-                        backend=self.backend, comfy_url=self.comfy_url, direct_outputs=total_outputs,
+                        backend=self.backend, comfy_url=self.comfy_url,
+                        direct_outputs=total_outputs, match_crop_size=self.match_crop_size,
                     )
                     _save_state_to_scene(context.scene)
 
@@ -3455,7 +3512,7 @@ if bpy is not None:
                         "server_url": self.comfy_url,
                         "api_prompt": api_wf,
                         "output_dir": out_dir,
-                        "num_outputs": total_outputs,
+                        "num_outputs": 1 if is_in_wf_batch else total_outputs,
                         "seed_mode": self.seed_mode,
                         "base_seed": int(self.base_seed),
                         "seed_targets": seed_targets,
@@ -3493,6 +3550,12 @@ if bpy is not None:
                         staged_images.append(ref_dest)
                         ref_filenames.append(os.path.basename(ref_dest))
 
+                    is_in_wf_batch = bool(preset.get("prompt_batch"))
+                    num_tasks = max(1, int(self.num_tasks))
+                    batch_size = max(1, int(self.batch_size))
+                    total_outputs = num_tasks * batch_size
+                    eff_mp = crop_megapixels(px1 - px0, py1 - py0) if self.match_crop_size else float(self.megapixels)
+
                     api_wf = build_patched_api_workflow(
                         wf_data=wf_data,
                         preset=preset,
@@ -3501,20 +3564,18 @@ if bpy is not None:
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
-                            "megapixels": float(self.megapixels),
+                            "megapixels": eff_mp,
                             "enable_pe": bool(self.enable_pe),
                             "steps": int(self.steps),
                             "cfg": float(self.cfg),
                         },
+                        batch_count=batch_size if is_in_wf_batch else None,
                     )
 
                     wf_api_path = os.path.join(tmp_dir, "workflow_api.json")
                     with open(wf_api_path, "w", encoding="utf-8") as f:
                         json.dump(api_wf, f, indent=2)
 
-                    num_tasks = max(1, int(self.num_tasks))
-                    batch_size = max(1, int(self.batch_size))
-                    total_outputs = num_tasks * batch_size
                     job_name = f"ImageRefiner_{prefix}"
 
                     job_info_path = os.path.join(tmp_dir, "job_info.job")
@@ -3522,8 +3583,12 @@ if bpy is not None:
                     with open(job_info_path, "w", encoding="utf-8") as f:
                         f.write("Plugin=ComfyUI\n")
                         f.write(f"Name={job_name}\n")
-                        f.write(f"Frames=1-{total_outputs}\n")
-                        f.write(f"ChunkSize={batch_size}\n")
+                        if is_in_wf_batch:
+                            f.write(f"Frames=1-{num_tasks}\n")
+                            f.write("ChunkSize=1\n")
+                        else:
+                            f.write(f"Frames=1-{total_outputs}\n")
+                            f.write(f"ChunkSize={batch_size}\n")
                         f.write(f"Priority={int(self.job_priority)}\n")
                         f.write(f"Pool={self.deadline_pool}\n")
                         f.write(f"OutputDirectory0={out_dir}\n")
@@ -3601,7 +3666,7 @@ if bpy is not None:
                 STATE.status_msg = f"Submitted {prefix} ({total_outputs} outputs)"
                 _save_comfy_user_prefs(
                     out_dir, self.deadline_pool, self.job_priority,
-                    backend=self.backend, comfy_url=self.comfy_url,
+                    backend=self.backend, comfy_url=self.comfy_url, match_crop_size=self.match_crop_size,
                 )
                 _save_state_to_scene(context.scene)
                 _ensure_auto_check_timer()

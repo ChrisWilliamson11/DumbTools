@@ -1,0 +1,80 @@
+{
+  "name": "MiniMax H3 Image Edit (Batched JSON Variations)",
+  "description": "Use Qwen3.5 9B once to generate N distinct JSON edit prompts (p1..pN), then render all N variations in a single MiniMax pass without reloading models.",
+  "workflow": "image_minimax_h3_batched_variations_Workflow.json",
+  "prompt": {
+    "node_id": "43",
+    "input_name": "value"
+  },
+  "source_image": {
+    "node_id": "45",
+    "input_name": "image"
+  },
+  "reference_images": {
+    "max_count": 4,
+    "token_format": "<Picture {n}>",
+    "targets": [
+      {
+        "node_id": "34",
+        "input_prefix": "images.image",
+        "start_index": 2
+      },
+      {
+        "node_id": "32",
+        "input_prefix": "images.image_",
+        "start_index": 2
+      }
+    ]
+  },
+  "output": {
+    "node_id": "9",
+    "input_name": "filename_prefix"
+  },
+  "seeds": [
+    {
+      "node_id": "38",
+      "input_name": "seed"
+    },
+    {
+      "node_id": "34",
+      "input_name": "sampling_mode.seed"
+    }
+  ],
+  "prompt_batch": {
+    "mode": "json_keys",
+    "key_prefix": "p",
+    "default_count": 4,
+    "targets": [
+      {
+        "node_id": "36",
+        "input_name": "value"
+      },
+      {
+        "node_id": "39",
+        "input_name": "value"
+      }
+    ]
+  },
+  "extra_params": [
+    {
+      "key": "megapixels",
+      "label": "Target Megapixels",
+      "type": "float",
+      "node_id": "56",
+      "input_name": "resize_type.megapixels",
+      "default": 16.0,
+      "min": 1.0,
+      "max": 24.0,
+      "description": "Canvas scale in megapixels (4 MP for faster previews, 16 MP native)."
+    },
+    {
+      "key": "enable_pe",
+      "label": "Enable Prompt Enhancer (PE)",
+      "type": "bool",
+      "node_id": "61",
+      "input_name": "value",
+      "default": true,
+      "description": "Use Qwen3.5 9B to generate batched JSON prompt variations."
+    }
+  ]
+}

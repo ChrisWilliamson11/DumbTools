@@ -3118,7 +3118,9 @@ if bpy is not None:
                     mask_key = self._recv_exact(4) if masked else b""
                     payload = self._recv_exact(plen) if plen > 0 else b""
                 except (socket.timeout, TimeoutError):
-                    return {"_timeout": True}
+                    # Mid-frame timeout desyncs stream state; close WS and fall back to HTTP history polling.
+                    self.close()
+                    return None
                 except Exception:
                     self.close()
                     return None
@@ -3312,6 +3314,8 @@ if bpy is not None:
                                                 "status": f"{idx}/{num_outputs}: {nlabel} ({int(val)}/{int(mx)})",
                                             })
                                             break
+                                elif mtype == "execution_success":
+                                    force_hist = True
                                 elif mtype == "execution_error":
                                     err_msg = mdata.get("exception_message") or "ComfyUI execution error"
                                     raise RuntimeError(err_msg)
@@ -3322,6 +3326,8 @@ if bpy is not None:
                     if force_hist or (now - last_hist_poll >= 1.2):
                         last_hist_poll = now
                         h_code, h_data = comfy_http_json(f"{server_url}/api/history/{prompt_id}", timeout=30)
+                        if h_code != 200:
+                            h_code, h_data = comfy_http_json(f"{server_url}/api/history?max_items=10", timeout=30)
                         if h_code == 200 and isinstance(h_data, dict) and prompt_id in h_data:
                             entry = h_data[prompt_id]
                             status = entry.get("status", {})
@@ -3334,6 +3340,12 @@ if bpy is not None:
 
                 items = comfy_collect_output_items(history_entry.get("outputs", {}))
                 saved = [x for x in items if x[2].get("type", "output") == "output"] or items
+                if saved:
+                    _DIRECT_EVENTS.put({
+                        "type": "status",
+                        "job_id": jid,
+                        "status": f"Downloading {len(saved)} output(s)...",
+                    })
                 for _nid, _grp, item in saved:
                     local_out = comfy_download_view_file(server_url, item, output_dir, timeout=60)
                     _DIRECT_EVENTS.put({"type": "output", "job_id": jid, "filepath": local_out})
@@ -3368,129 +3380,133 @@ if bpy is not None:
             except queue.Empty:
                 break
 
-            jid = ev.get("job_id")
-            job = next((j for j in STATE.pending_jobs if j.get("id") == jid), None)
-            if job is None:
-                continue
-            if job.get("status_text") in ("Confirmed", "Discarded"):
-                continue
+            try:
+                jid = ev.get("job_id")
+                job = next((j for j in STATE.pending_jobs if j.get("id") == jid), None)
+                if job is None:
+                    continue
+                if job.get("status_text") in ("Confirmed", "Discarded"):
+                    continue
 
-            etype = ev.get("type")
-            if etype == "status":
-                new_st = ev.get("status", "Running...")
-                if job.get("status_text") != new_st:
-                    job["status_text"] = new_st
-                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {new_st}"
-                    ui_changed = True
-            elif etype == "progress":
-                old_pct = int(_clamp01(job.get("progress", 0.0)) * 100)
-                new_prog = _clamp01(ev.get("progress", 0.0))
-                new_pct = int(new_prog * 100)
-                old_st = job.get("status_text", "")
-                new_st = ev.get("status") or old_st
-                job["progress"] = new_prog
-                if ev.get("status"):
-                    job["status_text"] = ev["status"]
-                if new_pct != old_pct or new_st != old_st:
-                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {job.get('status_text', '')}"
-                    ui_changed = True
-            elif etype == "output":
-                fpath = ev.get("filepath", "")
-                if fpath:
-                    found = list(job.get("found_files", []))
-                    if fpath not in found:
-                        found.append(fpath)
-                        job["found_files"] = found
+                etype = ev.get("type")
+                if etype == "status":
+                    new_st = ev.get("status", "Running...")
+                    if job.get("status_text") != new_st:
+                        job["status_text"] = new_st
+                        STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {new_st}"
+                        ui_changed = True
+                elif etype == "progress":
+                    old_pct = int(_clamp01(job.get("progress", 0.0)) * 100)
+                    new_prog = _clamp01(ev.get("progress", 0.0))
+                    new_pct = int(new_prog * 100)
+                    old_st = job.get("status_text", "")
+                    new_st = ev.get("status") or old_st
+                    job["progress"] = new_prog
+                    if ev.get("status"):
+                        job["status_text"] = ev["status"]
+                    if new_pct != old_pct or new_st != old_st:
+                        STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: {job.get('status_text', '')}"
+                        ui_changed = True
+                elif etype == "output":
+                    fpath = ev.get("filepath", "")
+                    if fpath:
+                        found = list(job.get("found_files", []))
+                        if fpath not in found:
+                            found.append(fpath)
+                            job["found_files"] = found
+                        lid = job.get("layer_id", "")
+                        _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                        if lyr is None:
+                            short_p = (job.get("prompt", "") or "Refine").strip()
+                            if len(short_p) > 22:
+                                short_p = short_p[:19] + "..."
+                            lyr = _make_layer(
+                                name=f"Refine: {short_p}",
+                                kind="REFINE",
+                                source_mode="FILE",
+                                filepath=fpath,
+                                bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
+                                opacity=1.0,
+                                blend_mode="NORMAL",
+                                feather=float(job.get("feather", 24.0)),
+                                job_id=job.get("job_id", ""),
+                                prompt=job.get("prompt", ""),
+                                output_dir=job.get("output_dir", ""),
+                                filename_prefix=job.get("filename_prefix", ""),
+                                variants=found,
+                                active_variant=0,
+                                pending_confirm=True,
+                                refine_stage="REVIEW",
+                                home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
+                                is_pbr_material=bool(job.get("is_pbr_material", False)),
+                            )
+                            STATE.layers.append(lyr)
+                            STATE.active_layer_idx = len(STATE.layers) - 1
+                            job["layer_id"] = lyr["id"]
+                        else:
+                            lyr["variants"] = found
+                            if lyr.get("refine_stage") == "GENERATING" or not lyr.get("filepath"):
+                                lyr["filepath"] = found[0]
+                                lyr["active_variant"] = 0
+                                lyr["pending_confirm"] = True
+                                lyr["refine_stage"] = "REVIEW"
+                                if not lyr.get("home_bbox_uv"):
+                                    lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
+                        if job.get("is_pbr_material") or lyr.get("is_pbr_material"):
+                            lyr["is_pbr_material"] = True
+                            _apply_pbr_outputs_to_layer(lyr, found, build_material=False)
+                        graph_changed = True
+                elif etype == "done":
+                    job["progress"] = 1.0
+                    job["status_text"] = "Done"
+                    job["is_active_direct"] = False
                     lid = job.get("layer_id", "")
                     _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
-                    if lyr is None:
-                        short_p = (job.get("prompt", "") or "Refine").strip()
-                        if len(short_p) > 22:
-                            short_p = short_p[:19] + "..."
-                        lyr = _make_layer(
-                            name=f"Refine: {short_p}",
-                            kind="REFINE",
-                            source_mode="FILE",
-                            filepath=fpath,
-                            bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
-                            opacity=1.0,
-                            blend_mode="NORMAL",
-                            feather=float(job.get("feather", 24.0)),
-                            job_id=job.get("job_id", ""),
-                            prompt=job.get("prompt", ""),
-                            output_dir=job.get("output_dir", ""),
-                            filename_prefix=job.get("filename_prefix", ""),
-                            variants=found,
-                            active_variant=0,
-                            pending_confirm=True,
-                            refine_stage="REVIEW",
-                            home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
-                            is_pbr_material=bool(job.get("is_pbr_material", False)),
-                        )
-                        STATE.layers.append(lyr)
-                        STATE.active_layer_idx = len(STATE.layers) - 1
-                        job["layer_id"] = lyr["id"]
+                    if lyr is not None and (job.get("is_pbr_material") or lyr.get("is_pbr_material")):
+                        try:
+                            mat = _apply_pbr_outputs_to_layer(lyr, job.get("found_files", []), build_material=True)
+                        except Exception as exc:
+                            mat = None
+                            print(f"ImageRefiner: Failed to build PBR material: {exc}")
+                            STATE.status_msg = f"PBR Material error: {str(exc)[:80]}"
+                        if mat is not None:
+                            STATE.status_msg = f"PBR Material '{mat.name}' created ({len(lyr.get('pbr_maps', {}))} maps)"
+                        elif not STATE.status_msg.startswith("PBR Material error:"):
+                            STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
                     else:
-                        lyr["variants"] = found
-                        if lyr.get("refine_stage") == "GENERATING" or not lyr.get("filepath"):
-                            lyr["filepath"] = found[0]
-                            lyr["active_variant"] = 0
-                            lyr["pending_confirm"] = True
-                            lyr["refine_stage"] = "REVIEW"
-                            if not lyr.get("home_bbox_uv"):
-                                lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
-                    if job.get("is_pbr_material") or lyr.get("is_pbr_material"):
-                        lyr["is_pbr_material"] = True
-                        _apply_pbr_outputs_to_layer(lyr, found, build_material=False)
-                    graph_changed = True
-            elif etype == "done":
-                job["progress"] = 1.0
-                job["status_text"] = "Done"
-                job["is_active_direct"] = False
-                lid = job.get("layer_id", "")
-                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
-                if lyr is not None and (job.get("is_pbr_material") or lyr.get("is_pbr_material")):
-                    try:
-                        mat = _apply_pbr_outputs_to_layer(lyr, job.get("found_files", []), build_material=True)
-                    except Exception as exc:
-                        mat = None
-                        print(f"ImageRefiner: Failed to build PBR material: {exc}")
-                        STATE.status_msg = f"PBR Material error: {str(exc)[:80]}"
-                    if mat is not None:
-                        STATE.status_msg = f"PBR Material '{mat.name}' created ({len(lyr.get('pbr_maps', {}))} maps)"
-                    elif not STATE.status_msg.startswith("PBR Material error:"):
                         STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
-                else:
-                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
-                graph_changed = True
-            elif etype == "cancelled":
-                job["status_text"] = "Cancelled"
-                job["is_active_direct"] = False
-                lid = job.get("layer_id", "")
-                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
-                if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
-                    lyr["refine_stage"] = "FRAME"
-                STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Cancelled"
-                graph_changed = True
-            elif etype == "error":
-                err_txt = str(ev.get("error", "") or "Unknown ComfyUI error")
-                job["status_text"] = "Error"
-                job["is_active_direct"] = False
-                lid = job.get("layer_id", "")
-                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
-                if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
-                    lyr["refine_stage"] = "FRAME"
-                STATE.status_msg = f"ComfyUI Error: {err_txt[:80]}"
-                print(f"ImageRefiner Direct ComfyUI error: {err_txt}")
-                try:
-                    wm = bpy.context.window_manager
-                    def _draw_err_popup(self_menu, _ctx):
-                        for line in textwrap.wrap(err_txt, width=72)[:8]:
-                            self_menu.layout.label(text=line)
-                    wm.popup_menu(_draw_err_popup, title="ComfyUI Refine Error", icon="ERROR")
-                except Exception:
-                    pass
-                graph_changed = True
+                    graph_changed = True
+                elif etype == "cancelled":
+                    job["status_text"] = "Cancelled"
+                    job["is_active_direct"] = False
+                    lid = job.get("layer_id", "")
+                    _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                    if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
+                        lyr["refine_stage"] = "FRAME"
+                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Cancelled"
+                    graph_changed = True
+                elif etype == "error":
+                    err_txt = str(ev.get("error", "") or "Unknown ComfyUI error")
+                    job["status_text"] = "Error"
+                    job["is_active_direct"] = False
+                    lid = job.get("layer_id", "")
+                    _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                    if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
+                        lyr["refine_stage"] = "FRAME"
+                    STATE.status_msg = f"ComfyUI Error: {err_txt[:80]}"
+                    print(f"ImageRefiner Direct ComfyUI error: {err_txt}")
+                    try:
+                        wm = bpy.context.window_manager
+                        def _draw_err_popup(self_menu, _ctx):
+                            for line in textwrap.wrap(err_txt, width=72)[:8]:
+                                self_menu.layout.label(text=line)
+                        wm.popup_menu(_draw_err_popup, title="ComfyUI Refine Error", icon="ERROR")
+                    except Exception:
+                        pass
+                    graph_changed = True
+            except Exception as exc:
+                print(f"ImageRefiner: Direct worker tick error: {exc}")
+                ui_changed = True
 
         sc = scene or (bpy.data.scenes[0] if bpy.data.scenes else None)
         if graph_changed:
@@ -3665,7 +3681,7 @@ if bpy is not None:
 
         layout.separator()
         pending_n = len(STATE.pending_jobs)
-        loc_txt = f"Locate ({pending_n})" if pending_n > 0 else "Locate"
+        loc_txt = f"Scan & Load ({pending_n})" if pending_n > 0 else "Scan & Load"
         layout.operator("dumb_ir.locate_outputs", text=loc_txt, icon="VIEWZOOM")
         layout.operator("dumb_ir.toggle_before_after", text="Before/After", icon="IMAGE_ALPHA", depress=STATE.before_after)
         layout.operator("dumb_ir.toggle_overlays", text="", icon="OVERLAY", depress=STATE.show_overlays)
@@ -3675,7 +3691,7 @@ if bpy is not None:
         op_un.redo = False
         op_re = row_u.operator("dumb_ir.undo_redo", text="", icon="RECOVER_LAST")
         op_re.redo = True
-        layout.operator("dumb_ir.sync_comp", text="Sync Comp", icon="NODETREE")
+        layout.operator("dumb_ir.sync_comp", text="Update Comp", icon="NODETREE")
         layout.operator("dumb_ir.save_composite", text="Save...", icon="EXPORT")
 
     def _wrapped_node_header_draw(self, context):
@@ -5415,8 +5431,8 @@ if bpy is not None:
 
     class DUMB_IR_OT_locate_outputs(bpy.types.Operator):
         bl_idname = "dumb_ir.locate_outputs"
-        bl_label = "Locate ComfyUI Outputs"
-        bl_description = "Scan pending jobs' output folders and composite finished results into their exact boxes"
+        bl_label = "Scan Output Folder & Load Files"
+        bl_description = "Scan pending jobs' output folders and load finished results into their layers"
 
         def execute(self, context):
             if not STATE.pending_jobs:
@@ -5648,14 +5664,23 @@ if bpy is not None:
                 ]
                 outputs_map = preset.get("outputs_map") or {}
                 out_spec = preset.get("output") or {}
+                enabled_pbr_roles = None
                 if isinstance(outputs_map, dict) and outputs_map:
+                    enabled_pbr_roles = {
+                        role for role in outputs_map
+                        if bool(getattr(ir_p, f"pbr_map_{role}", True))
+                    }
+                    if not enabled_pbr_roles:
+                        self.report({"ERROR"}, "Enable at least one PBR map (Color, Rough, AO, Height, or Normal).")
+                        return {"CANCELLED"}
                     out_node_ids = [
                         str(v["node_id"])
-                        for v in outputs_map.values()
-                        if isinstance(v, dict) and v.get("node_id")
+                        for role, v in outputs_map.items()
+                        if role in enabled_pbr_roles and isinstance(v, dict) and v.get("node_id")
                     ] or None
                 else:
                     out_node_ids = [str(out_spec["node_id"])] if out_spec.get("node_id") else None
+                res_px = int(getattr(ir_p, "submit_resolution", "1024") or 1024)
 
                 crop_arr = None
                 if needs_source_image:
@@ -5718,9 +5743,15 @@ if bpy is not None:
                             "enable_pe": enable_pe,
                             "steps": steps,
                             "cfg": cfg,
+                            "width": res_px,
+                            "height": res_px,
                         },
                         batch_count=direct_outputs if is_in_wf_batch else None,
                     )
+                    if enabled_pbr_roles is not None and isinstance(outputs_map, dict):
+                        for role, spec in outputs_map.items():
+                            if role not in enabled_pbr_roles and isinstance(spec, dict) and spec.get("node_id"):
+                                api_wf.pop(str(spec["node_id"]), None)
 
                     _lock_active_frame()
                     jid = uuid.uuid4().hex[:10]
@@ -5813,9 +5844,15 @@ if bpy is not None:
                             "enable_pe": enable_pe,
                             "steps": steps,
                             "cfg": cfg,
+                            "width": res_px,
+                            "height": res_px,
                         },
                         batch_count=batch_size if is_in_wf_batch else None,
                     )
+                    if enabled_pbr_roles is not None and isinstance(outputs_map, dict):
+                        for role, spec in outputs_map.items():
+                            if role not in enabled_pbr_roles and isinstance(spec, dict) and spec.get("node_id"):
+                                api_wf.pop(str(spec["node_id"]), None)
 
                     wf_api_path = os.path.join(tmp_dir, "workflow_api.json")
                     with open(wf_api_path, "w", encoding="utf-8") as f:
@@ -6229,7 +6266,7 @@ if bpy is not None:
         submit_backend: EnumProperty(
             name="Backend",
             items=[
-                ("COMFY_DIRECT", "ComfyUI Server (Direct)", "Send directly to a running ComfyUI HTTP server and auto-load results"),
+                ("COMFY_DIRECT", "Direct Server", "Send directly to a running ComfyUI server and auto-load results"),
                 ("DEADLINE", "Deadline Farm", "Submit parallel tasks to Thinkbox Deadline"),
             ],
             default="COMFY_DIRECT",
@@ -6244,13 +6281,29 @@ if bpy is not None:
             default=False,
         )
         submit_megapixels: FloatProperty(name="Target Megapixels", default=4.0, min=0.05, max=24.0)
+        submit_resolution: EnumProperty(
+            name="Resolution",
+            description="Output texture resolution for material generation",
+            items=[
+                ("512", "512 x 512", "Fast preview resolution"),
+                ("1024", "1024 x 1024", "Balanced resolution"),
+                ("1536", "1536 x 1536", "High detail resolution"),
+                ("2048", "2048 x 2048", "Maximum detail resolution"),
+            ],
+            default="1024",
+        )
+        pbr_map_basecolor: BoolProperty(name="Color", default=True)
+        pbr_map_roughness: BoolProperty(name="Rough", default=True)
+        pbr_map_ao: BoolProperty(name="AO", default=True)
+        pbr_map_height: BoolProperty(name="Height", default=True)
+        pbr_map_normal: BoolProperty(name="Normal", default=True)
         submit_steps: IntProperty(name="Steps", default=4, min=1, max=50)
         submit_cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
         submit_enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
         submit_feather: FloatProperty(name="Edge Feather (px)", default=24.0, min=0.0, max=200.0)
         submit_output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="", update=_on_ui_server_changed)
         submit_filename_prefix: StringProperty(name="Filename Prefix", default="")
-        submit_direct_outputs: IntProperty(name="Outputs (Batch)", default=2, min=1, max=20)
+        submit_direct_outputs: IntProperty(name="Number of Images", default=2, min=1, max=20)
         submit_num_tasks: IntProperty(name="Tasks", default=1, min=1, max=50)
         submit_batch_size: IntProperty(name="Batch Size", default=1, min=1, max=20)
         submit_seed_mode: EnumProperty(
@@ -6901,7 +6954,7 @@ if bpy is not None:
             return {"CANCELLED"}
 
     class DUMB_IR_PT_layers(bpy.types.Panel):
-        bl_label = "Layers"
+        bl_label = "Image Refiner"
         bl_idname = "DUMB_IR_PT_layers"
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
@@ -7153,7 +7206,7 @@ if bpy is not None:
             layout.label(text="Alt+Click: Eyedropper | Ctrl+Z: Undo | F: Size", icon="INFO")
 
     class DUMB_IR_PT_comfy(bpy.types.Panel):
-        bl_label = "ComfyUI Refine"
+        bl_label = "Refine"
         bl_idname = "DUMB_IR_PT_comfy"
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
@@ -7174,6 +7227,11 @@ if bpy is not None:
             preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
             needs_source = bool(preset_obj.get("source_image")) if preset_obj else True
             is_pbr_preset = bool(preset_obj and preset_obj.get("is_pbr_material"))
+            has_prompt = bool(preset_obj.get("prompt")) if preset_obj else True
+            extra_keys = {p.get("key") for p in (preset_obj.get("extra_params") or [])} if preset_obj else set()
+            has_megapixels = "megapixels" in extra_keys
+            has_resolution = ("width" in extra_keys) or ("height" in extra_keys)
+            has_outputs_map = bool(is_pbr_preset and preset_obj and preset_obj.get("outputs_map"))
             act = STATE.get_active_layer()
             is_frame = _is_refine_frame(act)
             is_base = bool(act is not None and act.get("kind") == "BASE")
@@ -7191,11 +7249,12 @@ if bpy is not None:
                 else:
                     cw, ch = STATE.canvas_w, STATE.canvas_h
                     lbl_prefix = "Full Image"
-                eff_mp = crop_megapixels(cw, ch) if ir_p.submit_match_crop_size else ir_p.submit_megapixels
-                out_dims = compute_output_dimensions(cw, ch, eff_mp)
                 info = f"{lbl_prefix}: {cw}x{ch} px"
-                if out_dims:
-                    info += f" -> {out_dims[0]}x{out_dims[1]}"
+                if has_megapixels:
+                    eff_mp = crop_megapixels(cw, ch) if ir_p.submit_match_crop_size else ir_p.submit_megapixels
+                    out_dims = compute_output_dimensions(cw, ch, eff_mp)
+                    if out_dims:
+                        info += f" -> {out_dims[0]}x{out_dims[1]}"
                 fbox.label(text=info, icon="IMAGE_PLANE")
             elif act is not None and act.get("refine_stage") in ("GENERATING", "REVIEW"):
                 fbox.label(text=f"{act.get('name', 'Refine')}: Locked ({act.get('refine_stage').title()})", icon="LOCKED")
@@ -7219,54 +7278,71 @@ if bpy is not None:
 
             layout.prop(ir_p, "submit_preset", text="Workflow")
 
-            prow = layout.row(align=True)
-            prow.prop(ir_p, "submit_prompt", text="")
-            cur_txt = (ir_p.submit_prompt or "").strip()
-            is_saved = bool(cur_txt) and any(it.text.strip() == cur_txt for it in ir_p.prompt_templates)
-            op_star = prow.operator(
-                "dumb_ir.prompt_template_action",
-                text="",
-                icon="SOLO_ON" if is_saved else "SOLO_OFF",
-            )
-            op_star.action = "SAVE"
+            if has_megapixels:
+                layout.prop(ir_p, "submit_match_crop_size")
+                sub_mp = layout.row(align=True)
+                sub_mp.enabled = not ir_p.submit_match_crop_size
+                sub_mp.prop(ir_p, "submit_megapixels")
 
-            tbox = layout.box()
-            hdr = tbox.row(align=True)
-            hdr.prop(
-                ir_p,
-                "show_prompt_templates",
-                text=f"Prompt Templates ({len(ir_p.prompt_templates)})",
-                icon="TRIA_DOWN" if ir_p.show_prompt_templates else "TRIA_RIGHT",
-                emboss=False,
-            )
-            if ir_p.show_prompt_templates:
-                lrow = tbox.row()
-                lrow.template_list(
-                    "DUMB_IR_UL_prompt_templates",
-                    "",
-                    ir_p,
-                    "prompt_templates",
-                    ir_p,
-                    "active_prompt_template_index",
-                    rows=3,
-                    maxrows=8,
+            if has_resolution:
+                layout.prop(ir_p, "submit_resolution")
+
+            if has_outputs_map:
+                mrow = layout.row(align=True)
+                mrow.label(text="Maps:")
+                for role in ("basecolor", "roughness", "ao", "height", "normal"):
+                    if role in (preset_obj.get("outputs_map") or {}):
+                        mrow.prop(ir_p, f"pbr_map_{role}", toggle=True)
+
+            if has_prompt:
+                prow = layout.row(align=True)
+                prow.prop(ir_p, "submit_prompt", text="")
+                cur_txt = (ir_p.submit_prompt or "").strip()
+                is_saved = bool(cur_txt) and any(it.text.strip() == cur_txt for it in ir_p.prompt_templates)
+                op_star = prow.operator(
+                    "dumb_ir.prompt_template_action",
+                    text="",
+                    icon="SOLO_ON" if is_saved else "SOLO_OFF",
                 )
-                scol = lrow.column(align=True)
-                op_use = scol.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN")
-                op_use.action = "USE_ACTIVE"
-                op_rem = scol.operator("dumb_ir.prompt_template_action", text="", icon="REMOVE")
-                op_rem.action = "REMOVE_ACTIVE"
-                scol.separator()
-                op_up = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_UP")
-                op_up.action = "MOVE_UP"
-                op_dn = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_DOWN")
-                op_dn.action = "MOVE_DOWN"
+                op_star.action = "SAVE"
+
+                tbox = layout.box()
+                hdr = tbox.row(align=True)
+                hdr.prop(
+                    ir_p,
+                    "show_prompt_templates",
+                    text=f"Prompt Templates ({len(ir_p.prompt_templates)})",
+                    icon="TRIA_DOWN" if ir_p.show_prompt_templates else "TRIA_RIGHT",
+                    emboss=False,
+                )
+                if ir_p.show_prompt_templates:
+                    lrow = tbox.row()
+                    lrow.template_list(
+                        "DUMB_IR_UL_prompt_templates",
+                        "",
+                        ir_p,
+                        "prompt_templates",
+                        ir_p,
+                        "active_prompt_template_index",
+                        rows=3,
+                        maxrows=8,
+                    )
+                    scol = lrow.column(align=True)
+                    op_use = scol.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN")
+                    op_use.action = "USE_ACTIVE"
+                    op_rem = scol.operator("dumb_ir.prompt_template_action", text="", icon="REMOVE")
+                    op_rem.action = "REMOVE_ACTIVE"
+                    scol.separator()
+                    op_up = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_UP")
+                    op_up.action = "MOVE_UP"
+                    op_dn = scol.operator("dumb_ir.prompt_template_action", text="", icon="TRIA_DOWN")
+                    op_dn.action = "MOVE_DOWN"
 
             preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
             is_in_wf_batch = bool(preset_obj and preset_obj.get("prompt_batch"))
             if is_in_wf_batch:
                 layout.label(
-                    text="In-Workflow JSON Batch: generates all variations in 1 pass",
+                    text="Fast Batch: generates all variations in 1 pass",
                     icon="INFO",
                 )
             if ir_p.submit_backend == "COMFY_DIRECT":
@@ -7279,7 +7355,7 @@ if bpy is not None:
             if STATE.pending_jobs or ir_p.submit_backend == "DEADLINE":
                 layout.separator()
                 if ir_p.submit_backend == "DEADLINE":
-                    layout.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
+                    layout.operator("dumb_ir.locate_outputs", text="Scan Output Folder & Load", icon="VIEWZOOM")
                 for idx in range(len(STATE.pending_jobs) - 1, -1, -1):
                     job = STATE.pending_jobs[idx]
                     box = layout.box()
@@ -7296,7 +7372,7 @@ if bpy is not None:
                         except AttributeError:
                             box.label(text=f"Progress: {int(prog * 100)}%")
                     row = box.row(align=True)
-                    row.operator("dumb_ir.locate_outputs", text="Locate", icon="VIEWZOOM")
+                    row.operator("dumb_ir.locate_outputs", text="Load Outputs", icon="VIEWZOOM")
                     op = row.operator("dumb_ir.pick_job_output", text="Pick File...", icon="FILE_FOLDER")
                     op.job_id = job.get("id", "")
                     if is_direct:
@@ -7328,14 +7404,10 @@ if bpy is not None:
             preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
             extra_keys = {p.get("key") for p in (preset_obj.get("extra_params", []) if preset_obj else [])}
 
-            layout.prop(ir_p, "submit_ref_image_path")
-            layout.prop(ir_p, "submit_match_crop_size")
-            row = layout.row(align=True)
-            sub_mp = row.row(align=True)
-            sub_mp.enabled = not ir_p.submit_match_crop_size
-            sub_mp.prop(ir_p, "submit_megapixels")
+            if preset_obj and preset_obj.get("reference_images"):
+                layout.prop(ir_p, "submit_ref_image_path")
             if "enable_pe" in extra_keys:
-                row.prop(ir_p, "submit_enable_pe")
+                layout.prop(ir_p, "submit_enable_pe")
             if "steps" in extra_keys or "cfg" in extra_keys:
                 row2 = layout.row(align=True)
                 if "steps" in extra_keys:
@@ -7482,7 +7554,7 @@ if bpy is not None:
             return {"FINISHED"}
 
     class DUMB_IR_PT_comfy_server(bpy.types.Panel):
-        bl_label = "ComfyUI Server"
+        bl_label = "Server Settings"
         bl_idname = "DUMB_IR_PT_comfy_server"
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
@@ -7529,9 +7601,9 @@ if bpy is not None:
                 layout.label(text=f"Server Queue: {r_cnt} running, {p_cnt} pending", icon="TIME")
 
             row = layout.row(align=True)
-            row.operator("dumb_ir.comfy_interrupt", text="Interrupt", icon="CANCEL")
-            row.operator("dumb_ir.comfy_free_vram", text="Free VRAM", icon="TRASH")
-            row.operator("dumb_ir.comfy_open_in_browser", text="Open UI", icon="URL")
+            row.operator("dumb_ir.comfy_interrupt", text="Stop Current", icon="CANCEL")
+            row.operator("dumb_ir.comfy_free_vram", text="Clear Memory", icon="TRASH")
+            row.operator("dumb_ir.comfy_open_in_browser", text="Open in Browser", icon="URL")
 
             layout.separator()
             layout.prop(ir_p, "check_preset", text="")
@@ -7815,7 +7887,7 @@ if bpy is not None:
         def draw(self, context):
             layout = self.layout
             layout.operator("dumb_ir.submit_refine", text="Refine Active Frame", icon="SHADERFX")
-            layout.operator("dumb_ir.locate_outputs", text="Locate Outputs", icon="VIEWZOOM")
+            layout.operator("dumb_ir.locate_outputs", text="Scan Output Folder & Load", icon="VIEWZOOM")
             layout.separator()
             layout.operator("dumb_ir.sync_comp", text="Sync Compositor Graph", icon="NODETREE")
 

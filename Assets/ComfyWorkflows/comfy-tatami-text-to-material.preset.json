@@ -31,6 +31,16 @@
       "key": "cfg",
       "node_id": "117",
       "input_name": "cfg"
+    },
+    {
+      "key": "width",
+      "node_id": "115",
+      "input_name": "width"
+    },
+    {
+      "key": "height",
+      "node_id": "115",
+      "input_name": "height"
     }
   ]
 }

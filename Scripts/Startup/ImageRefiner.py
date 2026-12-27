@@ -1376,6 +1376,9 @@ if bpy is not None:
         mask_image_name="",
         refine_stage="",
         home_bbox_uv=None,
+        is_pbr_material=False,
+        pbr_maps=None,
+        pbr_material_name="",
     ):
         return {
             "id": uuid.uuid4().hex[:10],
@@ -1399,6 +1402,9 @@ if bpy is not None:
             "mask_image_name": str(mask_image_name or ""),
             "refine_stage": str(refine_stage or ""),
             "home_bbox_uv": list(home_bbox_uv) if home_bbox_uv else None,
+            "is_pbr_material": bool(is_pbr_material),
+            "pbr_maps": dict(pbr_maps) if pbr_maps else {},
+            "pbr_material_name": str(pbr_material_name or ""),
         }
 
     def _is_refine_frame(lyr):

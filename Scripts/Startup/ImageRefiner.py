@@ -7357,7 +7357,11 @@ if bpy is not None:
 
         def execute(self, context):
             ir_p = context.scene.dumb_ir
-            models_dir = os.path.normpath(bpy.path.abspath((ir_p.comfy_models_dir or "").strip()))
+            raw_dir = (ir_p.comfy_models_dir or "").strip()
+            if not raw_dir:
+                self.report({"ERROR"}, "Please set a valid ComfyUI/models folder first.")
+                return {"CANCELLED"}
+            models_dir = os.path.normpath(bpy.path.abspath(raw_dir))
             if not models_dir or not os.path.isdir(models_dir):
                 self.report({"ERROR"}, "Please set a valid ComfyUI/models folder first.")
                 return {"CANCELLED"}

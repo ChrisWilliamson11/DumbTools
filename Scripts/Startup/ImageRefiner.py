@@ -659,7 +659,7 @@ def comfy_test_connection(server_url, timeout=5):
     if not url:
         return False, "Server URL is empty."
     try:
-        code, data = comfy_http_json(f"{url}/system_stats", timeout=timeout)
+        code, data = comfy_http_json(f"{url}/api/system_stats", timeout=timeout)
         if code == 200:
             ver = (data.get("system") or {}).get("comfyui_version", "")
             return True, f"Connected ({ver})" if ver else "Connected"
@@ -698,7 +698,7 @@ def comfy_upload_image(server_url, local_path, subfolder="image_refiner", timeou
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
 
-    url = f"{server_url.rstrip('/')}/upload/image"
+    url = f"{server_url.rstrip('/')}/api/upload/image"
     req = urllib.request.Request(
         url,
         data=body,
@@ -716,7 +716,7 @@ def comfy_download_view_file(server_url, item, output_dir, timeout=60):
         "subfolder": item.get("subfolder", ""),
         "type": item.get("type", "output"),
     })
-    url = f"{server_url.rstrip('/')}/view?{params}"
+    url = f"{server_url.rstrip('/')}/api/view?{params}"
     req = urllib.request.Request(url, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     sub = item.get("subfolder", "").strip("/\\")
@@ -832,7 +832,7 @@ def comfy_get_system_stats(server_url, timeout=5):
     if not url:
         return False, {"error": "Server URL is empty."}
     try:
-        code, data = comfy_http_json(f"{url}/system_stats", timeout=timeout)
+        code, data = comfy_http_json(f"{url}/api/system_stats", timeout=timeout)
         if code != 200 or not isinstance(data, dict):
             return False, {"error": f"HTTP {code}"}
         sys_info = data.get("system") or {}
@@ -854,7 +854,7 @@ def comfy_interrupt(server_url, timeout=10):
     """Interrupt the currently running ComfyUI generation."""
     url = (server_url or "").strip().rstrip("/")
     try:
-        code, _ = comfy_http_json(f"{url}/interrupt", method="POST", payload={}, timeout=timeout)
+        code, _ = comfy_http_json(f"{url}/api/interrupt", method="POST", payload={}, timeout=timeout)
         return (code == 200), (f"Interrupt sent" if code == 200 else f"HTTP {code}")
     except Exception as exc:
         return False, str(exc)
@@ -885,7 +885,7 @@ def comfy_get_queue(server_url, timeout=4):
     """Query GET /queue on ComfyUI -> (ok, running_list, pending_list, err_msg)."""
     url = (server_url or "").strip().rstrip("/")
     try:
-        code, data = comfy_http_json(f"{url}/queue", timeout=timeout)
+        code, data = comfy_http_json(f"{url}/api/queue", timeout=timeout)
         if code != 200 or not isinstance(data, dict):
             return False, [], [], f"HTTP {code}"
         running = [x for x in (_summarize_comfy_queue_item(e) for e in data.get("queue_running", [])) if x]
@@ -902,7 +902,7 @@ def comfy_delete_queue_items(server_url, prompt_ids, timeout=5):
     if not ids:
         return False, "No prompt IDs"
     try:
-        code, _ = comfy_http_json(f"{url}/queue", method="POST", payload={"delete": ids}, timeout=timeout)
+        code, _ = comfy_http_json(f"{url}/api/queue", method="POST", payload={"delete": ids}, timeout=timeout)
         return (code == 200), ("Deleted from server queue" if code == 200 else f"HTTP {code}")
     except Exception as exc:
         return False, str(exc)
@@ -912,7 +912,7 @@ def comfy_clear_queue(server_url, timeout=5):
     """Clear all pending items from the ComfyUI server queue."""
     url = (server_url or "").strip().rstrip("/")
     try:
-        code, _ = comfy_http_json(f"{url}/queue", method="POST", payload={"clear": True}, timeout=timeout)
+        code, _ = comfy_http_json(f"{url}/api/queue", method="POST", payload={"clear": True}, timeout=timeout)
         return (code == 200), ("Cleared server queue" if code == 200 else f"HTTP {code}")
     except Exception as exc:
         return False, str(exc)
@@ -923,7 +923,7 @@ def comfy_free_vram(server_url, timeout=15):
     url = (server_url or "").strip().rstrip("/")
     try:
         code, _ = comfy_http_json(
-            f"{url}/free",
+            f"{url}/api/free",
             method="POST",
             payload={"unload_models": True, "free_memory": True},
             timeout=timeout,
@@ -940,7 +940,7 @@ def comfy_push_workflow(server_url, wf_data, workflow_filename, timeout=15):
     if not fname.lower().endswith(".json"):
         fname += ".json"
     encoded_path = urllib.parse.quote(f"workflows/{fname}", safe="")
-    target_url = f"{url}/userdata/{encoded_path}?overwrite=true"
+    target_url = f"{url}/api/userdata/{encoded_path}?overwrite=true"
     data = json.dumps(wf_data, indent=2).encode("utf-8")
     req = urllib.request.Request(
         target_url,
@@ -1000,9 +1000,9 @@ def comfy_check_workflow(server_url, wf_data, timeout=20, http_fn=None):
     if not url:
         return {"ok": False, "error": "Server URL is empty.", "missing_nodes": [], "missing_models": []}
 
-    code, obj_info = fetcher(f"{url}/object_info", timeout=timeout)
+    code, obj_info = fetcher(f"{url}/api/object_info", timeout=timeout)
     if code != 200 or not isinstance(obj_info, dict):
-        return {"ok": False, "error": f"/object_info returned HTTP {code}", "missing_nodes": [], "missing_models": []}
+        return {"ok": False, "error": f"/api/object_info returned HTTP {code}", "missing_nodes": [], "missing_models": []}
 
     api_prompt = convert_ui_workflow_to_api(wf_data)
     missing_nodes = []
@@ -1037,7 +1037,7 @@ def comfy_check_workflow(server_url, wf_data, timeout=20, http_fn=None):
         m_name = m["name"]
         m_norm = os.path.basename(m_name.replace("\\", "/").lower())
         if m_dir and m_dir not in dir_cache:
-            m_code, m_list = fetcher(f"{url}/models/{urllib.parse.quote(m_dir)}", timeout=timeout)
+            m_code, m_list = fetcher(f"{url}/api/models/{urllib.parse.quote(m_dir)}", timeout=timeout)
             dir_cache[m_dir] = _normalize_model_names(m_list) if m_code == 200 and isinstance(m_list, list) else set()
         avail = dir_cache.get(m_dir, set()) | loader_choices
         if m_norm not in avail:
@@ -2759,6 +2759,7 @@ if bpy is not None:
             return None
         clean_name = (mat_name or "Tatami_PBR").strip() or "Tatami_PBR"
         mat = bpy.data.materials.get(clean_name) or bpy.data.materials.new(name=clean_name)
+        mat.use_fake_user = True
         mat.use_nodes = True
         nt = mat.node_tree
         nodes = nt.nodes
@@ -2841,8 +2842,10 @@ if bpy is not None:
                 if bc in found_files:
                     lyr["active_variant"] = found_files.index(bc)
         if build_material and pbr_maps:
-            mat_name = lyr.get("pbr_material_name") or lyr.get("filename_prefix") or lyr.get("name") or "Tatami_PBR"
-            mat = create_or_update_pbr_material(mat_name, pbr_maps)
+            base_name = lyr.get("pbr_material_name") or lyr.get("filename_prefix") or lyr.get("name") or "Tatami"
+            if not base_name.lower().endswith("_pbr"):
+                base_name = f"{base_name}_PBR"
+            mat = create_or_update_pbr_material(base_name, pbr_maps)
             if mat is not None:
                 lyr["pbr_material_name"] = mat.name
                 return mat
@@ -3234,7 +3237,7 @@ if bpy is not None:
                     output_node_ids=out_node_ids,
                 )
                 code, resp = comfy_http_json(
-                    f"{server_url}/prompt",
+                    f"{server_url}/api/prompt",
                     method="POST",
                     payload={"prompt": task_prompt, "client_id": client_id},
                     timeout=60,
@@ -3318,7 +3321,7 @@ if bpy is not None:
                     now = time.time()
                     if force_hist or (now - last_hist_poll >= 1.2):
                         last_hist_poll = now
-                        h_code, h_data = comfy_http_json(f"{server_url}/history/{prompt_id}", timeout=30)
+                        h_code, h_data = comfy_http_json(f"{server_url}/api/history/{prompt_id}", timeout=30)
                         if h_code == 200 and isinstance(h_data, dict) and prompt_id in h_data:
                             entry = h_data[prompt_id]
                             status = entry.get("status", {})
@@ -3447,10 +3450,15 @@ if bpy is not None:
                 lid = job.get("layer_id", "")
                 _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
                 if lyr is not None and (job.get("is_pbr_material") or lyr.get("is_pbr_material")):
-                    mat = _apply_pbr_outputs_to_layer(lyr, job.get("found_files", []), build_material=True)
+                    try:
+                        mat = _apply_pbr_outputs_to_layer(lyr, job.get("found_files", []), build_material=True)
+                    except Exception as exc:
+                        mat = None
+                        print(f"ImageRefiner: Failed to build PBR material: {exc}")
+                        STATE.status_msg = f"PBR Material error: {str(exc)[:80]}"
                     if mat is not None:
                         STATE.status_msg = f"PBR Material '{mat.name}' created ({len(lyr.get('pbr_maps', {}))} maps)"
-                    else:
+                    elif not STATE.status_msg.startswith("PBR Material error:"):
                         STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
                 else:
                     STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"

@@ -2016,6 +2016,197 @@ if bpy is not None:
             _WET_SIM_RUNNING = True
             bpy.app.timers.register(_wet_sim_tick, first_interval=0.06)
 
+    _PSD_BLEND_KEYS = {
+        "NORMAL": b"norm",
+        "MULTIPLY": b"mul ",
+        "SCREEN": b"scrn",
+        "ADD": b"lddg",
+        "OVERLAY": b"over",
+        "DARKEN": b"dark",
+        "LIGHTEN": b"lite",
+        "SOFT_LIGHT": b"sLit",
+        "COLOR": b"colr",
+    }
+
+    def _linear_to_srgb_u8(arr_rgb):
+        a = np.clip(arr_rgb, 0.0, 1.0)
+        srgb = np.where(a <= 0.0031308, a * 12.92, 1.055 * np.power(np.maximum(a, 0.0031308), 1.0 / 2.4) - 0.055)
+        return np.clip(np.rint(srgb * 255.0), 0, 255).astype(np.uint8)
+
+    def _get_layer_rgba_patch(state, scene, lyr):
+        """Return (H_src, W_src, 4) float32 bottom-up RGBA array for a layer, or None."""
+        if lyr.get("refine_stage") in ("FRAME", "GENERATING"):
+            return None
+        mode, fpath, bname = state.get_layer_source(lyr)
+        if mode == "FILE" and not fpath:
+            return None
+        lid = lyr.get("id", "")
+        if lyr.get("kind") == "PAINT" and (lid in state.paint_arrays or lid in state.wet_gpu_canvases):
+            wc_gpu = state.wet_gpu_canvases.get(lid)
+            if state.use_gpu_paint and dumb_paint_gpu.is_gpu_available() and wc_gpu is not None:
+                return wc_gpu.readback_rgba()
+            wc = state.wet_canvases.get(lid)
+            sbuf = state.paint_arrays[lid]
+            full_arr = sbuf.to_full_rgba()
+            return wc.composite_preview(full_arr) if (wc is not None and wc.is_wet()) else full_arr
+        if mode == "FILE":
+            return _load_file_rgba_numpy(fpath)
+        if mode in ("BLENDER_IMAGE", "RENDER_RESULT"):
+            target_name = "Render Result" if mode == "RENDER_RESULT" else bname
+            return _load_blender_image_rgba_numpy(target_name, scene=scene)
+        return None
+
+    def save_layered_psd(state, scene, out_path):
+        """Write an 8-bit RGBA layered Adobe Photoshop (.psd) file with blend modes, opacity, visibility, and masks."""
+        import struct
+        if not state.has_canvas():
+            raise ValueError("No base image loaded.")
+        w, h = int(state.canvas_w), int(state.canvas_h)
+
+        layer_entries = []
+        for lyr in state.layers:
+            try:
+                patch = _get_layer_rgba_patch(state, scene, lyr)
+            except Exception as exc:
+                print(f"ImageRefiner: Skipping layer '{lyr.get('name')}' during PSD export: {exc}")
+                continue
+            if patch is None:
+                continue
+
+            px0, py0, px1, py1 = uv_to_pixel_bbox(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), w, h)
+            pw, ph = max(1, px1 - px0), max(1, py1 - py0)
+            if patch.shape[1] != pw or patch.shape[0] != ph:
+                patch = _resize_rgba_bilinear(patch, pw, ph)
+
+            feather_px = float(lyr.get("feather", 0.0))
+            if feather_px > 0.5 and lyr.get("kind") != "BASE":
+                yy = np.minimum(np.arange(ph, dtype=np.float32) + 0.5, ph - 0.5 - np.arange(ph, dtype=np.float32))
+                xx = np.minimum(np.arange(pw, dtype=np.float32) + 0.5, pw - 0.5 - np.arange(pw, dtype=np.float32))
+                fmask = np.clip(np.minimum(yy[:, None], xx[None, :]) / feather_px, 0.0, 1.0)
+                patch = patch.copy()
+                patch[:, :, 3] *= fmask
+
+            # Convert bottom-up linear float32 to top-down 8-bit sRGB + linear Alpha
+            rgb_u8 = _linear_to_srgb_u8(patch[::-1, :, :3])
+            a_u8 = np.clip(np.rint(patch[::-1, :, 3] * 255.0), 0, 255).astype(np.uint8)
+
+            lid = lyr.get("id", "")
+            mask_arr = state.mask_arrays.get(lid)
+            if mask_arr is None and lyr.get("mask_image_name"):
+                mask_arr = _ensure_layer_mask_array(lyr)
+            mask_u8 = None
+            if mask_arr is not None and mask_arr.shape[:2] == (h, w):
+                mask_u8 = np.clip(np.rint(mask_arr[::-1, :] * 255.0), 0, 255).astype(np.uint8)
+
+            layer_entries.append({
+                "name": str(lyr.get("name") or "Layer"),
+                "top": h - py1,
+                "left": px0,
+                "bottom": h - py0,
+                "right": px1,
+                "rgb": rgb_u8,
+                "alpha": a_u8,
+                "mask": mask_u8,
+                "opacity": int(round(max(0.0, min(1.0, float(lyr.get("opacity", 1.0)))) * 255)),
+                "visible": bool(lyr.get("visible", True)),
+                "blend_key": _PSD_BLEND_KEYS.get(lyr.get("blend_mode", "NORMAL"), b"norm"),
+            })
+
+        # Build Layer Records + Channel Data
+        records_buf = bytearray()
+        channels_buf = bytearray()
+        for ent in layer_entries:
+            lh = ent["bottom"] - ent["top"]
+            lw = ent["right"] - ent["left"]
+            plane_len = 2 + (lw * lh)  # 2-byte compression=0 (raw) + raw bytes
+
+            ch_infos = [
+                (0, plane_len),
+                (1, plane_len),
+                (2, plane_len),
+                (-1, plane_len),
+            ]
+            if ent["mask"] is not None:
+                ch_infos.append((-2, 2 + (w * h)))
+
+            records_buf.extend(struct.pack(">4i", ent["top"], ent["left"], ent["bottom"], ent["right"]))
+            records_buf.extend(struct.pack(">H", len(ch_infos)))
+            for cid, clen in ch_infos:
+                records_buf.extend(struct.pack(">hI", cid, clen))
+
+            flags = 0x00 if ent["visible"] else 0x02
+            records_buf.extend(b"8BIM")
+            records_buf.extend(ent["blend_key"])
+            records_buf.extend(struct.pack(">4B", ent["opacity"], 0, flags, 0))
+
+            extra = bytearray()
+            if ent["mask"] is not None:
+                extra.extend(struct.pack(">I", 20))
+                extra.extend(struct.pack(">4i2B2B", 0, 0, h, w, 255, 0, 0, 0))
+            else:
+                extra.extend(struct.pack(">I", 0))
+            extra.extend(struct.pack(">I", 0))  # blending ranges
+
+            name_bytes = ent["name"].encode("latin1", errors="replace")[:255]
+            pascal_len = 1 + len(name_bytes)
+            pad_len = (4 - (pascal_len % 4)) % 4
+            extra.append(len(name_bytes))
+            extra.extend(name_bytes)
+            extra.extend(b"\x00" * pad_len)
+
+            # Unicode layer name ('luni') tagged block so non-ASCII names survive
+            u16 = ent["name"].encode("utf-16-be")
+            luni_payload = struct.pack(">I", len(ent["name"])) + u16
+            if len(luni_payload) % 2:
+                luni_payload += b"\x00"
+            extra.extend(b"8BIMluni")
+            extra.extend(struct.pack(">I", len(luni_payload)))
+            extra.extend(luni_payload)
+
+            records_buf.extend(struct.pack(">I", len(extra)))
+            records_buf.extend(extra)
+
+            # Channel data (compression = 0 raw)
+            for c_idx in range(3):
+                channels_buf.extend(struct.pack(">H", 0))
+                channels_buf.extend(np.ascontiguousarray(ent["rgb"][:, :, c_idx]).tobytes())
+            channels_buf.extend(struct.pack(">H", 0))
+            channels_buf.extend(np.ascontiguousarray(ent["alpha"]).tobytes())
+            if ent["mask"] is not None:
+                channels_buf.extend(struct.pack(">H", 0))
+                channels_buf.extend(np.ascontiguousarray(ent["mask"]).tobytes())
+
+        layer_info = bytearray()
+        layer_info.extend(struct.pack(">h", len(layer_entries)))
+        layer_info.extend(records_buf)
+        layer_info.extend(channels_buf)
+        if len(layer_info) % 2:
+            layer_info.append(0)
+
+        layer_and_mask = bytearray()
+        layer_and_mask.extend(struct.pack(">I", len(layer_info)))
+        layer_and_mask.extend(layer_info)
+        layer_and_mask.extend(struct.pack(">I", 0))  # global layer mask info
+        if len(layer_and_mask) % 2:
+            layer_and_mask.append(0)
+
+        # Flattened composite preview (required at end of PSD)
+        comp = flatten_canvas_rgba(state, scene)
+        comp_rgb = _linear_to_srgb_u8(comp[::-1, :, :3])
+        comp_a = np.clip(np.rint(comp[::-1, :, 3] * 255.0), 0, 255).astype(np.uint8)
+
+        with open(out_path, "wb") as f:
+            # Header: 8BPS, version 1, 6 reserved bytes, 4 channels, H, W, 8-bit, RGB(3)
+            f.write(struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 4, h, w, 8, 3))
+            f.write(struct.pack(">I", 0))  # Color Mode Data
+            f.write(struct.pack(">I", 0))  # Image Resources
+            f.write(struct.pack(">I", len(layer_and_mask)))
+            f.write(layer_and_mask)
+            f.write(struct.pack(">H", 0))  # Composite compression = 0 (raw)
+            for c_idx in range(3):
+                f.write(np.ascontiguousarray(comp_rgb[:, :, c_idx]).tobytes())
+            f.write(np.ascontiguousarray(comp_a).tobytes())
+
     def flatten_canvas_rgba(state, scene, max_layer_index=None):
         """Flatten Base + visible layers into a (H, W, 4) float32 numpy array (bottom-up)."""
         if not state.has_canvas():
@@ -5194,6 +5385,26 @@ if bpy is not None:
                 self.report({"ERROR"}, f"Save failed: {exc}")
                 return {"CANCELLED"}
 
+    class DUMB_IR_OT_save_psd(bpy.types.Operator, ExportHelper):
+        bl_idname = "dumb_ir.save_psd"
+        bl_label = "Save Layered PSD"
+        bl_description = "Save all layers, blend modes, opacity, visibility, and masks as a layered .psd file"
+
+        filename_ext = ".psd"
+        filter_glob: StringProperty(default="*.psd", options={"HIDDEN"})
+
+        def execute(self, context):
+            if not STATE.has_canvas():
+                self.report({"ERROR"}, "No base image loaded.")
+                return {"CANCELLED"}
+            try:
+                save_layered_psd(STATE, context.scene, self.filepath)
+                self.report({"INFO"}, f"Saved layered PSD to {self.filepath}")
+                return {"FINISHED"}
+            except Exception as exc:
+                self.report({"ERROR"}, f"PSD save failed: {exc}")
+                return {"CANCELLED"}
+
     class DUMB_IR_OT_locate_outputs(bpy.types.Operator):
         bl_idname = "dumb_ir.locate_outputs"
         bl_label = "Locate ComfyUI Outputs"
@@ -7568,6 +7779,7 @@ if bpy is not None:
             layout.operator("dumb_ir.reload_source", text="Reload Base Image", icon="FILE_REFRESH")
             layout.separator()
             layout.operator("dumb_ir.save_composite", text="Save Composite...", icon="EXPORT")
+            layout.operator("dumb_ir.save_psd", text="Save Layered PSD...", icon="IMAGE_DATA")
 
     class DUMB_IR_MT_menu_layer(bpy.types.Menu):
         bl_idname = "DUMB_IR_MT_menu_layer"
@@ -7650,6 +7862,7 @@ if bpy is not None:
         DUMB_IR_MT_blend_modes,
         DUMB_IR_OT_sync_comp,
         DUMB_IR_OT_save_composite,
+        DUMB_IR_OT_save_psd,
         DUMB_IR_OT_locate_outputs,
         DUMB_IR_OT_pick_job_output,
         DUMB_IR_OT_refresh_pools,

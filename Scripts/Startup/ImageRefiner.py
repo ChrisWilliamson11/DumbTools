@@ -845,6 +845,64 @@ def comfy_interrupt(server_url, timeout=10):
         return False, str(exc)
 
 
+def _summarize_comfy_queue_item(entry):
+    """Extract (number, prompt_id, label) from a ComfyUI /queue entry."""
+    if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+        return None
+    num = entry[0]
+    pid = str(entry[1] or "")
+    prompt_dict = entry[2] if isinstance(entry[2], dict) else {}
+    label = ""
+    for node in prompt_dict.values():
+        if not isinstance(node, dict):
+            continue
+        if node.get("class_type") == "SaveImage":
+            fp = (node.get("inputs") or {}).get("filename_prefix")
+            if isinstance(fp, str) and fp.strip():
+                label = fp.strip()
+                break
+    if not label:
+        label = f"{len(prompt_dict)} nodes ({pid[:6]})"
+    return {"number": num, "prompt_id": pid, "label": label}
+
+
+def comfy_get_queue(server_url, timeout=4):
+    """Query GET /queue on ComfyUI -> (ok, running_list, pending_list, err_msg)."""
+    url = (server_url or "").strip().rstrip("/")
+    try:
+        code, data = comfy_http_json(f"{url}/queue", timeout=timeout)
+        if code != 200 or not isinstance(data, dict):
+            return False, [], [], f"HTTP {code}"
+        running = [x for x in (_summarize_comfy_queue_item(e) for e in data.get("queue_running", [])) if x]
+        pending = [x for x in (_summarize_comfy_queue_item(e) for e in data.get("queue_pending", [])) if x]
+        return True, running, pending, ""
+    except Exception as exc:
+        return False, [], [], str(exc)
+
+
+def comfy_delete_queue_items(server_url, prompt_ids, timeout=5):
+    """Delete specific pending prompt IDs from the ComfyUI server queue."""
+    url = (server_url or "").strip().rstrip("/")
+    ids = [str(pid) for pid in (prompt_ids or ()) if pid]
+    if not ids:
+        return False, "No prompt IDs"
+    try:
+        code, _ = comfy_http_json(f"{url}/queue", method="POST", payload={"delete": ids}, timeout=timeout)
+        return (code == 200), ("Deleted from server queue" if code == 200 else f"HTTP {code}")
+    except Exception as exc:
+        return False, str(exc)
+
+
+def comfy_clear_queue(server_url, timeout=5):
+    """Clear all pending items from the ComfyUI server queue."""
+    url = (server_url or "").strip().rstrip("/")
+    try:
+        code, _ = comfy_http_json(f"{url}/queue", method="POST", payload={"clear": True}, timeout=timeout)
+        return (code == 200), ("Cleared server queue" if code == 200 else f"HTTP {code}")
+    except Exception as exc:
+        return False, str(exc)
+
+
 def comfy_free_vram(server_url, timeout=15):
     """Ask ComfyUI to unload models and free GPU VRAM."""
     url = (server_url or "").strip().rstrip("/")
@@ -1412,6 +1470,9 @@ if bpy is not None:
             self.pressed_kind = ""
             self.server_status_text = ""
             self.server_gpu_text = ""
+            self.server_queue_running = []
+            self.server_queue_pending = []
+            self.server_queue_error = ""
             self.checked_preset_id = ""
             self.missing_nodes = []
             self.missing_models = []
@@ -3082,14 +3143,23 @@ if bpy is not None:
                 STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Cancelled"
                 graph_changed = True
             elif etype == "error":
+                err_txt = str(ev.get("error", "") or "Unknown ComfyUI error")
                 job["status_text"] = "Error"
                 job["is_active_direct"] = False
                 lid = job.get("layer_id", "")
                 _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
                 if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
                     lyr["refine_stage"] = "FRAME"
-                STATE.status_msg = f"ComfyUI Error: {ev.get('error', '')[:80]}"
-                print(f"ImageRefiner Direct ComfyUI error: {ev.get('error')}")
+                STATE.status_msg = f"ComfyUI Error: {err_txt[:80]}"
+                print(f"ImageRefiner Direct ComfyUI error: {err_txt}")
+                try:
+                    wm = bpy.context.window_manager
+                    def _draw_err_popup(self_menu, _ctx):
+                        for line in textwrap.wrap(err_txt, width=72)[:8]:
+                            self_menu.layout.label(text=line)
+                    wm.popup_menu(_draw_err_popup, title="ComfyUI Refine Error", icon="ERROR")
+                except Exception:
+                    pass
                 graph_changed = True
 
         sc = scene or (bpy.data.scenes[0] if bpy.data.scenes else None)
@@ -3336,6 +3406,11 @@ if bpy is not None:
         layout.operator("dumb_ir.toggle_before_after", text="Before/After", icon="IMAGE_ALPHA", depress=STATE.before_after)
         layout.operator("dumb_ir.toggle_overlays", text="", icon="OVERLAY", depress=STATE.show_overlays)
         layout.operator("dumb_ir.toggle_masks", text="", icon="MOD_MASK", depress=STATE.show_masks)
+        row_u = layout.row(align=True)
+        op_un = row_u.operator("dumb_ir.undo_redo", text="", icon="LOOP_BACK")
+        op_un.redo = False
+        op_re = row_u.operator("dumb_ir.undo_redo", text="", icon="RECOVER_LAST")
+        op_re.redo = True
         layout.operator("dumb_ir.sync_comp", text="Sync Comp", icon="NODETREE")
         layout.operator("dumb_ir.save_composite", text="Save...", icon="EXPORT")
 
@@ -3537,6 +3612,9 @@ if bpy is not None:
                 # Pending job dashed overlays & live progress bar
                 for job in STATE.pending_jobs:
                     is_direct = bool(job.get("is_active_direct"))
+                    st_lbl = job.get("status_text") or "Pending"
+                    if st_lbl in ("Error", "Cancelled", "Done", "Confirmed", "Discarded"):
+                        continue
                     if not is_direct and job.get("found_files"):
                         continue
                     ju0, jv0, ju1, jv1 = job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
@@ -4208,6 +4286,7 @@ if bpy is not None:
                         if wc_gpu is not None:
                             self._gpu_last = (px, py)
                             self._gpu_cfg = cfg
+                            self._gpu_dirty_bbox = None
                             self._gpu_stamp_or_deposit(wc_gpu, px, py, pres, (tilt[0], tilt[1]), (1.0, 0.0), cfg)
                         else:
                             self._paint_stroke.begin(sbuf, px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]), cfg=cfg, wet_canvas=wc)
@@ -4256,6 +4335,13 @@ if bpy is not None:
 
             return {"FINISHED"}
 
+        def _expand_gpu_dirty(self, x0, y0, x1, y1):
+            db = getattr(self, "_gpu_dirty_bbox", None)
+            if db is None:
+                self._gpu_dirty_bbox = [x0, y0, x1, y1]
+            else:
+                self._gpu_dirty_bbox = [min(db[0], x0), min(db[1], y0), max(db[2], x1), max(db[3], y1)]
+
         def _gpu_stamp_or_deposit(self, wc_gpu, px, py, pres, tilt_xy, tang_xy, cfg):
             btype = cfg["brush"]
             rad = cfg["radius"]
@@ -4266,6 +4352,7 @@ if bpy is not None:
                 y0 = max(0, int(math.floor(py - pad)))
                 y1 = min(wc_gpu.h, int(math.ceil(py + pad)) + 1)
                 if x1 > x0 and y1 > y0:
+                    self._expand_gpu_dirty(x0, y0, x1, y1)
                     yy, xx = np.mgrid[y0:y1, x0:x1]
                     dist = np.sqrt((xx - px) ** 2 + (yy - py) ** 2) / max(1.0, rad)
                     soft = np.clip(1.0 - dist, 0.0, 1.0).astype(np.float32)
@@ -4273,13 +4360,15 @@ if bpy is not None:
                     wat_a = soft * cfg["wetness"] * (0.45 + 0.55 * pres)
                     wc_gpu.deposit(x0, y0, x1, y1, cfg["color"], pig_a, wat_a)
             else:
-                wc_gpu.stamp_dab(
+                ok, roi = wc_gpu.stamp_dab(
                     btype, px, py, rad,
                     pressure=pres, tilt_xy=tilt_xy, tx=tang_xy[0], ty=tang_xy[1],
                     hardness=cfg["hardness"], strength=cfg["strength"],
                     wetness=cfg["wetness"], grain=cfg["grain"],
                     color=cfg["color"], paper_type=cfg["paper_type"],
                 )
+                if ok and roi is not None:
+                    self._expand_gpu_dirty(*roi)
                 if btype == "ERASER" and wc_gpu.is_wet():
                     pad = int(math.ceil(rad)) + 2
                     x0 = max(0, int(math.floor(px - pad)))
@@ -4287,6 +4376,7 @@ if bpy is not None:
                     y0 = max(0, int(math.floor(py - pad)))
                     y1 = min(wc_gpu.h, int(math.ceil(py + pad)) + 1)
                     if x1 > x0 and y1 > y0:
+                        self._expand_gpu_dirty(x0, y0, x1, y1)
                         yy, xx = np.mgrid[y0:y1, x0:x1]
                         dist = np.sqrt((xx - px) ** 2 + (yy - py) ** 2) / max(1.0, rad)
                         er = np.clip(1.0 - dist, 0.0, 1.0).astype(np.float32) * cfg["strength"]
@@ -4454,6 +4544,35 @@ if bpy is not None:
                     wc_gpu = getattr(self, "_paint_gpu", None)
                     self._paint_gpu = None
                     if act is not None and wc_gpu is not None:
+                        gpu_dirty = getattr(self, "_gpu_dirty_bbox", None)
+                        self._gpu_dirty_bbox = None
+                        full_arr = wc_gpu.readback_rgba()
+                        sbuf = _ensure_layer_paint_array(act)
+                        if full_arr is not None and not wc_gpu.is_wet():
+                            sbuf.from_full_rgba(full_arr)
+                        if gpu_dirty is not None and before_tiles is not None:
+                            dx0 = max(0, int(gpu_dirty[0]))
+                            dy0 = max(0, int(gpu_dirty[1]))
+                            dx1 = min(sbuf.w, int(gpu_dirty[2]))
+                            dy1 = min(sbuf.h, int(gpu_dirty[3]))
+                            if dx1 > dx0 and dy1 > dy0:
+                                tmp_before = dumb_paint.SparseTileBuffer(sbuf.w, sbuf.h)
+                                tmp_before.tiles = before_tiles
+                                after_roi = (
+                                    full_arr[dy0:dy1, dx0:dx1].copy()
+                                    if full_arr is not None
+                                    else sbuf.get_region(dx0, dy0, dx1, dy1)
+                                )
+                                STATE.paint_undo.append({
+                                    "type": "PAINT",
+                                    "layer_id": lid,
+                                    "bbox": (dx0, dy0, dx1, dy1),
+                                    "before": tmp_before.get_region(dx0, dy0, dx1, dy1),
+                                    "after": after_roi,
+                                })
+                                if len(STATE.paint_undo) > 30:
+                                    STATE.paint_undo.pop(0)
+                                STATE.paint_redo.clear()
                         if wc_gpu.is_wet():
                             _ensure_wet_sim_timer()
                         else:
@@ -4471,12 +4590,13 @@ if bpy is not None:
                                 tmp_before = dumb_paint.SparseTileBuffer(sbuf.w, sbuf.h)
                                 tmp_before.tiles = before_tiles
                                 STATE.paint_undo.append({
+                                    "type": "PAINT",
                                     "layer_id": lid,
                                     "bbox": (dx0, dy0, dx1, dy1),
                                     "before": tmp_before.get_region(dx0, dy0, dx1, dy1),
                                     "after": sbuf.get_region(dx0, dy0, dx1, dy1),
                                 })
-                                if len(STATE.paint_undo) > 25:
+                                if len(STATE.paint_undo) > 30:
                                     STATE.paint_undo.pop(0)
                                 STATE.paint_redo.clear()
                         wc = STATE.wet_canvases.get(lid)
@@ -4490,10 +4610,21 @@ if bpy is not None:
                     region.tag_redraw()
                     return {"FINISHED"}
                 if self._drag_mode == "MASK_PAINT":
+                    base_m = getattr(self, "_stroke_base_mask", None)
                     self._stroke_base_mask = None
                     self._stroke_accum = None
                     act = STATE.get_active_layer()
                     if act is not None and act.get("kind") != "BASE":
+                        if base_m is not None and act.get("id") in STATE.mask_arrays:
+                            STATE.paint_undo.append({
+                                "type": "MASK",
+                                "layer_id": act["id"],
+                                "before": base_m.copy(),
+                                "after": STATE.mask_arrays[act["id"]].copy(),
+                            })
+                            if len(STATE.paint_undo) > 30:
+                                STATE.paint_undo.pop(0)
+                            STATE.paint_redo.clear()
                         _sync_mask_to_bpy_image(act)
                         _save_state_to_scene(context.scene)
                         if STATE.auto_sync_comp:
@@ -4511,6 +4642,16 @@ if bpy is not None:
                     _sync_state_to_ui_props(context.scene)
                 if self._drag_mode in ("slider_opacity", "slider_feather", "XFORM_MOVE", "XFORM_RESIZE"):
                     act = STATE.get_active_layer()
+                    if act is not None and self._drag_mode in ("XFORM_MOVE", "XFORM_RESIZE") and hasattr(self, "_start_uv"):
+                        STATE.paint_undo.append({
+                            "type": "BBOX",
+                            "layer_id": act.get("id", ""),
+                            "before": list(self._start_uv),
+                            "after": list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])),
+                        })
+                        if len(STATE.paint_undo) > 30:
+                            STATE.paint_undo.pop(0)
+                        STATE.paint_redo.clear()
                     _save_state_to_scene(context.scene)
                     _sync_state_to_ui_props(context.scene)
                     if self._drag_mode in ("XFORM_MOVE", "XFORM_RESIZE") and _is_refine_frame(act):
@@ -4655,43 +4796,11 @@ if bpy is not None:
                         if STATE.auto_sync_comp:
                             sync_compositor_graph(context.scene, STATE)
             elif act == "PAINT_UNDO":
-                if not STATE.paint_undo:
+                if not _perform_undo_redo(context.scene, redo=False):
                     return {"PASS_THROUGH"}
-                rec = STATE.paint_undo.pop()
-                _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
-                if lyr is not None:
-                    sbuf = _ensure_layer_paint_array(lyr)
-                    x0, y0, x1, y1 = rec["bbox"]
-                    sbuf.set_region(x0, y0, x1, y1, rec["before"])
-                    STATE.paint_redo.append(rec)
-                    wc_gpu = STATE.wet_gpu_canvases.get(lyr.get("id", ""))
-                    if wc_gpu is not None:
-                        wc_gpu.upload_rgba(sbuf.to_full_rgba())
-                    else:
-                        _refresh_paint_texture(lyr)
-                    _sync_paint_to_bpy_image(lyr)
-                    _save_state_to_scene(context.scene)
-                    if STATE.auto_sync_comp:
-                        sync_compositor_graph(context.scene, STATE)
             elif act == "PAINT_REDO":
-                if not STATE.paint_redo:
+                if not _perform_undo_redo(context.scene, redo=True):
                     return {"PASS_THROUGH"}
-                rec = STATE.paint_redo.pop()
-                _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
-                if lyr is not None:
-                    sbuf = _ensure_layer_paint_array(lyr)
-                    x0, y0, x1, y1 = rec["bbox"]
-                    sbuf.set_region(x0, y0, x1, y1, rec["after"])
-                    STATE.paint_undo.append(rec)
-                    wc_gpu = STATE.wet_gpu_canvases.get(lyr.get("id", ""))
-                    if wc_gpu is not None:
-                        wc_gpu.upload_rgba(sbuf.to_full_rgba())
-                    else:
-                        _refresh_paint_texture(lyr)
-                    _sync_paint_to_bpy_image(lyr)
-                    _save_state_to_scene(context.scene)
-                    if STATE.auto_sync_comp:
-                        sync_compositor_graph(context.scene, STATE)
             elif act == "FIT":
                 STATE.need_fit = True
             elif act == "BEFORE_AFTER":
@@ -6117,6 +6226,61 @@ if bpy is not None:
             _tag_redraw_all()
             return {"FINISHED"}
 
+    def _perform_undo_redo(scene, redo=False):
+        src = STATE.paint_redo if redo else STATE.paint_undo
+        dst = STATE.paint_undo if redo else STATE.paint_redo
+        if not src:
+            return False
+        rec = src.pop()
+        rtype = rec.get("type", "PAINT")
+        _idx, lyr = STATE.get_layer_by_id(rec.get("layer_id", ""))
+        if lyr is None:
+            dst.append(rec)
+            return True
+        val = rec["after"] if redo else rec["before"]
+        if rtype == "MASK":
+            STATE.mask_arrays[lyr["id"]] = val.copy()
+            _refresh_mask_texture(lyr)
+            _sync_mask_to_bpy_image(lyr)
+        elif rtype == "BBOX":
+            lyr["bbox_uv"] = list(val)
+            _sync_state_to_ui_props(scene)
+        else:
+            sbuf = _ensure_layer_paint_array(lyr)
+            x0, y0, x1, y1 = rec["bbox"]
+            sbuf.set_region(x0, y0, x1, y1, val)
+            lid = lyr.get("id", "")
+            wc = STATE.wet_canvases.get(lid)
+            if wc is not None:
+                wc.clear()
+            wc_gpu = STATE.wet_gpu_canvases.get(lid)
+            if wc_gpu is not None:
+                wc_gpu.clear_wet()
+                wc_gpu.upload_rgba(sbuf.to_full_rgba())
+            else:
+                _refresh_paint_texture(lyr)
+            _sync_paint_to_bpy_image(lyr)
+        dst.append(rec)
+        if scene is not None:
+            _save_state_to_scene(scene)
+            if STATE.auto_sync_comp:
+                sync_compositor_graph(scene, STATE)
+        _tag_redraw_all()
+        return True
+
+    class DUMB_IR_OT_undo_redo(bpy.types.Operator):
+        bl_idname = "dumb_ir.undo_redo"
+        bl_label = "Undo / Redo"
+        bl_description = "Undo or redo the last Image Refiner paint, mask, or transform step"
+
+        redo: BoolProperty(default=False)
+
+        def execute(self, context):
+            if _perform_undo_redo(context.scene, redo=self.redo):
+                return {"FINISHED"}
+            self.report({"INFO"}, "Nothing to redo" if self.redo else "Nothing to undo")
+            return {"CANCELLED"}
+
     class DUMB_IR_OT_toggle_before_after(bpy.types.Operator):
         bl_idname = "dumb_ir.toggle_before_after"
         bl_label = "Toggle Before / After"
@@ -6635,6 +6799,7 @@ if bpy is not None:
         bl_space_type = "NODE_EDITOR"
         bl_region_type = "UI"
         bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_layers"
 
         @classmethod
         def poll(cls, context):
@@ -6835,6 +7000,13 @@ if bpy is not None:
             else:
                 STATE.server_status_text = f"Offline: {info.get('error', '')}"
                 STATE.server_gpu_text = ""
+            q_ok, q_run, q_pend, q_err = comfy_get_queue(ir_p.comfy_url)
+            if q_ok:
+                STATE.server_queue_running = q_run
+                STATE.server_queue_pending = q_pend
+                STATE.server_queue_error = ""
+            else:
+                STATE.server_queue_error = q_err
             _tag_redraw_all()
             return {"FINISHED"}
 
@@ -6999,6 +7171,10 @@ if bpy is not None:
                 layout.label(text=STATE.server_status_text, icon="INFO")
             if STATE.server_gpu_text:
                 layout.label(text=STATE.server_gpu_text, icon="MEMORY")
+            if STATE.server_queue_running or STATE.server_queue_pending or STATE.server_status_text.startswith("Connected"):
+                r_cnt = len(STATE.server_queue_running)
+                p_cnt = len(STATE.server_queue_pending)
+                layout.label(text=f"Server Queue: {r_cnt} running, {p_cnt} pending", icon="TIME")
 
             row = layout.row(align=True)
             row.operator("dumb_ir.comfy_interrupt", text="Interrupt", icon="CANCEL")
@@ -7103,6 +7279,54 @@ if bpy is not None:
                 _tag_redraw_all()
                 return {"FINISHED"}
 
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            server_url = ir_p.comfy_url if ir_p is not None else "http://127.0.0.1:8188"
+
+            if act_name == "SERVER_REFRESH":
+                q_ok, q_run, q_pend, q_err = comfy_get_queue(server_url)
+                if q_ok:
+                    STATE.server_queue_running = q_run
+                    STATE.server_queue_pending = q_pend
+                    STATE.server_queue_error = ""
+                else:
+                    STATE.server_queue_error = q_err
+                    self.report({"ERROR"}, f"Failed to query server queue: {q_err}")
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name == "SERVER_DELETE" and jid:
+                ok, msg = comfy_delete_queue_items(server_url, [jid])
+                if not ok:
+                    self.report({"ERROR"}, msg)
+                q_ok, q_run, q_pend, q_err = comfy_get_queue(server_url)
+                if q_ok:
+                    STATE.server_queue_running = q_run
+                    STATE.server_queue_pending = q_pend
+                    STATE.server_queue_error = ""
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name == "SERVER_CLEAR":
+                ok, msg = comfy_clear_queue(server_url)
+                self.report({"INFO"} if ok else {"ERROR"}, msg)
+                q_ok, q_run, q_pend, q_err = comfy_get_queue(server_url)
+                if q_ok:
+                    STATE.server_queue_running = q_run
+                    STATE.server_queue_pending = q_pend
+                    STATE.server_queue_error = ""
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name == "SERVER_INTERRUPT":
+                ok, msg = comfy_interrupt(server_url)
+                self.report({"INFO"} if ok else {"ERROR"}, msg)
+                q_ok, q_run, q_pend, q_err = comfy_get_queue(server_url)
+                if q_ok:
+                    STATE.server_queue_running = q_run
+                    STATE.server_queue_pending = q_pend
+                _tag_redraw_all()
+                return {"FINISHED"}
+
             return {"CANCELLED"}
 
     class DUMB_IR_PT_comfy_queue(bpy.types.Panel):
@@ -7133,43 +7357,69 @@ if bpy is not None:
             row.operator("dumb_ir.queue_action", text="Clear Done", icon="TRASH").action = "CLEAR_DONE"
 
             if not active_id and not queued_specs:
-                layout.label(text="Queue is empty", icon="INFO")
-                return
+                layout.label(text="Local queue is empty", icon="INFO")
+            else:
+                if active_id:
+                    job = next((j for j in STATE.pending_jobs if j.get("id") == active_id), None)
+                    box = layout.box()
+                    prefix = job.get("filename_prefix", active_id) if job else active_id
+                    st = job.get("status_text", "Running...") if job else "Running..."
+                    prog = _clamp01(job.get("progress", 0.0)) if job else 0.0
+                    r = box.row(align=True)
+                    r.label(text=f"Running: {prefix}", icon="TIME")
+                    op_c = r.operator("dumb_ir.queue_action", text="", icon="CANCEL")
+                    op_c.action = "CANCEL"
+                    op_c.job_id = active_id
+                    try:
+                        box.progress(factor=prog, type="BAR", text=f"{st} ({int(prog * 100)}%)")
+                    except AttributeError:
+                        box.label(text=f"{st} ({int(prog * 100)}%)")
 
-            if active_id:
-                job = next((j for j in STATE.pending_jobs if j.get("id") == active_id), None)
-                box = layout.box()
-                prefix = job.get("filename_prefix", active_id) if job else active_id
-                st = job.get("status_text", "Running...") if job else "Running..."
-                prog = _clamp01(job.get("progress", 0.0)) if job else 0.0
-                r = box.row(align=True)
-                r.label(text=f"Running: {prefix}", icon="TIME")
-                op_c = r.operator("dumb_ir.queue_action", text="", icon="CANCEL")
-                op_c.action = "CANCEL"
-                op_c.job_id = active_id
-                try:
-                    box.progress(factor=prog, type="BAR", text=f"{st} ({int(prog * 100)}%)")
-                except AttributeError:
-                    box.label(text=f"{st} ({int(prog * 100)}%)")
+                for qi, spec in enumerate(queued_specs):
+                    qid = spec.get("id", "")
+                    box = layout.box()
+                    r = box.row(align=True)
+                    r.label(text=f"#{qi + 1}  {spec.get('filename_prefix', qid)}")
+                    sub_up = r.row(align=True)
+                    sub_up.enabled = (qi > 0)
+                    op_u = sub_up.operator("dumb_ir.queue_action", text="", icon="TRIA_UP")
+                    op_u.action = "MOVE_UP"
+                    op_u.job_id = qid
+                    sub_dn = r.row(align=True)
+                    sub_dn.enabled = (qi < len(queued_specs) - 1)
+                    op_d = sub_dn.operator("dumb_ir.queue_action", text="", icon="TRIA_DOWN")
+                    op_d.action = "MOVE_DOWN"
+                    op_d.job_id = qid
+                    op_x = r.operator("dumb_ir.queue_action", text="", icon="X")
+                    op_x.action = "CANCEL"
+                    op_x.job_id = qid
 
-            for qi, spec in enumerate(queued_specs):
-                qid = spec.get("id", "")
-                box = layout.box()
-                r = box.row(align=True)
-                r.label(text=f"#{qi + 1}  {spec.get('filename_prefix', qid)}")
-                sub_up = r.row(align=True)
-                sub_up.enabled = (qi > 0)
-                op_u = sub_up.operator("dumb_ir.queue_action", text="", icon="TRIA_UP")
-                op_u.action = "MOVE_UP"
-                op_u.job_id = qid
-                sub_dn = r.row(align=True)
-                sub_dn.enabled = (qi < len(queued_specs) - 1)
-                op_d = sub_dn.operator("dumb_ir.queue_action", text="", icon="TRIA_DOWN")
-                op_d.action = "MOVE_DOWN"
-                op_d.job_id = qid
-                op_x = r.operator("dumb_ir.queue_action", text="", icon="X")
-                op_x.action = "CANCEL"
-                op_x.job_id = qid
+            layout.separator()
+            srow = layout.row(align=True)
+            srow.label(
+                text=f"Server Queue ({len(STATE.server_queue_running)} run / {len(STATE.server_queue_pending)} pend)",
+                icon="WORLD",
+            )
+            srow.operator("dumb_ir.queue_action", text="", icon="FILE_REFRESH").action = "SERVER_REFRESH"
+            srow.operator("dumb_ir.queue_action", text="", icon="TRASH").action = "SERVER_CLEAR"
+
+            if STATE.server_queue_error:
+                layout.label(text=f"Queue err: {STATE.server_queue_error[:40]}", icon="ERROR")
+            elif not STATE.server_queue_running and not STATE.server_queue_pending:
+                layout.label(text="Server queue is empty", icon="INFO")
+            else:
+                for item in STATE.server_queue_running:
+                    box = layout.box()
+                    r = box.row(align=True)
+                    r.label(text=f"Running #{item['number']}: {item['label']}", icon="PLAY")
+                    r.operator("dumb_ir.queue_action", text="", icon="CANCEL").action = "SERVER_INTERRUPT"
+                for item in STATE.server_queue_pending:
+                    box = layout.box()
+                    r = box.row(align=True)
+                    r.label(text=f"#{item['number']}  {item['label']}")
+                    op_del = r.operator("dumb_ir.queue_action", text="", icon="X")
+                    op_del.action = "SERVER_DELETE"
+                    op_del.job_id = item["prompt_id"]
 
     class DUMB_IR_OT_fit_view(bpy.types.Operator):
         bl_idname = "dumb_ir.fit_view"
@@ -7258,6 +7508,7 @@ if bpy is not None:
         DUMB_IR_OT_brush_radial,
         DUMB_IR_OT_set_tool,
         DUMB_IR_OT_fit_view,
+        DUMB_IR_OT_undo_redo,
         DUMB_IR_OT_toggle_before_after,
         DUMB_IR_OT_toggle_overlays,
         DUMB_IR_OT_toggle_masks,

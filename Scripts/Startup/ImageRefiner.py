@@ -39,6 +39,7 @@ try:
         CollectionProperty,
         EnumProperty,
         FloatProperty,
+        FloatVectorProperty,
         IntProperty,
         PointerProperty,
         StringProperty,
@@ -72,6 +73,7 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 import dumb_ui  # noqa: E402
+import dumb_paint  # noqa: E402
 
 TREE_ID = "DUMB_ImageRefinerTree"
 TEMP_IMG_PREFIX = ".__ir_"
@@ -98,6 +100,7 @@ TOOL_SELECT = "SELECT"
 TOOL_REFINE_BOX = "REFINE_BOX"
 TOOL_TRANSFORM = "TRANSFORM"
 TOOL_MASK_PAINT = "MASK_PAINT"
+TOOL_PAINT = "PAINT"
 
 
 def _clamp01(v):
@@ -1370,14 +1373,33 @@ if bpy is not None:
             self.refine_box_uv = None  # [u0, v0, u1, v1] or None
             self.tool = TOOL_SELECT
             self.before_after = False
+            self.show_overlays = True
+            self.show_masks = False
+            self.queue_paused = False
             self.auto_check_outputs = True
             self.auto_sync_comp = True
             self.brush_radius = 45.0
             self.brush_hardness = 0.25
             self.brush_strength = 0.85
             self.brush_erase = True
+            self.paint_brush = "WATERCOLOR"
+            self.paint_color = (0.12, 0.28, 0.62)
+            self.paint_radius = 28.0
+            self.paint_hardness = 0.35
+            self.paint_strength = 0.75
+            self.paint_wetness = 0.70
+            self.paint_grain = 0.65
+            self.paint_smoothing = 0.35
+            self.paper_type = "COLD_PRESS"
+            self.radial_brush = None
             self.mask_arrays = {}    # layer_id -> 2D float32 numpy array (H, W)
             self.mask_textures = {}  # layer_id -> GPUTexture
+            self.mask_overlay_textures = {}  # layer_id -> GPUTexture (rubylith)
+            self.paint_arrays = {}   # layer_id -> (H, W, 4) float32 numpy array
+            self.paint_textures = {} # layer_id -> GPUTexture
+            self.wet_canvases = {}   # layer_id -> dumb_paint.WetCanvas
+            self.paint_undo = []
+            self.paint_redo = []
             self.pan_x = 0.0
             self.pan_y = 0.0
             self.zoom = 1.0
@@ -1412,6 +1434,12 @@ if bpy is not None:
             self.before_after = False
             self.mask_arrays.clear()
             self.mask_textures.clear()
+            self.mask_overlay_textures.clear()
+            self.paint_arrays.clear()
+            self.paint_textures.clear()
+            self.wet_canvases.clear()
+            self.paint_undo.clear()
+            self.paint_redo.clear()
             self.need_fit = True
             self.tex_cache.clear()
 
@@ -1438,6 +1466,12 @@ if bpy is not None:
             return lyr.get("source_mode", "FILE"), lyr.get("filepath", ""), lyr.get("blender_image_name", "")
 
         def get_layer_texture(self, lyr, scene=None, force_reload=False):
+            if lyr.get("kind") == "PAINT":
+                lid = lyr.get("id", "")
+                if lid in self.paint_textures and not force_reload:
+                    arr = self.paint_arrays.get(lid)
+                    if arr is not None:
+                        return self.paint_textures[lid], int(arr.shape[1]), int(arr.shape[0])
             mode, fpath, bname = self.get_layer_source(lyr)
             if mode == "FILE":
                 return self.tex_cache.get_file_texture(fpath)
@@ -1599,6 +1633,7 @@ if bpy is not None:
     def _refresh_mask_texture(lyr):
         """Upload STATE.mask_arrays[lid] into STATE.mask_textures[lid] for live GPU preview."""
         lid = lyr.get("id", "")
+        STATE.mask_overlay_textures.pop(lid, None)
         m2d = STATE.mask_arrays.get(lid)
         if m2d is None:
             return None
@@ -1616,6 +1651,26 @@ if bpy is not None:
             _ensure_layer_mask_array(lyr)
             return _refresh_mask_texture(lyr)
         return None
+
+    def _get_layer_mask_overlay_texture(lyr):
+        lid = lyr.get("id", "")
+        if lid in STATE.mask_overlay_textures:
+            return STATE.mask_overlay_textures[lid]
+        has_mask = (lid in STATE.mask_arrays) or (
+            bool(lyr.get("mask_image_name")) and bpy.data.images.get(lyr["mask_image_name"]) is not None
+        )
+        if not has_mask:
+            return None
+        m2d = _ensure_layer_mask_array(lyr)
+        mh, mw = m2d.shape[:2]
+        rgba = np.empty((mh, mw, 4), dtype=np.float32)
+        rgba[..., 0] = 1.0
+        rgba[..., 1] = 0.14
+        rgba[..., 2] = 0.14
+        rgba[..., 3] = (1.0 - np.clip(m2d, 0.0, 1.0)) * 0.55
+        tex = dumb_ui.create_rgba8_texture(rgba)
+        STATE.mask_overlay_textures[lid] = tex
+        return tex
 
     def _sync_mask_to_bpy_image(lyr):
         """Persist STATE.mask_arrays[lid] to a packed bpy.data.images datablock."""
@@ -1641,6 +1696,175 @@ if bpy is not None:
             bimg.pack()
         except Exception:
             pass
+
+    def _ensure_layer_paint_array(lyr):
+        """Return (H, W, 4) float32 paint array for a PAINT layer, loading or allocating if needed."""
+        lid = lyr.get("id", "")
+        if lid in STATE.paint_arrays:
+            return STATE.paint_arrays[lid]
+        bname = lyr.get("blender_image_name", "")
+        if bname and bname in bpy.data.images:
+            try:
+                arr = _load_blender_image_rgba_numpy(bname)
+                STATE.paint_arrays[lid] = arr.astype(np.float32, copy=False)
+                return STATE.paint_arrays[lid]
+            except Exception:
+                pass
+        u0, v0, u1, v1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+        pw = max(64, int(round(abs(u1 - u0) * max(1, STATE.canvas_w))))
+        ph = max(64, int(round(abs(v1 - v0) * max(1, STATE.canvas_h))))
+        arr = np.zeros((ph, pw, 4), dtype=np.float32)
+        STATE.paint_arrays[lid] = arr
+        return arr
+
+    def _ensure_wet_canvas(lyr):
+        lid = lyr.get("id", "")
+        arr = _ensure_layer_paint_array(lyr)
+        wc = STATE.wet_canvases.get(lid)
+        if wc is None or wc.w != arr.shape[1] or wc.h != arr.shape[0]:
+            wc = dumb_paint.WetCanvas(arr.shape[1], arr.shape[0])
+            STATE.wet_canvases[lid] = wc
+        return wc
+
+    def _refresh_paint_texture(lyr):
+        """Upload paint buffer (with live wet preview if active) to GPU texture."""
+        lid = lyr.get("id", "")
+        arr = STATE.paint_arrays.get(lid)
+        if arr is None:
+            return None
+        wc = STATE.wet_canvases.get(lid)
+        disp = wc.composite_preview(arr) if (wc is not None and wc.is_wet()) else arr
+        tex = dumb_ui.create_rgba8_texture(disp)
+        STATE.paint_textures[lid] = tex
+        return tex
+
+    def _sync_paint_to_bpy_image(lyr):
+        """Persist STATE.paint_arrays[lid] to a packed bpy.data.images datablock."""
+        lid = lyr.get("id", "")
+        arr = STATE.paint_arrays.get(lid)
+        if arr is None:
+            return
+        ph, pw = arr.shape[:2]
+        bname = lyr.get("blender_image_name") or f"IR_Paint_{lid}"
+        lyr["source_mode"] = "BLENDER_IMAGE"
+        lyr["blender_image_name"] = bname
+        bimg = bpy.data.images.get(bname)
+        if bimg is None or int(bimg.size[0]) != pw or int(bimg.size[1]) != ph:
+            if bimg is not None:
+                try:
+                    bpy.data.images.remove(bimg)
+                except Exception:
+                    pass
+            bimg = bpy.data.images.new(bname, width=pw, height=ph, alpha=True)
+        bimg.pixels.foreach_set(np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False).ravel())
+        try:
+            bimg.pack()
+        except Exception:
+            pass
+        STATE.tex_cache.invalidate_prefix(f"BIMG|{bname}")
+
+    def _create_solid_layer(color_rgb=None, name=None):
+        if not STATE.has_canvas():
+            return None
+        col = tuple(float(c) for c in (color_rgb or STATE.paint_color))[:3]
+        w, h = int(STATE.canvas_w), int(STATE.canvas_h)
+        lid = uuid.uuid4().hex[:10]
+        bname = f"IR_Solid_{lid}"
+        bimg = bpy.data.images.new(bname, width=w, height=h, alpha=True)
+        arr = np.empty((h, w, 4), dtype=np.float32)
+        arr[..., 0] = col[0]
+        arr[..., 1] = col[1]
+        arr[..., 2] = col[2]
+        arr[..., 3] = 1.0
+        bimg.pixels.foreach_set(arr.ravel())
+        try:
+            bimg.pack()
+        except Exception:
+            pass
+        solid_n = sum(1 for l in STATE.layers if l.get("kind") == "SOLID") + 1
+        lyr = _make_layer(
+            name=name or f"Solid Fill {solid_n}",
+            kind="SOLID",
+            source_mode="BLENDER_IMAGE",
+            blender_image_name=bname,
+            bbox_uv=[0.0, 0.0, 1.0, 1.0],
+        )
+        lyr["id"] = lid
+        STATE.layers.append(lyr)
+        STATE.active_layer_idx = len(STATE.layers) - 1
+        return lyr
+
+    def _create_paint_layer(name=None):
+        if not STATE.has_canvas():
+            return None
+        paint_n = sum(1 for l in STATE.layers if l.get("kind") == "PAINT") + 1
+        lyr = _make_layer(
+            name=name or f"Sketch {paint_n}",
+            kind="PAINT",
+            source_mode="BLENDER_IMAGE",
+            blender_image_name="",
+            bbox_uv=[0.0, 0.0, 1.0, 1.0],
+        )
+        STATE.layers.append(lyr)
+        STATE.active_layer_idx = len(STATE.layers) - 1
+        _ensure_layer_paint_array(lyr)
+        _refresh_paint_texture(lyr)
+        _sync_paint_to_bpy_image(lyr)
+        return lyr
+
+    _WET_SIM_RUNNING = False
+
+    def _wet_sim_tick():
+        global _WET_SIM_RUNNING
+        any_wet = False
+        any_changed = False
+        finished_layers = []
+        paper_h, paper_gx, paper_gy = dumb_paint.get_paper_grain(STATE.paper_type)
+
+        for lyr in STATE.layers:
+            if lyr.get("kind") != "PAINT":
+                continue
+            lid = lyr.get("id", "")
+            wc = STATE.wet_canvases.get(lid)
+            if wc is None or not wc.is_wet():
+                continue
+            arr = STATE.paint_arrays.get(lid)
+            if arr is None:
+                wc.clear()
+                continue
+            changed, still_wet, _dirty = wc.step(
+                arr, paper_h, paper_gx, paper_gy, grain_strength=STATE.paint_grain, dt=1.0
+            )
+            if changed:
+                any_changed = True
+                _refresh_paint_texture(lyr)
+            if still_wet:
+                any_wet = True
+            else:
+                finished_layers.append(lyr)
+
+        if finished_layers:
+            sc = getattr(bpy.context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
+            for lyr in finished_layers:
+                _sync_paint_to_bpy_image(lyr)
+            if sc is not None:
+                _save_state_to_scene(sc)
+                if STATE.auto_sync_comp:
+                    sync_compositor_graph(sc, STATE)
+
+        if any_changed:
+            _tag_redraw_all()
+
+        if not any_wet:
+            _WET_SIM_RUNNING = False
+            return None
+        return 0.06
+
+    def _ensure_wet_sim_timer():
+        global _WET_SIM_RUNNING
+        if not _WET_SIM_RUNNING and any(wc.is_wet() for wc in STATE.wet_canvases.values()):
+            _WET_SIM_RUNNING = True
+            bpy.app.timers.register(_wet_sim_tick, first_interval=0.06)
 
     def flatten_canvas_rgba(state, scene, max_layer_index=None):
         """Flatten Base + visible layers into a (H, W, 4) float32 numpy array (bottom-up)."""
@@ -1668,7 +1892,12 @@ if bpy is not None:
             if mode == "FILE" and not fpath:
                 continue
             try:
-                if mode == "FILE":
+                lid = lyr.get("id", "")
+                if lyr.get("kind") == "PAINT" and lid in state.paint_arrays:
+                    wc = state.wet_canvases.get(lid)
+                    base_arr = state.paint_arrays[lid]
+                    patch = wc.composite_preview(base_arr) if (wc is not None and wc.is_wet()) else base_arr
+                elif mode == "FILE":
                     patch = _load_file_rgba_numpy(fpath)
                 elif mode in ("BLENDER_IMAGE", "RENDER_RESULT"):
                     target_name = "Render Result" if mode == "RENDER_RESULT" else bname
@@ -2095,6 +2324,7 @@ if bpy is not None:
         direct_outputs=None,
         match_crop_size=None,
         comfy_models_dir=None,
+        preset=None,
     ):
         try:
             existing = _load_comfy_user_prefs()
@@ -2111,6 +2341,8 @@ if bpy is not None:
                 existing["match_crop_size"] = bool(match_crop_size)
             if comfy_models_dir is not None:
                 existing["comfy_models_dir"] = comfy_models_dir
+            if preset is not None:
+                existing["preset"] = str(preset)
             with open(_get_user_config_path(), "w", encoding="utf-8") as f:
                 json.dump(existing, f, indent=2)
         except Exception:
@@ -2215,6 +2447,84 @@ if bpy is not None:
 
     _DIRECT_EVENTS = queue.Queue()
     _DIRECT_WORKER_RUNNING = False
+    _DIRECT_QUEUE_LOCK = threading.Lock()
+    _DIRECT_QUEUE = []
+    _DIRECT_DISPATCHER_ALIVE = False
+    _DIRECT_ACTIVE_JOB_ID = ""
+    _DIRECT_CANCEL_IDS = set()
+
+    def _run_direct_queue_dispatcher():
+        global _DIRECT_DISPATCHER_ALIVE, _DIRECT_ACTIVE_JOB_ID
+        try:
+            while True:
+                spec = None
+                with _DIRECT_QUEUE_LOCK:
+                    while _DIRECT_QUEUE:
+                        cand = _DIRECT_QUEUE[0]
+                        if cand.get("id") in _DIRECT_CANCEL_IDS:
+                            _DIRECT_QUEUE.pop(0)
+                            _DIRECT_CANCEL_IDS.discard(cand.get("id"))
+                            tdir = cand.get("temp_dir", "")
+                            if tdir and os.path.isdir(tdir):
+                                shutil.rmtree(tdir, ignore_errors=True)
+                            _DIRECT_EVENTS.put({"type": "cancelled", "job_id": cand.get("id")})
+                            continue
+                        if STATE.queue_paused:
+                            break
+                        spec = _DIRECT_QUEUE.pop(0)
+                        _DIRECT_ACTIVE_JOB_ID = spec.get("id", "")
+                        break
+                    if spec is None and not _DIRECT_QUEUE:
+                        _DIRECT_ACTIVE_JOB_ID = ""
+                        _DIRECT_DISPATCHER_ALIVE = False
+                        return
+                if spec is None:
+                    time.sleep(0.3)
+                    continue
+                try:
+                    _run_direct_comfy_worker(spec)
+                finally:
+                    with _DIRECT_QUEUE_LOCK:
+                        _DIRECT_ACTIVE_JOB_ID = ""
+                        _DIRECT_CANCEL_IDS.discard(spec.get("id"))
+        finally:
+            with _DIRECT_QUEUE_LOCK:
+                _DIRECT_ACTIVE_JOB_ID = ""
+                _DIRECT_DISPATCHER_ALIVE = False
+
+    def _enqueue_direct_job(worker_spec):
+        global _DIRECT_DISPATCHER_ALIVE
+        with _DIRECT_QUEUE_LOCK:
+            _DIRECT_QUEUE.append(worker_spec)
+            if not _DIRECT_DISPATCHER_ALIVE:
+                _DIRECT_DISPATCHER_ALIVE = True
+                threading.Thread(target=_run_direct_queue_dispatcher, daemon=True).start()
+
+    def _cancel_jobs_for_layer(layer_id, scene=None, final_status="Confirmed"):
+        if not layer_id:
+            return
+        should_interrupt = False
+        for job in STATE.pending_jobs:
+            if job.get("layer_id") != layer_id:
+                continue
+            jid = job.get("id", "")
+            if job.get("is_active_direct") and jid:
+                with _DIRECT_QUEUE_LOCK:
+                    q_idx = next((i for i, s in enumerate(_DIRECT_QUEUE) if s.get("id") == jid), -1)
+                    if q_idx >= 0:
+                        removed = _DIRECT_QUEUE.pop(q_idx)
+                        tdir = removed.get("temp_dir", "")
+                        if tdir and os.path.isdir(tdir):
+                            shutil.rmtree(tdir, ignore_errors=True)
+                    _DIRECT_CANCEL_IDS.add(jid)
+                    if _DIRECT_ACTIVE_JOB_ID == jid:
+                        should_interrupt = True
+                job["is_active_direct"] = False
+            job["status_text"] = final_status
+        if should_interrupt:
+            ir_p = getattr(scene, "dumb_ir", None) if scene is not None else None
+            comfy_url = ir_p.comfy_url if ir_p is not None else "http://127.0.0.1:8188"
+            threading.Thread(target=comfy_interrupt, args=(comfy_url,), daemon=True).start()
 
     class _SimpleComfyWS:
         """Minimal pure-Python RFC 6455 WebSocket client for ComfyUI /ws progress events."""
@@ -2422,6 +2732,20 @@ if bpy is not None:
             ws_ok = ws.connect(server_url, client_id, timeout=5.0)
 
             for idx in range(1, num_outputs + 1):
+                paused_notified = False
+                while STATE.queue_paused and jid not in _DIRECT_CANCEL_IDS:
+                    if not paused_notified:
+                        _DIRECT_EVENTS.put({
+                            "type": "status",
+                            "job_id": jid,
+                            "status": f"Paused ({idx}/{num_outputs})",
+                        })
+                        paused_notified = True
+                    time.sleep(0.3)
+                if jid in _DIRECT_CANCEL_IDS:
+                    _DIRECT_EVENTS.put({"type": "cancelled", "job_id": jid})
+                    return
+
                 _DIRECT_EVENTS.put({
                     "type": "progress",
                     "job_id": jid,
@@ -2452,6 +2776,9 @@ if bpy is not None:
                 history_entry = None
                 last_hist_poll = 0.0
                 while True:
+                    if jid in _DIRECT_CANCEL_IDS:
+                        _DIRECT_EVENTS.put({"type": "cancelled", "job_id": jid})
+                        return
                     force_hist = False
                     if ws_ok:
                         msg = ws.recv_json(timeout=0.4)
@@ -2570,6 +2897,8 @@ if bpy is not None:
             job = next((j for j in STATE.pending_jobs if j.get("id") == jid), None)
             if job is None:
                 continue
+            if job.get("status_text") in ("Confirmed", "Discarded"):
+                continue
 
             etype = ev.get("type")
             if etype == "status":
@@ -2640,6 +2969,15 @@ if bpy is not None:
                 job["status_text"] = "Done"
                 job["is_active_direct"] = False
                 STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
+                graph_changed = True
+            elif etype == "cancelled":
+                job["status_text"] = "Cancelled"
+                job["is_active_direct"] = False
+                lid = job.get("layer_id", "")
+                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
+                    lyr["refine_stage"] = "FRAME"
+                STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Cancelled"
                 graph_changed = True
             elif etype == "error":
                 job["status_text"] = "Error"
@@ -2883,6 +3221,7 @@ if bpy is not None:
             (TOOL_SELECT, "Select", "RESTRICT_SELECT_OFF"),
             (TOOL_REFINE_BOX, "Refine Box", "SELECT_SET"),
             (TOOL_TRANSFORM, "Transform", "OBJECT_ORIGIN"),
+            (TOOL_PAINT, "Paint", "GREASEPENCIL"),
             (TOOL_MASK_PAINT, "Mask", "BRUSH_DATA"),
         ):
             op = row.operator("dumb_ir.set_tool", text=label, icon=icon, depress=(STATE.tool == tid))
@@ -2893,6 +3232,8 @@ if bpy is not None:
         loc_txt = f"Locate ({pending_n})" if pending_n > 0 else "Locate"
         layout.operator("dumb_ir.locate_outputs", text=loc_txt, icon="VIEWZOOM")
         layout.operator("dumb_ir.toggle_before_after", text="Before/After", icon="IMAGE_ALPHA", depress=STATE.before_after)
+        layout.operator("dumb_ir.toggle_overlays", text="", icon="OVERLAY", depress=STATE.show_overlays)
+        layout.operator("dumb_ir.toggle_masks", text="", icon="MOD_MASK", depress=STATE.show_masks)
         layout.operator("dumb_ir.sync_comp", text="Sync Comp", icon="NODETREE")
         layout.operator("dumb_ir.save_composite", text="Save...", icon="EXPORT")
 
@@ -2946,6 +3287,13 @@ if bpy is not None:
             ui.box(hx - hs, hy - hs, hx + hs, hy + hs, color, width=1.4)
             ui.hit(hx - hs - 3, hy - hs - 3, hx + hs + 3, hy + hs + 3, f"{kind_prefix}_handle", handle=hname)
 
+    def _draw_corner_marks(ui, x0, y0, x1, y1, color, arm=12.0, width=2.0):
+        arm = max(4.0, min(arm, (x1 - x0) * 0.25, (y1 - y0) * 0.25))
+        ui.line(((x0, y0 + arm), (x0, y0), (x0 + arm, y0)), color, width=width)
+        ui.line(((x1 - arm, y0), (x1, y0), (x1, y0 + arm)), color, width=width)
+        ui.line(((x0, y1 - arm), (x0, y1), (x0 + arm, y1)), color, width=width)
+        ui.line(((x1 - arm, y1), (x1, y1), (x1, y1 - arm)), color, width=width)
+
     def _draw_tool_button(ui, x0, y0, x1, y1, icon_id, label, shortcut, kind, active=False, hover=False):
         u = ui.u
         bg = THEME["BTN_SEL"] if active else (THEME["HOVER"] if hover else THEME["BTN"])
@@ -2975,6 +3323,9 @@ if bpy is not None:
         elif icon_id == "MASK":
             ui.circle_outline(icx - s * 0.15, icy - s * 0.15, s * 0.65, tc, segs=20, width=1.3)
             ui.line(((icx + s * 0.25, icy + s * 0.25), (icx + s * 0.9, icy + s * 0.9)), tc, width=1.8)
+        elif icon_id == "PAINT":
+            ui.line(((icx - s * 0.7, icy - s * 0.7), (icx + s * 0.65, icy + s * 0.65)), tc, width=2.0)
+            ui.circle(icx - s * 0.7, icy - s * 0.7, s * 0.28, tc, segs=12)
         elif icon_id == "FIT":
             b = s * 0.45
             ui.line(((icx - s, icy + s - b), (icx - s, icy + s), (icx - s + b, icy + s)), tc, width=1.2)
@@ -3023,7 +3374,7 @@ if bpy is not None:
                 if not lyr.get("visible", True):
                     continue
                 if lyr.get("refine_stage") in ("FRAME", "GENERATING"):
-                    if _is_refine_frame(lyr) and idx != STATE.active_layer_idx:
+                    if STATE.show_overlays and _is_refine_frame(lyr) and idx != STATE.active_layer_idx:
                         fu0, fv0, fu1, fv1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
                         fx0, fy0 = _uv_to_screen(min(fu0, fu1), min(fv0, fv1), crect)
                         fx1, fy1 = _uv_to_screen(max(fu0, fu1), max(fv0, fv1), crect)
@@ -3046,145 +3397,228 @@ if bpy is not None:
                     mask_tex=_get_layer_mask_texture(lyr),
                 )
 
+            if STATE.show_masks and not STATE.before_after:
+                for idx in range(1, len(STATE.layers)):
+                    lyr = STATE.layers[idx]
+                    if not lyr.get("visible", True):
+                        continue
+                    if lyr.get("refine_stage") in ("FRAME", "GENERATING"):
+                        continue
+                    ov_tex = _get_layer_mask_overlay_texture(lyr)
+                    if ov_tex is None:
+                        continue
+                    u0, v0, u1, v1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    lx0, ly0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
+                    lx1, ly1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
+                    ui.image(ov_tex, lx0, ly0, lx1, ly1, alpha=1.0, blend="NORMAL")
+
             ui.flush()
-            ui.box(*crect, THEME["LINE"], width=1.2)
+            if STATE.show_overlays:
+                ui.box(*crect, THEME["LINE"], width=1.2)
 
-            # Pending job dashed overlays & live progress bar
-            for job in STATE.pending_jobs:
-                is_direct = bool(job.get("is_active_direct"))
-                if not is_direct and job.get("found_files"):
-                    continue
-                ju0, jv0, ju1, jv1 = job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
-                jx0, jy0 = _uv_to_screen(ju0, jv0, crect)
-                jx1, jy1 = _uv_to_screen(ju1, jv1, crect)
-                ui.dashed_box(jx0, jy0, jx1, jy1, THEME["PENDING"], width=1.4)
-                st_lbl = job.get("status_text") or "Pending"
-                prog = _clamp01(job.get("progress", 0.0))
-                if is_direct:
-                    pill_txt = f"{st_lbl}  {int(prog * 100)}%"
-                    pw = max(140 * u, min(320 * u, (len(pill_txt) * 6.5 + 16) * u))
-                    ui.rrect(jx0, jy1 + 4 * u, jx0 + pw, jy1 + 22 * u, (0.08, 0.08, 0.08, 0.88), r=3 * u)
-                    ui.text(jx0 + 8 * u, jy1 + 4 * u, jy1 + 22 * u, pill_txt, THEME["PENDING"], size=10 * u)
-                    bar_w = max(24 * u, jx1 - jx0 - 12 * u)
-                    bar_x0 = jx0 + 6 * u
-                    bar_y0 = jy0 + 6 * u
-                    bar_y1 = bar_y0 + 7 * u
-                    ui.rrect(bar_x0, bar_y0, bar_x0 + bar_w, bar_y1, (0.08, 0.08, 0.08, 0.88), r=3 * u)
-                    if prog > 0.0:
-                        ui.rrect(bar_x0, bar_y0, bar_x0 + max(6 * u, bar_w * prog), bar_y1, THEME["REFINE"], r=3 * u)
-                else:
-                    ui.text(jx0 + 4 * u, jy1 + 2 * u, jy1 + 16 * u, f"{st_lbl}: {job.get('filename_prefix', '')}",
-                            THEME["PENDING"], size=10 * u, shadow=True)
+                # Pending job dashed overlays & live progress bar
+                for job in STATE.pending_jobs:
+                    is_direct = bool(job.get("is_active_direct"))
+                    if not is_direct and job.get("found_files"):
+                        continue
+                    ju0, jv0, ju1, jv1 = job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    jx0, jy0 = _uv_to_screen(ju0, jv0, crect)
+                    jx1, jy1 = _uv_to_screen(ju1, jv1, crect)
+                    ui.dashed_box(jx0, jy0, jx1, jy1, THEME["PENDING"], width=1.4)
+                    st_lbl = job.get("status_text") or "Pending"
+                    prog = _clamp01(job.get("progress", 0.0))
+                    if is_direct:
+                        pill_txt = f"{st_lbl}  {int(prog * 100)}%"
+                        pw = max(140 * u, min(320 * u, (len(pill_txt) * 6.5 + 16) * u))
+                        ui.rrect(jx0, jy1 + 4 * u, jx0 + pw, jy1 + 22 * u, (0.08, 0.08, 0.08, 0.88), r=3 * u)
+                        ui.text(jx0 + 8 * u, jy1 + 4 * u, jy1 + 22 * u, pill_txt, THEME["PENDING"], size=10 * u)
+                        bar_w = max(24 * u, jx1 - jx0 - 12 * u)
+                        bar_x0 = jx0 + 6 * u
+                        bar_y0 = jy0 + 6 * u
+                        bar_y1 = bar_y0 + 7 * u
+                        ui.rrect(bar_x0, bar_y0, bar_x0 + bar_w, bar_y1, (0.08, 0.08, 0.08, 0.88), r=3 * u)
+                        if prog > 0.0:
+                            ui.rrect(bar_x0, bar_y0, bar_x0 + max(6 * u, bar_w * prog), bar_y1, THEME["REFINE"], r=3 * u)
+                    else:
+                        ui.text(jx0 + 4 * u, jy1 + 2 * u, jy1 + 16 * u, f"{st_lbl}: {job.get('filename_prefix', '')}",
+                                THEME["PENDING"], size=10 * u, shadow=True)
 
-            # Active Refine Frame OR Transform handles on active unlocked non-base layer
-            act = STATE.get_active_layer()
-            if _is_refine_frame(act):
-                ru0, rv0, ru1, rv1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
-                rx0, ry0 = _uv_to_screen(min(ru0, ru1), min(rv0, rv1), crect)
-                rx1, ry1 = _uv_to_screen(max(ru0, ru1), max(rv0, rv1), crect)
-                ui.rect(rx0, ry0, rx1, ry1, (0.22, 0.78, 0.62, 0.08))
-                ui.box(rx0, ry0, rx1, ry1, THEME["REFINE"], width=2.0)
-                ui.hit(rx0, ry0, rx1, ry1, "xform_move")
-                _draw_box_handles(ui, rx0, ry0, rx1, ry1, THEME["REFINE"], "xform")
+                # Active Refine Frame OR Transform handles on active unlocked non-base layer
+                act = STATE.get_active_layer()
+                if _is_refine_frame(act):
+                    ru0, rv0, ru1, rv1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    rx0, ry0 = _uv_to_screen(min(ru0, ru1), min(rv0, rv1), crect)
+                    rx1, ry1 = _uv_to_screen(max(ru0, ru1), max(rv0, rv1), crect)
+                    ui.rect(rx0, ry0, rx1, ry1, (0.22, 0.78, 0.62, 0.08))
+                    ui.box(rx0, ry0, rx1, ry1, THEME["REFINE"], width=2.0)
+                    ui.hit(rx0, ry0, rx1, ry1, "xform_move")
+                    _draw_box_handles(ui, rx0, ry0, rx1, ry1, THEME["REFINE"], "xform")
 
-                px0, py0, px1, py1 = uv_to_pixel_bbox(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h)
-                badge_txt = f"{px1 - px0} x {py1 - py0} px"
-                ui.rrect(rx0, ry1 + 4 * u, rx0 + 96 * u, ry1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
-                ui.text(rx0 + 48 * u, ry1 + 4 * u, ry1 + 22 * u, badge_txt, THEME["REFINE"], size=10 * u, align="CENTER")
+                    px0, py0, px1, py1 = uv_to_pixel_bbox(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h)
+                    badge_txt = f"{px1 - px0} x {py1 - py0} px"
+                    ui.rrect(rx0, ry1 + 4 * u, rx0 + 96 * u, ry1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
+                    ui.text(rx0 + 48 * u, ry1 + 4 * u, ry1 + 22 * u, badge_txt, THEME["REFINE"], size=10 * u, align="CENTER")
 
-                fb_y1 = ry0 - 6 * u
-                fb_y0 = fb_y1 - 24 * u
-                hov_ref = (STATE.hover_kind == "submit_active_frame")
-                ui.button(rx0, fb_y0, rx0 + 90 * u, fb_y1, "Refine",
-                          kind="submit_active_frame",
-                          active=True,
-                          hover=hov_ref,
-                          pressed=(STATE.pressed_kind == "submit_active_frame" and hov_ref),
-                          size=10)
-                hov_clr = (STATE.hover_kind == "delete_active_frame")
-                ui.button(rx0 + 94 * u, fb_y0, rx0 + 148 * u, fb_y1, "Delete",
-                          kind="delete_active_frame",
-                          hover=hov_clr,
-                          pressed=(STATE.pressed_kind == "delete_active_frame" and hov_clr),
-                          size=10)
-            elif (
-                act is not None
-                and not _is_layer_transform_locked(act)
-                and (
-                    STATE.tool == TOOL_TRANSFORM
-                    or (STATE.tool == TOOL_SELECT and getattr(getattr(ctx.scene, "dumb_ir", None), "show_transform_controls", True))
-                )
-            ):
-                u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
-                tx0, ty0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
-                tx1, ty1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
-                ui.box(tx0, ty0, tx1, ty1, THEME["ACCENT"], width=1.8)
-                ui.hit(tx0, ty0, tx1, ty1, "xform_move")
-                _draw_box_handles(ui, tx0, ty0, tx1, ty1, THEME["ACCENT"], "xform")
-                w_px = max(1, int(round(abs(u1 - u0) * STATE.canvas_w)))
-                h_px = max(1, int(round(abs(v1 - v0) * STATE.canvas_h)))
-                ref_w, _ref_h = _get_layer_ref_size_px(act, ctx.scene)
-                sx_pct = (w_px / max(1.0, ref_w)) * 100.0
-                badge_txt = f"{w_px} x {h_px} px  ({sx_pct:.0f}%)"
-                ui.rrect(tx0, ty1 + 4 * u, tx0 + 132 * u, ty1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
-                ui.text(tx0 + 66 * u, ty1 + 4 * u, ty1 + 22 * u, badge_txt, THEME["ACCENT"], size=10 * u, align="CENTER")
+                    fb_y1 = ry0 - 6 * u
+                    fb_y0 = fb_y1 - 24 * u
+                    hov_ref = (STATE.hover_kind == "submit_active_frame")
+                    ui.button(rx0, fb_y0, rx0 + 90 * u, fb_y1, "Refine",
+                              kind="submit_active_frame",
+                              active=True,
+                              hover=hov_ref,
+                              pressed=(STATE.pressed_kind == "submit_active_frame" and hov_ref),
+                              size=10)
+                    hov_clr = (STATE.hover_kind == "delete_active_frame")
+                    ui.button(rx0 + 94 * u, fb_y0, rx0 + 148 * u, fb_y1, "Delete",
+                              kind="delete_active_frame",
+                              hover=hov_clr,
+                              pressed=(STATE.pressed_kind == "delete_active_frame" and hov_clr),
+                              size=10)
+                elif (
+                    act is not None
+                    and not _is_layer_transform_locked(act)
+                    and (
+                        STATE.tool == TOOL_TRANSFORM
+                        or (STATE.tool == TOOL_SELECT and getattr(getattr(ctx.scene, "dumb_ir", None), "show_transform_controls", True))
+                    )
+                ):
+                    u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    tx0, ty0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
+                    tx1, ty1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
+                    ui.box(tx0, ty0, tx1, ty1, THEME["ACCENT"], width=1.8)
+                    ui.hit(tx0, ty0, tx1, ty1, "xform_move")
+                    _draw_box_handles(ui, tx0, ty0, tx1, ty1, THEME["ACCENT"], "xform")
+                    w_px = max(1, int(round(abs(u1 - u0) * STATE.canvas_w)))
+                    h_px = max(1, int(round(abs(v1 - v0) * STATE.canvas_h)))
+                    ref_w, _ref_h = _get_layer_ref_size_px(act, ctx.scene)
+                    sx_pct = (w_px / max(1.0, ref_w)) * 100.0
+                    badge_txt = f"{w_px} x {h_px} px  ({sx_pct:.0f}%)"
+                    ui.rrect(tx0, ty1 + 4 * u, tx0 + 132 * u, ty1 + 22 * u, (0.08, 0.08, 0.08, 0.85), r=3 * u)
+                    ui.text(tx0 + 66 * u, ty1 + 4 * u, ty1 + 22 * u, badge_txt, THEME["ACCENT"], size=10 * u, align="CENTER")
+                elif act is not None and act.get("kind") != "BASE":
+                    u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    sx0, sy0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
+                    sx1, sy1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
+                    _draw_corner_marks(ui, sx0, sy0, sx1, sy1, THEME["ACCENT"], arm=14.0 * u, width=2.0)
+                    if not act.get("pending_confirm", False) and act.get("refine_stage") != "GENERATING":
+                        lbl = act.get("name", "Layer")
+                        pw = max(60 * u, min(220 * u, (len(lbl) * 6.5 + 14) * u))
+                        ui.rrect(sx0, sy1 + 4 * u, sx0 + pw, sy1 + 20 * u, (0.08, 0.08, 0.08, 0.82), r=3 * u)
+                        ui.text(sx0 + 7 * u, sy1 + 4 * u, sy1 + 20 * u, lbl, THEME["TEXT_HI"], size=10 * u, x1=sx0 + pw - 6 * u)
 
-            # Floating Variant Review & Confirm bar below active unconfirmed REFINE layer
-            if act is not None and act.get("kind") == "REFINE" and act.get("pending_confirm", False) and act.get("variants"):
-                u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
-                vx0, vy0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
-                vx1, vy1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
-                ui.box(vx0, vy0, vx1, vy1, THEME["REFINE"], width=1.5)
-                variants = act["variants"]
-                vi = max(0, min(len(variants) - 1, int(act.get("active_variant", 0))))
-                bar_y1 = vy0 - 6 * u
-                bar_y0 = bar_y1 - 24 * u
-                bx = vx0
-                if len(variants) > 1:
-                    hov_prev = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == -1)
-                    hov_next = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == 1)
-                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, "<", kind="layer_var",
-                              hover=hov_prev,
-                              pressed=(STATE.pressed_kind == "layer_var" and hov_prev),
-                              idx=STATE.active_layer_idx, delta=-1, size=10)
-                    bx += 24 * u
-                    ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, THEME["BG_DARK"], r=3 * u)
-                    ui.text(bx + 21 * u, bar_y0, bar_y1, f"{vi + 1}/{len(variants)}", THEME["TEXT_HI"], size=10 * u, align="CENTER")
-                    bx += 44 * u
-                    ui.button(bx, bar_y0, bx + 22 * u, bar_y1, ">", kind="layer_var",
-                              hover=hov_next,
-                              pressed=(STATE.pressed_kind == "layer_var" and hov_next),
-                              idx=STATE.active_layer_idx, delta=1, size=10)
-                    bx += 26 * u
-                hov_conf = (STATE.hover_kind == "layer_confirm")
-                ui.button(bx, bar_y0, bx + 68 * u, bar_y1, "Confirm", kind="layer_confirm",
-                          active=True,
-                          hover=hov_conf,
-                          pressed=(STATE.pressed_kind == "layer_confirm" and hov_conf),
-                          size=10)
-                bx += 72 * u
-                hov_disc = (STATE.hover_kind == "layer_discard")
-                ui.button(bx, bar_y0, bx + 60 * u, bar_y1, "Discard", kind="layer_discard",
-                          hover=hov_disc,
-                          pressed=(STATE.pressed_kind == "layer_discard" and hov_disc),
-                          color=THEME["DANGER"],
-                          text_color=THEME["TEXT_HI"], size=10)
+                # Floating Variant Review & Confirm bar below active unconfirmed REFINE layer
+                if act is not None and act.get("kind") == "REFINE" and act.get("pending_confirm", False) and act.get("variants"):
+                    u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                    vx0, vy0 = _uv_to_screen(min(u0, u1), min(v0, v1), crect)
+                    vx1, vy1 = _uv_to_screen(max(u0, u1), max(v0, v1), crect)
+                    ui.box(vx0, vy0, vx1, vy1, THEME["REFINE"], width=1.5)
+                    variants = act["variants"]
+                    vi = max(0, min(len(variants) - 1, int(act.get("active_variant", 0))))
+                    bar_y1 = vy0 - 6 * u
+                    bar_y0 = bar_y1 - 24 * u
+                    bx = vx0
+                    if len(variants) > 1:
+                        hov_prev = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == -1)
+                        hov_next = (STATE.hover_kind == "layer_var" and STATE.hover_data.get("delta") == 1)
+                        ui.button(bx, bar_y0, bx + 22 * u, bar_y1, "<", kind="layer_var",
+                                  hover=hov_prev,
+                                  pressed=(STATE.pressed_kind == "layer_var" and hov_prev),
+                                  idx=STATE.active_layer_idx, delta=-1, size=10)
+                        bx += 24 * u
+                        ui.rrect(bx, bar_y0, bx + 42 * u, bar_y1, THEME["BG_DARK"], r=3 * u)
+                        ui.text(bx + 21 * u, bar_y0, bar_y1, f"{vi + 1}/{len(variants)}", THEME["TEXT_HI"], size=10 * u, align="CENTER")
+                        bx += 44 * u
+                        ui.button(bx, bar_y0, bx + 22 * u, bar_y1, ">", kind="layer_var",
+                                  hover=hov_next,
+                                  pressed=(STATE.pressed_kind == "layer_var" and hov_next),
+                                  idx=STATE.active_layer_idx, delta=1, size=10)
+                        bx += 26 * u
+                    hov_conf = (STATE.hover_kind == "layer_confirm")
+                    ui.button(bx, bar_y0, bx + 68 * u, bar_y1, "Confirm", kind="layer_confirm",
+                              active=True,
+                              hover=hov_conf,
+                              pressed=(STATE.pressed_kind == "layer_confirm" and hov_conf),
+                              size=10)
+                    bx += 72 * u
+                    hov_disc = (STATE.hover_kind == "layer_discard")
+                    ui.button(bx, bar_y0, bx + 60 * u, bar_y1, "Discard", kind="layer_discard",
+                              hover=hov_disc,
+                              pressed=(STATE.pressed_kind == "layer_discard" and hov_disc),
+                              color=THEME["DANGER"],
+                              text_color=THEME["TEXT_HI"], size=10)
 
-            # Mask Paint brush cursor
-            if STATE.tool == TOOL_MASK_PAINT and STATE.cursor_screen is not None:
-                csx, csy = STATE.cursor_screen
-                if cx0 <= csx <= cx1 and cy0 <= csy <= cy1:
-                    r_scr = max(3.0, STATE.brush_radius * STATE.zoom)
-                    bcol = THEME["DANGER"] if STATE.brush_erase else THEME["REFINE"]
-                    ui.circle_outline(csx, csy, r_scr, bcol, segs=36, width=1.6)
-                    inner_r = max(1.0, r_scr * _clamp01(STATE.brush_hardness))
-                    if inner_r > 2.0 and STATE.brush_hardness < 0.98:
-                        ui.circle_outline(csx, csy, inner_r, (bcol[0], bcol[1], bcol[2], 0.45), segs=24, width=1.0)
+                # Mask / Paint brush cursor
+                if STATE.tool in (TOOL_MASK_PAINT, TOOL_PAINT) and STATE.radial_brush is None and STATE.cursor_screen is not None:
+                    csx, csy = STATE.cursor_screen
+                    if cx0 <= csx <= cx1 and cy0 <= csy <= cy1:
+                        if STATE.tool == TOOL_PAINT:
+                            r_scr = max(3.0, STATE.paint_radius * STATE.zoom)
+                            pc = STATE.paint_color
+                            bcol = (pc[0], pc[1], pc[2], 0.95) if STATE.paint_brush != "ERASER" else THEME["DANGER"]
+                            hard = STATE.paint_hardness
+                        else:
+                            r_scr = max(3.0, STATE.brush_radius * STATE.zoom)
+                            bcol = THEME["DANGER"] if STATE.brush_erase else THEME["REFINE"]
+                            hard = STATE.brush_hardness
+                        ui.circle_outline(csx, csy, r_scr, bcol, segs=36, width=1.6)
+                        inner_r = max(1.0, r_scr * _clamp01(hard))
+                        if inner_r > 2.0 and hard < 0.98:
+                            ui.circle_outline(csx, csy, inner_r, (bcol[0], bcol[1], bcol[2], 0.45), segs=24, width=1.0)
 
-            if STATE.before_after:
-                ui.rrect(cx0 + 12 * u, cy1 - 32 * u, cx0 + 140 * u, cy1 - 10 * u, THEME["PENDING"], r=4 * u)
-                ui.text(cx0 + 76 * u, cy1 - 32 * u, cy1 - 10 * u, "BEFORE (BASE ONLY)",
-                        (0.08, 0.08, 0.08, 1.0), size=10 * u, align="CENTER")
+                # Blender-style Radial Brush Control widget (F / Shift+F / Ctrl+F)
+                if STATE.radial_brush is not None:
+                    rb = STATE.radial_brush
+                    rmode = rb.get("mode", "RADIUS")
+                    rcx, rcy = rb.get("center", (0.0, 0.0))
+                    is_p = (STATE.tool == TOOL_PAINT)
+                    if is_p:
+                        pc = STATE.paint_color
+                        bcol = (pc[0], pc[1], pc[2], 0.95) if STATE.paint_brush != "ERASER" else THEME["DANGER"]
+                        cur_rad = STATE.paint_radius
+                        cur_str = STATE.paint_strength
+                        cur_hard = STATE.paint_hardness
+                    else:
+                        bcol = THEME["DANGER"] if STATE.brush_erase else THEME["REFINE"]
+                        cur_rad = STATE.brush_radius
+                        cur_str = STATE.brush_strength
+                        cur_hard = STATE.brush_hardness
+                    if rmode == "RADIUS":
+                        r_scr = max(4.0, cur_rad * STATE.zoom)
+                        ui.circle(rcx, rcy, r_scr, (bcol[0], bcol[1], bcol[2], 0.08 + 0.16 * cur_str), segs=40)
+                        ui.circle_outline(rcx, rcy, r_scr, bcol, segs=48, width=2.0)
+                        inner_r = r_scr * _clamp01(cur_hard)
+                        if inner_r > 2.0 and cur_hard < 0.98:
+                            ui.circle_outline(rcx, rcy, inner_r, (bcol[0], bcol[1], bcol[2], 0.55), segs=36, width=1.2)
+                        pill_txt = f"Radius: {cur_rad:.0f} px"
+                        pill_y0 = rcy + r_scr + 8 * u
+                    elif rmode == "STRENGTH":
+                        vis_r = max(20.0, float(rb.get("vis_radius", 70.0)))
+                        sr = max(2.0, vis_r * _clamp01(cur_str))
+                        ui.circle_outline(rcx, rcy, vis_r, (bcol[0], bcol[1], bcol[2], 0.45), segs=48, width=1.4)
+                        ui.circle(rcx, rcy, sr, (bcol[0], bcol[1], bcol[2], 0.12 + 0.35 * cur_str), segs=40)
+                        ui.circle_outline(rcx, rcy, sr, bcol, segs=48, width=2.0)
+                        pill_txt = f"Strength: {int(round(cur_str * 100))}%"
+                        pill_y0 = rcy + vis_r + 8 * u
+                    else:
+                        vis_r = max(20.0, float(rb.get("vis_radius", 70.0)))
+                        inner_r = vis_r * _clamp01(cur_hard)
+                        ui.circle_outline(rcx, rcy, vis_r, (bcol[0], bcol[1], bcol[2], 0.55), segs=48, width=1.5)
+                        for frac in (0.33, 0.66):
+                            fr = inner_r + (vis_r - inner_r) * frac
+                            if vis_r - inner_r > 4.0:
+                                ui.circle_outline(rcx, rcy, fr, (bcol[0], bcol[1], bcol[2], 0.25 * (1.0 - frac)), segs=36, width=1.0)
+                        ui.circle(rcx, rcy, max(2.0, inner_r), (bcol[0], bcol[1], bcol[2], 0.22), segs=40)
+                        ui.circle_outline(rcx, rcy, max(2.0, inner_r), bcol, segs=48, width=2.0)
+                        pill_txt = f"Hardness: {int(round(cur_hard * 100))}%"
+                        pill_y0 = rcy + vis_r + 8 * u
+                    pw = max(110 * u, (len(pill_txt) * 7.0 + 18) * u)
+                    ui.rrect(rcx - pw * 0.5, pill_y0, rcx + pw * 0.5, pill_y0 + 20 * u, (0.08, 0.08, 0.08, 0.90), r=4 * u)
+                    ui.text(rcx, pill_y0, pill_y0 + 20 * u, pill_txt, THEME["TEXT_HI"], size=10.5 * u, align="CENTER")
+
+                if STATE.before_after:
+                    ui.rrect(cx0 + 12 * u, cy1 - 32 * u, cx0 + 140 * u, cy1 - 10 * u, THEME["PENDING"], r=4 * u)
+                    ui.text(cx0 + 76 * u, cy1 - 32 * u, cy1 - 10 * u, "BEFORE (BASE ONLY)",
+                            (0.08, 0.08, 0.08, 1.0), size=10 * u, align="CENTER")
         else:
             mcx = (cx0 + cx1) * 0.5
             mcy = (cy0 + cy1) * 0.5
@@ -3212,6 +3646,7 @@ if bpy is not None:
             (TOOL_SELECT, "SELECT", "Select", "V", "tool_select"),
             (TOOL_REFINE_BOX, "REFINE", "Refine Box", "B", "tool_refine"),
             (TOOL_TRANSFORM, "TRANSFORM", "Transform", "G", "tool_xform"),
+            (TOOL_PAINT, "PAINT", "Paint / Sketch", "P", "tool_paint"),
             (TOOL_MASK_PAINT, "MASK", "Mask Paint", "M", "tool_mask"),
         ):
             _draw_tool_button(
@@ -3284,7 +3719,7 @@ if bpy is not None:
                     STATE.cursor_canvas_px = None
             else:
                 STATE.cursor_canvas_px = None
-            if STATE.hover_kind != prev_kind or STATE.hover_data != prev_data or STATE.tool == TOOL_MASK_PAINT:
+            if STATE.hover_kind != prev_kind or STATE.hover_data != prev_data or STATE.tool in (TOOL_MASK_PAINT, TOOL_PAINT):
                 region.tag_redraw()
             return {"PASS_THROUGH"}
 
@@ -3380,6 +3815,10 @@ if bpy is not None:
                 STATE.tool = TOOL_TRANSFORM
                 region.tag_redraw()
                 return {"FINISHED"}
+            if kind == "tool_paint":
+                STATE.tool = TOOL_PAINT
+                region.tag_redraw()
+                return {"FINISHED"}
             if kind == "tool_mask":
                 STATE.tool = TOOL_MASK_PAINT
                 region.tag_redraw()
@@ -3454,9 +3893,7 @@ if bpy is not None:
                         act["active_variant"] = 0
                     act["pending_confirm"] = False
                     act["refine_stage"] = ""
-                    for job in STATE.pending_jobs:
-                        if job.get("layer_id") == act.get("id"):
-                            job["status_text"] = "Confirmed"
+                    _cancel_jobs_for_layer(act.get("id", ""), scene=context.scene, final_status="Confirmed")
                     STATE.status_msg = f"Confirmed {act.get('name', 'Refine')}"
                     _prune_unused_textures()
                     _save_state_to_scene(context.scene)
@@ -3472,6 +3909,11 @@ if bpy is not None:
                     lid = act.get("id", "")
                     STATE.mask_arrays.pop(lid, None)
                     STATE.mask_textures.pop(lid, None)
+                    STATE.mask_overlay_textures.pop(lid, None)
+                    STATE.paint_arrays.pop(lid, None)
+                    STATE.paint_textures.pop(lid, None)
+                    STATE.wet_canvases.pop(lid, None)
+                    _cancel_jobs_for_layer(lid, scene=context.scene, final_status="Discarded")
                     for job in STATE.pending_jobs:
                         if job.get("layer_id") == lid:
                             job["layer_id"] = ""
@@ -3509,6 +3951,10 @@ if bpy is not None:
                     lid = act.get("id", "")
                     STATE.mask_arrays.pop(lid, None)
                     STATE.mask_textures.pop(lid, None)
+                    STATE.mask_overlay_textures.pop(lid, None)
+                    STATE.paint_arrays.pop(lid, None)
+                    STATE.paint_textures.pop(lid, None)
+                    STATE.wet_canvases.pop(lid, None)
                     mname = act.get("mask_image_name", "")
                     if mname and mname in bpy.data.images:
                         try:
@@ -3581,6 +4027,58 @@ if bpy is not None:
 
             # Canvas background
             if kind == "canvas_bg" and STATE.has_canvas():
+                if STATE.tool == TOOL_PAINT:
+                    crect = _canvas_screen_rect()
+                    if event.alt:
+                        # Eyedropper: sample flattened canvas RGB
+                        u_c, v_c = _screen_to_uv(mx, my, crect)
+                        if 0.0 <= u_c <= 1.0 and 0.0 <= v_c <= 1.0:
+                            flat = flatten_canvas_rgba(STATE, context.scene)
+                            px = max(0, min(STATE.canvas_w - 1, int(u_c * STATE.canvas_w)))
+                            py = max(0, min(STATE.canvas_h - 1, int(v_c * STATE.canvas_h)))
+                            c_rgb = flat[py, px, :3]
+                            STATE.paint_color = (float(c_rgb[0]), float(c_rgb[1]), float(c_rgb[2]))
+                            _sync_state_to_ui_props(context.scene)
+                            STATE.status_msg = f"Picked color ({c_rgb[0]:.2f}, {c_rgb[1]:.2f}, {c_rgb[2]:.2f})"
+                            region.tag_redraw()
+                        return {"FINISHED"}
+
+                    act = STATE.get_active_layer()
+                    if act is None or act.get("kind") != "PAINT":
+                        act = _create_paint_layer()
+                        _save_state_to_scene(context.scene)
+                        _sync_state_to_ui_props(context.scene)
+                    if act is not None:
+                        arr = _ensure_layer_paint_array(act)
+                        wc = _ensure_wet_canvas(act) if STATE.paint_brush in ("WATERCOLOR", "ERASER") else None
+                        px, py = self._screen_to_layer_px(mx, my, act, arr.shape[1], arr.shape[0])
+                        self._paint_layer_id = act["id"]
+                        self._paint_before = arr.copy()
+                        u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
+                        lw_px = max(1.0, abs(u1 - u0) * STATE.canvas_w)
+                        rad_buf = max(1.2, STATE.paint_radius * (arr.shape[1] / lw_px))
+                        self._paint_stroke = dumb_paint.PaintStroke()
+                        pres = getattr(event, "pressure", 1.0)
+                        if pres <= 0.0:
+                            pres = 1.0
+                        tilt = getattr(event, "tilt", (0.0, 0.0))
+                        cfg = {
+                            "brush": STATE.paint_brush,
+                            "color": STATE.paint_color,
+                            "radius": rad_buf,
+                            "hardness": STATE.paint_hardness,
+                            "strength": STATE.paint_strength,
+                            "wetness": STATE.paint_wetness,
+                            "grain": STATE.paint_grain,
+                            "smoothing": STATE.paint_smoothing,
+                            "paper_type": STATE.paper_type,
+                        }
+                        self._paint_stroke.begin(arr, px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]), cfg=cfg, wet_canvas=wc)
+                        _refresh_paint_texture(act)
+                        self._drag_mode = "PAINT_STROKE"
+                        context.window_manager.modal_handler_add(self)
+                        region.tag_redraw()
+                        return {"RUNNING_MODAL"}
                 if STATE.tool == TOOL_MASK_PAINT:
                     act = STATE.get_active_layer()
                     if act is not None and act.get("kind") != "BASE":
@@ -3620,7 +4118,7 @@ if bpy is not None:
 
             return {"FINISHED"}
 
-        def _screen_to_mask_px(self, mx, my, lyr):
+        def _screen_to_layer_px(self, mx, my, lyr, buf_w, buf_h):
             crect = _canvas_screen_rect()
             u_c, v_c = _screen_to_uv(mx, my, crect)
             u0, v0, u1, v1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
@@ -3628,9 +4126,12 @@ if bpy is not None:
             va, vb = min(v0, v1), max(v0, v1)
             lu = (u_c - ua) / max(1e-5, ub - ua)
             lv = (v_c - va) / max(1e-5, vb - va)
+            return (lu * buf_w, lv * buf_h)
+
+        def _screen_to_mask_px(self, mx, my, lyr):
             m2d = _ensure_layer_mask_array(lyr)
             mh, mw = m2d.shape[:2]
-            return (lu * mw, lv * mh)
+            return self._screen_to_layer_px(mx, my, lyr, mw, mh)
 
         def _paint_at(self, mx, my, lyr, is_start=False):
             m2d = _ensure_layer_mask_array(lyr)
@@ -3768,6 +4269,40 @@ if bpy is not None:
                 return {"RUNNING_MODAL"}
 
             if event.type in ("LEFTMOUSE", "MIDDLEMOUSE") and event.value == "RELEASE":
+                if self._drag_mode == "PAINT_STROKE":
+                    stroke = getattr(self, "_paint_stroke", None)
+                    dirty = stroke.end() if stroke is not None else None
+                    self._paint_stroke = None
+                    lid = getattr(self, "_paint_layer_id", "")
+                    _idx, act = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                    before = getattr(self, "_paint_before", None)
+                    self._paint_before = None
+                    if act is not None and dirty is not None and before is not None:
+                        arr = _ensure_layer_paint_array(act)
+                        dx0, dy0, dx1, dy1 = dirty
+                        dx0 = max(0, dx0); dy0 = max(0, dy0)
+                        dx1 = min(arr.shape[1], dx1); dy1 = min(arr.shape[0], dy1)
+                        if dx1 > dx0 and dy1 > dy0:
+                            STATE.paint_undo.append({
+                                "layer_id": lid,
+                                "bbox": (dx0, dy0, dx1, dy1),
+                                "before": before[dy0:dy1, dx0:dx1].copy(),
+                                "after": arr[dy0:dy1, dx0:dx1].copy(),
+                            })
+                            if len(STATE.paint_undo) > 25:
+                                STATE.paint_undo.pop(0)
+                            STATE.paint_redo.clear()
+                    if act is not None:
+                        wc = STATE.wet_canvases.get(lid)
+                        if wc is not None and wc.is_wet():
+                            _ensure_wet_sim_timer()
+                        else:
+                            _sync_paint_to_bpy_image(act)
+                            _save_state_to_scene(context.scene)
+                            if STATE.auto_sync_comp:
+                                sync_compositor_graph(context.scene, STATE)
+                    region.tag_redraw()
+                    return {"FINISHED"}
                 if self._drag_mode == "MASK_PAINT":
                     self._stroke_base_mask = None
                     self._stroke_accum = None
@@ -3804,6 +4339,20 @@ if bpy is not None:
                 if self._drag_mode == "PAN":
                     STATE.pan_x = self._start_pan[0] + (mx - self._start_mx)
                     STATE.pan_y = self._start_pan[1] + (my - self._start_my)
+                elif self._drag_mode == "PAINT_STROKE":
+                    lid = getattr(self, "_paint_layer_id", "")
+                    _idx, act = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                    stroke = getattr(self, "_paint_stroke", None)
+                    if act is not None and stroke is not None:
+                        arr = _ensure_layer_paint_array(act)
+                        px, py = self._screen_to_layer_px(mx, my, act, arr.shape[1], arr.shape[0])
+                        pres = getattr(event, "pressure", 1.0)
+                        if pres <= 0.0:
+                            pres = 1.0
+                        tilt = getattr(event, "tilt", (0.0, 0.0))
+                        dirty, _roi = stroke.move(px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]))
+                        if dirty:
+                            _refresh_paint_texture(act)
                 elif self._drag_mode == "MASK_PAINT":
                     act = STATE.get_active_layer()
                     if act is not None and act.get("kind") != "BASE":
@@ -3875,6 +4424,8 @@ if bpy is not None:
                 STATE.tool = TOOL_REFINE_BOX
             elif act == "TOOL_TRANSFORM":
                 STATE.tool = TOOL_TRANSFORM
+            elif act == "TOOL_PAINT":
+                STATE.tool = TOOL_PAINT
             elif act == "TOOL_MASK_PAINT":
                 STATE.tool = TOOL_MASK_PAINT
             elif act == "FLIP_BRUSH":
@@ -3883,6 +4434,8 @@ if bpy is not None:
                 delta = -1 if act == "BRACKET_LEFT" else 1
                 if STATE.tool == TOOL_MASK_PAINT:
                     STATE.brush_radius = max(5.0, min(250.0, STATE.brush_radius + delta * 8.0))
+                elif STATE.tool == TOOL_PAINT:
+                    STATE.paint_radius = max(2.0, min(250.0, STATE.paint_radius + delta * 6.0))
                 else:
                     lyr = STATE.get_active_layer()
                     if lyr is not None and lyr.get("kind") == "REFINE" and lyr.get("variants"):
@@ -3893,10 +4446,46 @@ if bpy is not None:
                         _save_state_to_scene(context.scene)
                         if STATE.auto_sync_comp:
                             sync_compositor_graph(context.scene, STATE)
+            elif act == "PAINT_UNDO":
+                if not STATE.paint_undo:
+                    return {"PASS_THROUGH"}
+                rec = STATE.paint_undo.pop()
+                _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
+                if lyr is not None:
+                    arr = _ensure_layer_paint_array(lyr)
+                    x0, y0, x1, y1 = rec["bbox"]
+                    arr[y0:y1, x0:x1] = rec["before"]
+                    STATE.paint_redo.append(rec)
+                    _refresh_paint_texture(lyr)
+                    _sync_paint_to_bpy_image(lyr)
+                    _save_state_to_scene(context.scene)
+                    if STATE.auto_sync_comp:
+                        sync_compositor_graph(context.scene, STATE)
+            elif act == "PAINT_REDO":
+                if not STATE.paint_redo:
+                    return {"PASS_THROUGH"}
+                rec = STATE.paint_redo.pop()
+                _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
+                if lyr is not None:
+                    arr = _ensure_layer_paint_array(lyr)
+                    x0, y0, x1, y1 = rec["bbox"]
+                    arr[y0:y1, x0:x1] = rec["after"]
+                    STATE.paint_undo.append(rec)
+                    _refresh_paint_texture(lyr)
+                    _sync_paint_to_bpy_image(lyr)
+                    _save_state_to_scene(context.scene)
+                    if STATE.auto_sync_comp:
+                        sync_compositor_graph(context.scene, STATE)
             elif act == "FIT":
                 STATE.need_fit = True
             elif act == "BEFORE_AFTER":
                 STATE.before_after = not STATE.before_after
+            elif act == "TOGGLE_OVERLAYS":
+                STATE.show_overlays = not STATE.show_overlays
+            elif act == "TOGGLE_MASKS":
+                STATE.show_masks = not STATE.show_masks
+                if not STATE.show_masks:
+                    STATE.mask_overlay_textures.clear()
             elif act == "CLEAR_BOX":
                 cur = STATE.get_active_layer()
                 if _is_refine_frame(cur) and 1 <= STATE.active_layer_idx < len(STATE.layers):
@@ -3906,6 +4495,117 @@ if bpy is not None:
                     _sync_state_to_ui_props(context.scene)
             context.region.tag_redraw()
             return {"FINISHED"}
+
+    class DUMB_IR_OT_brush_radial(bpy.types.Operator):
+        bl_idname = "dumb_ir.brush_radial"
+        bl_label = "Radial Brush Control"
+        bl_options = {"INTERNAL"}
+
+        mode: StringProperty(default="RADIUS")
+
+        def invoke(self, context, event):
+            if not is_ours(context):
+                return {"PASS_THROUGH"}
+            if STATE.tool not in (TOOL_MASK_PAINT, TOOL_PAINT):
+                if self.mode == "RADIUS":
+                    STATE.need_fit = True
+                    context.region.tag_redraw()
+                    return {"FINISHED"}
+                return {"PASS_THROUGH"}
+
+            mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+            self._key_type = event.type
+            self._moved = False
+            self._start_mx = mx
+            self._start_my = my
+            is_p = (STATE.tool == TOOL_PAINT)
+            cur_rad = STATE.paint_radius if is_p else STATE.brush_radius
+            cur_str = STATE.paint_strength if is_p else STATE.brush_strength
+            cur_hard = STATE.paint_hardness if is_p else STATE.brush_hardness
+
+            if self.mode == "RADIUS":
+                self._start_val = cur_rad
+                r_scr = max(5.0, cur_rad * STATE.zoom)
+                self._vis_r = 0.0
+                self._center = (mx - r_scr, my)
+            elif self.mode == "STRENGTH":
+                self._start_val = cur_str
+                vis_r = max(56.0, min(140.0, cur_rad * STATE.zoom))
+                self._vis_r = vis_r
+                self._center = (mx - vis_r * cur_str, my)
+            else:
+                self._start_val = cur_hard
+                vis_r = max(56.0, min(140.0, cur_rad * STATE.zoom))
+                self._vis_r = vis_r
+                self._center = (mx - vis_r * cur_hard, my)
+
+            STATE.radial_brush = {
+                "mode": self.mode,
+                "center": self._center,
+                "vis_radius": self._vis_r,
+            }
+            context.window_manager.modal_handler_add(self)
+            context.region.tag_redraw()
+            return {"RUNNING_MODAL"}
+
+        def modal(self, context, event):
+            is_p = (STATE.tool == TOOL_PAINT)
+            if event.type == "MOUSEMOVE":
+                mx, my = float(event.mouse_region_x), float(event.mouse_region_y)
+                if math.hypot(mx - self._start_mx, my - self._start_my) > 3.0:
+                    self._moved = True
+                dist = math.hypot(mx - self._center[0], my - self._center[1])
+                if self.mode == "RADIUS":
+                    val = round(max(2.0 if is_p else 5.0, min(250.0, dist / max(0.05, STATE.zoom))), 1)
+                    if is_p:
+                        STATE.paint_radius = val
+                    else:
+                        STATE.brush_radius = val
+                elif self.mode == "STRENGTH":
+                    val = round(max(0.05, min(1.0, dist / max(1.0, self._vis_r))), 2)
+                    if is_p:
+                        STATE.paint_strength = val
+                    else:
+                        STATE.brush_strength = val
+                else:
+                    val = round(max(0.0, min(1.0, dist / max(1.0, self._vis_r))), 2)
+                    if is_p:
+                        STATE.paint_hardness = val
+                    else:
+                        STATE.brush_hardness = val
+                context.region.tag_redraw()
+                return {"RUNNING_MODAL"}
+
+            if (event.type == "LEFTMOUSE" and event.value == "PRESS") or (
+                event.type == self._key_type and event.value == "RELEASE" and self._moved
+            ):
+                STATE.radial_brush = None
+                _sync_state_to_ui_props(context.scene)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if event.type in ("RIGHTMOUSE", "ESC") and event.value == "PRESS":
+                if self.mode == "RADIUS":
+                    if is_p:
+                        STATE.paint_radius = self._start_val
+                    else:
+                        STATE.brush_radius = self._start_val
+                elif self.mode == "STRENGTH":
+                    if is_p:
+                        STATE.paint_strength = self._start_val
+                    else:
+                        STATE.brush_strength = self._start_val
+                else:
+                    if is_p:
+                        STATE.paint_hardness = self._start_val
+                    else:
+                        STATE.brush_hardness = self._start_val
+                STATE.radial_brush = None
+                _sync_state_to_ui_props(context.scene)
+                _tag_redraw_all()
+                return {"CANCELLED"}
+
+            return {"RUNNING_MODAL"}
 
     # -----------------------------------------------------------------------
     # User Operators & Dialogs
@@ -4393,7 +5093,7 @@ if bpy is not None:
                         "staged_files": staged_images,
                         "temp_dir": tmp_dir,
                     }
-                    threading.Thread(target=_run_direct_comfy_worker, args=(worker_spec,), daemon=True).start()
+                    _enqueue_direct_job(worker_spec)
                     _ensure_direct_worker_timer()
                     _tag_redraw_all()
                     self.report({"INFO"}, f"Sent '{prefix}' ({direct_outputs} output(s)) to ComfyUI at {comfy_url}")
@@ -4614,15 +5314,24 @@ if bpy is not None:
             ir_p.brush_radius = float(STATE.brush_radius)
             ir_p.brush_hardness = float(STATE.brush_hardness)
             ir_p.brush_strength = float(STATE.brush_strength)
+            ir_p.paint_brush = STATE.paint_brush
+            ir_p.paint_color = tuple(STATE.paint_color[:3])
+            ir_p.paint_radius = float(STATE.paint_radius)
+            ir_p.paint_hardness = float(STATE.paint_hardness)
+            ir_p.paint_strength = float(STATE.paint_strength)
+            ir_p.paint_wetness = float(STATE.paint_wetness)
+            ir_p.paint_grain = float(STATE.paint_grain)
+            ir_p.paint_smoothing = float(STATE.paint_smoothing)
+            ir_p.paper_type = STATE.paper_type
             ir_p.before_after = bool(STATE.before_after)
             ir_p.auto_check_outputs = bool(STATE.auto_check_outputs)
             ir_p.auto_sync_comp = bool(STATE.auto_sync_comp)
             prefs = _load_comfy_user_prefs()
-            if not ir_p.comfy_url and prefs.get("comfy_url"):
-                ir_p.comfy_url = prefs["comfy_url"]
-            if not ir_p.comfy_models_dir and prefs.get("comfy_models_dir"):
-                ir_p.comfy_models_dir = prefs["comfy_models_dir"]
             if not _SUBMIT_PREFS_LOADED:
+                if prefs.get("comfy_url"):
+                    ir_p.comfy_url = prefs["comfy_url"]
+                if prefs.get("comfy_models_dir"):
+                    ir_p.comfy_models_dir = prefs["comfy_models_dir"]
                 if prefs.get("backend") in ("COMFY_DIRECT", "DEADLINE"):
                     ir_p.submit_backend = prefs["backend"]
                 if prefs.get("direct_outputs"):
@@ -4636,6 +5345,10 @@ if bpy is not None:
                 pool = prefs.get("pool")
                 if pool and pool in {x[0] for x in _get_pool_items(ir_p, bpy.context)}:
                     ir_p.submit_deadline_pool = pool
+                _refresh_preset_cache()
+                saved_preset = prefs.get("preset")
+                if saved_preset and saved_preset in _PRESET_OBJECTS:
+                    ir_p.submit_preset = saved_preset
                 _sync_prompt_templates_to_scene(sc)
                 _SUBMIT_PREFS_LOADED = True
         except Exception:
@@ -4691,6 +5404,20 @@ if bpy is not None:
         STATE.brush_radius = float(self.brush_radius)
         STATE.brush_hardness = float(self.brush_hardness)
         STATE.brush_strength = float(self.brush_strength)
+        _tag_redraw_all()
+
+    def _on_ui_paint_changed(self, context):
+        if _SYNCING_UI_PROPS:
+            return
+        STATE.paint_brush = str(self.paint_brush)
+        STATE.paint_color = (float(self.paint_color[0]), float(self.paint_color[1]), float(self.paint_color[2]))
+        STATE.paint_radius = float(self.paint_radius)
+        STATE.paint_hardness = float(self.paint_hardness)
+        STATE.paint_strength = float(self.paint_strength)
+        STATE.paint_wetness = float(self.paint_wetness)
+        STATE.paint_grain = float(self.paint_grain)
+        STATE.paint_smoothing = float(self.paint_smoothing)
+        STATE.paper_type = str(self.paper_type)
         _tag_redraw_all()
 
     def _on_ui_option_changed(self, context):
@@ -4798,11 +5525,13 @@ if bpy is not None:
             return
         prefs = _load_comfy_user_prefs()
         _save_comfy_user_prefs(
-            prefs.get("output_dir", ""),
+            self.submit_output_dir,
             prefs.get("pool", "none"),
             prefs.get("priority", 50),
+            backend=self.submit_backend,
             comfy_url=self.comfy_url,
             comfy_models_dir=self.comfy_models_dir,
+            preset=self.submit_preset,
         )
 
     class DUMB_IR_PromptTemplateItem(bpy.types.PropertyGroup):
@@ -4828,8 +5557,9 @@ if bpy is not None:
                 ("DEADLINE", "Deadline Farm", "Submit parallel tasks to Thinkbox Deadline"),
             ],
             default="COMFY_DIRECT",
+            update=_on_ui_server_changed,
         )
-        submit_preset: EnumProperty(name="Preset", items=_get_preset_items)
+        submit_preset: EnumProperty(name="Preset", items=_get_preset_items, update=_on_ui_server_changed)
         submit_prompt: StringProperty(name="Edit Instruction", default="")
         submit_ref_image_path: StringProperty(name="Reference Image (<Picture 2>)", subtype="FILE_PATH", default="")
         submit_match_crop_size: BoolProperty(
@@ -4842,7 +5572,7 @@ if bpy is not None:
         submit_cfg: FloatProperty(name="CFG", default=1.0, min=0.5, max=15.0)
         submit_enable_pe: BoolProperty(name="Enable Prompt Enhancer", default=True)
         submit_feather: FloatProperty(name="Edge Feather (px)", default=24.0, min=0.0, max=200.0)
-        submit_output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="")
+        submit_output_dir: StringProperty(name="Output Folder", subtype="DIR_PATH", default="", update=_on_ui_server_changed)
         submit_filename_prefix: StringProperty(name="Filename Prefix", default="")
         submit_direct_outputs: IntProperty(name="Outputs (Batch)", default=2, min=1, max=20)
         submit_num_tasks: IntProperty(name="Tasks", default=1, min=1, max=50)
@@ -4960,6 +5690,50 @@ if bpy is not None:
         brush_strength: FloatProperty(
             name="Strength", default=0.85, min=0.05, max=1.0, subtype="FACTOR", update=_on_ui_brush_changed
         )
+        paint_brush: EnumProperty(
+            name="Medium",
+            items=[(b[0], b[1], b[2]) for b in dumb_paint.BRUSH_TYPES],
+            default="WATERCOLOR",
+            update=_on_ui_paint_changed,
+        )
+        paint_color: FloatVectorProperty(
+            name="Color",
+            subtype="COLOR",
+            size=3,
+            min=0.0,
+            max=1.0,
+            default=(0.12, 0.28, 0.62),
+            update=_on_ui_paint_changed,
+        )
+        paint_radius: FloatProperty(
+            name="Size", default=28.0, min=2.0, max=250.0, subtype="PIXEL", update=_on_ui_paint_changed
+        )
+        paint_hardness: FloatProperty(
+            name="Hardness", default=0.35, min=0.0, max=1.0, subtype="FACTOR", update=_on_ui_paint_changed
+        )
+        paint_strength: FloatProperty(
+            name="Strength", default=0.75, min=0.05, max=1.0, subtype="FACTOR", update=_on_ui_paint_changed
+        )
+        paint_wetness: FloatProperty(
+            name="Wetness", default=0.70, min=0.0, max=1.0, subtype="FACTOR", update=_on_ui_paint_changed
+        )
+        paint_grain: FloatProperty(
+            name="Paper Grain", default=0.65, min=0.0, max=1.0, subtype="FACTOR", update=_on_ui_paint_changed
+        )
+        paint_smoothing: FloatProperty(
+            name="Smoothing", default=0.35, min=0.0, max=0.85, subtype="FACTOR", update=_on_ui_paint_changed
+        )
+        paper_type: EnumProperty(
+            name="Paper",
+            items=[
+                ("COLD_PRESS", "Cold Press", "Balanced watercolor tooth and valleys"),
+                ("HOT_PRESS", "Hot Press", "Smooth fine-grain paper"),
+                ("ROUGH", "Rough", "Deep tooth for heavy granulation & charcoal"),
+                ("CANVAS", "Canvas", "Woven linen texture for oil"),
+            ],
+            default="COLD_PRESS",
+            update=_on_ui_paint_changed,
+        )
         before_after: BoolProperty(name="Before / After", default=False, update=_on_ui_option_changed)
         auto_check_outputs: BoolProperty(name="Auto-Check Outputs", default=True, update=_on_ui_option_changed)
         auto_sync_comp: BoolProperty(name="Auto-Sync Compositor", default=True, update=_on_ui_option_changed)
@@ -4983,6 +5757,10 @@ if bpy is not None:
                     kind_icon = "SELECT_SET"
                 elif item.kind == "REFINE":
                     kind_icon = "SHADERFX"
+                elif item.kind == "PAINT":
+                    kind_icon = "GREASEPENCIL"
+                elif item.kind == "SOLID":
+                    kind_icon = "COLOR"
                 else:
                     kind_icon = "IMAGE_DATA"
                 row.prop(item, "name", text="", emboss=False, icon=kind_icon)
@@ -4996,15 +5774,23 @@ if bpy is not None:
                 layout.alignment = "CENTER"
                 layout.label(text=item.name)
 
+    _LAST_PT_CLICK = (-1, 0.0)
+
     class DUMB_IR_UL_prompt_templates(bpy.types.UIList):
         def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
             if self.layout_type in {"DEFAULT", "COMPACT"}:
-                row = layout.row(align=True)
-                row.prop(item, "text", text="", emboss=False)
-                op_use = row.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN", emboss=False)
+                split = layout.split(factor=0.86, align=True)
+                left = split.row(align=True)
+                left.alignment = "LEFT"
+                op_row = left.operator("dumb_ir.prompt_template_action", text=item.text, emboss=False)
+                op_row.action = "CLICK"
+                op_row.index = index
+                right = split.row(align=True)
+                right.alignment = "RIGHT"
+                op_use = right.operator("dumb_ir.prompt_template_action", text="", icon="PASTEDOWN", emboss=False)
                 op_use.action = "USE"
                 op_use.index = index
-                op_del = row.operator("dumb_ir.prompt_template_action", text="", icon="X", emboss=False)
+                op_del = right.operator("dumb_ir.prompt_template_action", text="", icon="X", emboss=False)
                 op_del.action = "REMOVE"
                 op_del.index = index
             elif self.layout_type == "GRID":
@@ -5018,6 +5804,7 @@ if bpy is not None:
 
         action: EnumProperty(
             items=[
+                ("CLICK", "Select / Load", ""),
                 ("SAVE", "Save", ""),
                 ("USE", "Use", ""),
                 ("USE_ACTIVE", "Use Active", ""),
@@ -5033,6 +5820,7 @@ if bpy is not None:
         def description(cls, context, properties):
             act = getattr(properties, "action", "")
             return {
+                "CLICK": "Click to select, double-click to load prompt",
                 "SAVE": "Save current prompt to templates",
                 "USE": "Use this prompt template",
                 "USE_ACTIVE": "Use selected prompt template",
@@ -5043,13 +5831,24 @@ if bpy is not None:
             }.get(act, "Manage prompt templates")
 
         def execute(self, context):
+            global _LAST_PT_CLICK
             scene = getattr(context, "scene", None)
             if scene is None or not hasattr(scene, "dumb_ir"):
                 return {"CANCELLED"}
             props = scene.dumb_ir
             items = [it.text.strip() for it in props.prompt_templates if it.text.strip()]
 
-            if self.action == "SAVE":
+            if self.action == "CLICK":
+                if 0 <= self.index < len(props.prompt_templates):
+                    now = time.monotonic()
+                    if self.index == _LAST_PT_CLICK[0] and (now - _LAST_PT_CLICK[1]) <= 0.45:
+                        props.submit_prompt = props.prompt_templates[self.index].text
+                        props.active_prompt_template_index = self.index
+                        _LAST_PT_CLICK = (-1, 0.0)
+                    else:
+                        props.active_prompt_template_index = self.index
+                        _LAST_PT_CLICK = (self.index, now)
+            elif self.action == "SAVE":
                 txt = (props.submit_prompt or "").strip()
                 if not txt:
                     self.report({"WARNING"}, "Enter an edit instruction first.")
@@ -5104,6 +5903,28 @@ if bpy is not None:
             _tag_redraw_all()
             return {"FINISHED"}
 
+    class DUMB_IR_OT_toggle_overlays(bpy.types.Operator):
+        bl_idname = "dumb_ir.toggle_overlays"
+        bl_label = "Toggle Overlays"
+        bl_description = "Show or hide on-screen boxes, transform handles, progress bars, and review controls"
+
+        def execute(self, context):
+            STATE.show_overlays = not STATE.show_overlays
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_OT_toggle_masks(bpy.types.Operator):
+        bl_idname = "dumb_ir.toggle_masks"
+        bl_label = "Toggle Mask Overlay"
+        bl_description = "Show or hide a red rubylith overlay of all painted layer masks"
+
+        def execute(self, context):
+            STATE.show_masks = not STATE.show_masks
+            if not STATE.show_masks:
+                STATE.mask_overlay_textures.clear()
+            _tag_redraw_all()
+            return {"FINISHED"}
+
     class DUMB_IR_OT_layer_action(bpy.types.Operator):
         bl_idname = "dumb_ir.layer_action"
         bl_label = "Layer Action"
@@ -5131,11 +5952,71 @@ if bpy is not None:
                 lid = act.get("id", "") if act else ""
                 STATE.mask_arrays.pop(lid, None)
                 STATE.mask_textures.pop(lid, None)
+                STATE.mask_overlay_textures.pop(lid, None)
+                STATE.paint_arrays.pop(lid, None)
+                STATE.paint_textures.pop(lid, None)
+                STATE.wet_canvases.pop(lid, None)
+                _cancel_jobs_for_layer(lid, scene=context.scene, final_status="Discarded")
                 for job in STATE.pending_jobs:
                     if job.get("layer_id") == lid:
                         job["layer_id"] = ""
                 STATE.layers.pop(idx)
                 STATE.active_layer_idx = min(idx, len(STATE.layers) - 1)
+            elif act_name == "ADD_PAINT":
+                if not STATE.has_canvas():
+                    return {"CANCELLED"}
+                _create_paint_layer()
+                STATE.tool = TOOL_PAINT
+            elif act_name == "ADD_SOLID":
+                if not STATE.has_canvas():
+                    return {"CANCELLED"}
+                _create_solid_layer()
+            elif act_name == "FILL_SOLID" and act is not None:
+                col = STATE.paint_color
+                if act.get("kind") == "PAINT":
+                    arr = _ensure_layer_paint_array(act)
+                    arr[..., 0] = col[0]
+                    arr[..., 1] = col[1]
+                    arr[..., 2] = col[2]
+                    arr[..., 3] = 1.0
+                    wc = STATE.wet_canvases.get(act.get("id", ""))
+                    if wc is not None:
+                        wc.clear()
+                    _refresh_paint_texture(act)
+                    _sync_paint_to_bpy_image(act)
+                elif act.get("kind") == "SOLID":
+                    bname = act.get("blender_image_name", "")
+                    bimg = bpy.data.images.get(bname) if bname else None
+                    if bimg is not None:
+                        pw, ph = int(bimg.size[0]), int(bimg.size[1])
+                        arr = np.empty((ph, pw, 4), dtype=np.float32)
+                        arr[..., 0] = col[0]
+                        arr[..., 1] = col[1]
+                        arr[..., 2] = col[2]
+                        arr[..., 3] = 1.0
+                        bimg.pixels.foreach_set(arr.ravel())
+                        try:
+                            bimg.pack()
+                        except Exception:
+                            pass
+                        STATE.tex_cache.invalidate_prefix(f"BIMG|{bname}")
+            elif act_name == "CLEAR_PAINT" and act is not None and act.get("kind") == "PAINT":
+                arr = _ensure_layer_paint_array(act)
+                arr.fill(0.0)
+                wc = STATE.wet_canvases.get(act.get("id", ""))
+                if wc is not None:
+                    wc.clear()
+                _refresh_paint_texture(act)
+                _sync_paint_to_bpy_image(act)
+            elif act_name == "DRY_PAINT" and act is not None and act.get("kind") == "PAINT":
+                lid = act.get("id", "")
+                wc = STATE.wet_canvases.get(lid)
+                if wc is not None and wc.is_wet():
+                    arr = _ensure_layer_paint_array(act)
+                    paper_h, _gx, _gy = dumb_paint.get_paper_grain(STATE.paper_type)
+                    wc.dry_all(arr, paper_h, STATE.paint_grain)
+                    _refresh_paint_texture(act)
+                    _sync_paint_to_bpy_image(act)
             elif act_name == "ADD_FRAME":
                 if not STATE.has_canvas():
                     return {"CANCELLED"}
@@ -5180,13 +6061,16 @@ if bpy is not None:
                     act["active_variant"] = 0
                 act["pending_confirm"] = False
                 act["refine_stage"] = ""
-                for job in STATE.pending_jobs:
-                    if job.get("layer_id") == act.get("id"):
-                        job["status_text"] = "Confirmed"
+                _cancel_jobs_for_layer(act.get("id", ""), scene=context.scene, final_status="Confirmed")
             elif act_name == "DISCARD" and 1 <= idx < len(STATE.layers):
                 lid = act.get("id", "") if act else ""
                 STATE.mask_arrays.pop(lid, None)
                 STATE.mask_textures.pop(lid, None)
+                STATE.mask_overlay_textures.pop(lid, None)
+                STATE.paint_arrays.pop(lid, None)
+                STATE.paint_textures.pop(lid, None)
+                STATE.wet_canvases.pop(lid, None)
+                _cancel_jobs_for_layer(lid, scene=context.scene, final_status="Discarded")
                 for job in STATE.pending_jobs:
                     if job.get("layer_id") == lid:
                         job["layer_id"] = ""
@@ -5233,6 +6117,7 @@ if bpy is not None:
                 lid = act.get("id", "")
                 STATE.mask_arrays.pop(lid, None)
                 STATE.mask_textures.pop(lid, None)
+                STATE.mask_overlay_textures.pop(lid, None)
                 mname = act.get("mask_image_name", "")
                 if mname and mname in bpy.data.images:
                     try:
@@ -5283,6 +6168,8 @@ if bpy is not None:
             row.template_list("DUMB_IR_UL_layers", "", ir_p, "layers", ir_p, "active_layer_index", rows=5)
             col = row.column(align=True)
             col.operator("dumb_ir.add_image_layer", text="", icon="ADD")
+            col.operator("dumb_ir.layer_action", text="", icon="GREASEPENCIL").action = "ADD_PAINT"
+            col.operator("dumb_ir.layer_action", text="", icon="COLOR").action = "ADD_SOLID"
             col.operator("dumb_ir.layer_action", text="", icon="SELECT_SET").action = "ADD_FRAME"
             col.operator("dumb_ir.layer_action", text="", icon="REMOVE").action = "DEL"
             col.separator()
@@ -5417,6 +6304,80 @@ if bpy is not None:
             row = layout.row(align=True)
             row.operator("dumb_ir.mask_action", text="Invert", icon="IMAGE_ALPHA").action = "INVERT"
             row.operator("dumb_ir.mask_action", text="Reset Mask", icon="X").action = "RESET"
+            layout.label(text="Hold/Tap F: Size | Shift+F: Str | Ctrl+F: Hard", icon="INFO")
+
+    class DUMB_IR_OT_pick_swatch(bpy.types.Operator):
+        bl_idname = "dumb_ir.pick_swatch"
+        bl_label = "Pick Pigment Swatch"
+        bl_options = {"INTERNAL"}
+
+        color: FloatVectorProperty(size=3, default=(0.1, 0.2, 0.6))
+
+        def execute(self, context):
+            STATE.paint_color = (float(self.color[0]), float(self.color[1]), float(self.color[2]))
+            _sync_state_to_ui_props(context.scene)
+            _tag_redraw_all()
+            return {"FINISHED"}
+
+    class DUMB_IR_PT_paint(bpy.types.Panel):
+        bl_label = "Paint & Sketch"
+        bl_idname = "DUMB_IR_PT_paint"
+        bl_space_type = "NODE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_layers"
+        bl_options = {"DEFAULT_CLOSED"}
+
+        @classmethod
+        def poll(cls, context):
+            return is_ours(context)
+
+        def draw(self, context):
+            layout = self.layout
+            ir_p = getattr(context.scene, "dumb_ir", None)
+            if ir_p is None:
+                return
+
+            row = layout.row(align=True)
+            row.operator(
+                "dumb_ir.set_tool",
+                text="Paint / Sketch (P)",
+                icon="GREASEPENCIL",
+                depress=(STATE.tool == TOOL_PAINT),
+            ).tool = TOOL_PAINT
+            row.operator("dumb_ir.layer_action", text="+ Sketch", icon="ADD").action = "ADD_PAINT"
+
+            layout.prop(ir_p, "paint_brush", text="Medium")
+            layout.prop(ir_p, "paint_color", text="")
+
+            # Artist pigment swatches
+            srow = layout.row(align=True)
+            for sname, srgb in dumb_paint.ARTIST_SWATCHES:
+                op = srow.operator("dumb_ir.pick_swatch", text="", icon="COLOR")
+                op.color = srgb
+
+            col = layout.column(align=True)
+            col.prop(ir_p, "paint_radius", slider=True)
+            col.prop(ir_p, "paint_strength", slider=True)
+            col.prop(ir_p, "paint_hardness", slider=True)
+            if ir_p.paint_brush in ("WATERCOLOR", "OIL"):
+                col.prop(ir_p, "paint_wetness", slider=True)
+            if ir_p.paint_brush in ("WATERCOLOR", "PENCIL", "CHARCOAL"):
+                col.prop(ir_p, "paint_grain", slider=True)
+                layout.prop(ir_p, "paper_type", text="Paper")
+            col.prop(ir_p, "paint_smoothing", slider=True)
+
+            act = STATE.get_active_layer()
+            if act is not None and act.get("kind") in ("PAINT", "SOLID"):
+                arow = layout.row(align=True)
+                if act.get("kind") == "PAINT":
+                    wc = STATE.wet_canvases.get(act.get("id", ""))
+                    if wc is not None and wc.is_wet():
+                        arow.operator("dumb_ir.layer_action", text="Dry Now", icon="MOD_FLUIDSIM").action = "DRY_PAINT"
+                    arow.operator("dumb_ir.layer_action", text="Clear", icon="X").action = "CLEAR_PAINT"
+                arow.operator("dumb_ir.layer_action", text="Fill Color", icon="COLOR").action = "FILL_SOLID"
+
+            layout.label(text="Alt+Click: Eyedropper | Ctrl+Z: Undo | F: Size", icon="INFO")
 
     class DUMB_IR_PT_comfy(bpy.types.Panel):
         bl_label = "ComfyUI Refine"
@@ -5820,6 +6781,146 @@ if bpy is not None:
             if STATE.download_status:
                 layout.label(text=STATE.download_status, icon="SORTTIME" if STATE.download_active else "CHECKMARK")
 
+    class DUMB_IR_OT_queue_action(bpy.types.Operator):
+        bl_idname = "dumb_ir.queue_action"
+        bl_label = "Queue Action"
+        bl_options = {"INTERNAL"}
+
+        action: StringProperty(default="")
+        job_id: StringProperty(default="")
+
+        def execute(self, context):
+            act_name = self.action
+            jid = self.job_id
+
+            if act_name == "TOGGLE_PAUSE":
+                STATE.queue_paused = not STATE.queue_paused
+                STATE.status_msg = "ComfyUI queue paused" if STATE.queue_paused else "ComfyUI queue resumed"
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name in ("MOVE_UP", "MOVE_DOWN") and jid:
+                with _DIRECT_QUEUE_LOCK:
+                    idx = next((i for i, s in enumerate(_DIRECT_QUEUE) if s.get("id") == jid), -1)
+                    if act_name == "MOVE_UP" and idx > 0:
+                        _DIRECT_QUEUE[idx - 1], _DIRECT_QUEUE[idx] = _DIRECT_QUEUE[idx], _DIRECT_QUEUE[idx - 1]
+                    elif act_name == "MOVE_DOWN" and 0 <= idx < len(_DIRECT_QUEUE) - 1:
+                        _DIRECT_QUEUE[idx + 1], _DIRECT_QUEUE[idx] = _DIRECT_QUEUE[idx], _DIRECT_QUEUE[idx + 1]
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name == "CANCEL" and jid:
+                removed_queued = None
+                interrupt_url = ""
+                with _DIRECT_QUEUE_LOCK:
+                    idx = next((i for i, s in enumerate(_DIRECT_QUEUE) if s.get("id") == jid), -1)
+                    if idx >= 0:
+                        removed_queued = _DIRECT_QUEUE.pop(idx)
+                    elif _DIRECT_ACTIVE_JOB_ID == jid:
+                        _DIRECT_CANCEL_IDS.add(jid)
+                        ir_p = getattr(context.scene, "dumb_ir", None)
+                        interrupt_url = ir_p.comfy_url if ir_p is not None else "http://127.0.0.1:8188"
+
+                if removed_queued is not None:
+                    tdir = removed_queued.get("temp_dir", "")
+                    if tdir and os.path.isdir(tdir):
+                        shutil.rmtree(tdir, ignore_errors=True)
+                    job = next((j for j in STATE.pending_jobs if j.get("id") == jid), None)
+                    if job is not None:
+                        job["status_text"] = "Cancelled"
+                        job["is_active_direct"] = False
+                        lid = job.get("layer_id", "")
+                        _lidx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                        if lyr is not None and lyr.get("refine_stage") == "GENERATING" and not lyr.get("variants"):
+                            lyr["refine_stage"] = "FRAME"
+                    _save_state_to_scene(context.scene)
+                    _sync_state_to_ui_props(context.scene)
+                elif interrupt_url:
+                    job = next((j for j in STATE.pending_jobs if j.get("id") == jid), None)
+                    if job is not None:
+                        job["status_text"] = "Cancelling..."
+                    threading.Thread(target=comfy_interrupt, args=(interrupt_url,), daemon=True).start()
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            if act_name == "CLEAR_DONE":
+                STATE.pending_jobs = [
+                    j for j in STATE.pending_jobs
+                    if j.get("is_active_direct")
+                    or (j.get("status_text") not in ("Done", "Confirmed", "Cancelled", "Error"))
+                ]
+                _save_state_to_scene(context.scene)
+                _tag_redraw_all()
+                return {"FINISHED"}
+
+            return {"CANCELLED"}
+
+    class DUMB_IR_PT_comfy_queue(bpy.types.Panel):
+        bl_label = "Job Queue"
+        bl_idname = "DUMB_IR_PT_comfy_queue"
+        bl_space_type = "NODE_EDITOR"
+        bl_region_type = "UI"
+        bl_category = "Refiner"
+        bl_parent_id = "DUMB_IR_PT_comfy_server"
+
+        @classmethod
+        def poll(cls, context):
+            return is_ours(context)
+
+        def draw(self, context):
+            layout = self.layout
+            with _DIRECT_QUEUE_LOCK:
+                active_id = _DIRECT_ACTIVE_JOB_ID
+                queued_specs = list(_DIRECT_QUEUE)
+
+            row = layout.row(align=True)
+            row.operator(
+                "dumb_ir.queue_action",
+                text="Resume" if STATE.queue_paused else "Pause",
+                icon="PLAY" if STATE.queue_paused else "PAUSE",
+                depress=STATE.queue_paused,
+            ).action = "TOGGLE_PAUSE"
+            row.operator("dumb_ir.queue_action", text="Clear Done", icon="TRASH").action = "CLEAR_DONE"
+
+            if not active_id and not queued_specs:
+                layout.label(text="Queue is empty", icon="INFO")
+                return
+
+            if active_id:
+                job = next((j for j in STATE.pending_jobs if j.get("id") == active_id), None)
+                box = layout.box()
+                prefix = job.get("filename_prefix", active_id) if job else active_id
+                st = job.get("status_text", "Running...") if job else "Running..."
+                prog = _clamp01(job.get("progress", 0.0)) if job else 0.0
+                r = box.row(align=True)
+                r.label(text=f"Running: {prefix}", icon="TIME")
+                op_c = r.operator("dumb_ir.queue_action", text="", icon="CANCEL")
+                op_c.action = "CANCEL"
+                op_c.job_id = active_id
+                try:
+                    box.progress(factor=prog, type="BAR", text=f"{st} ({int(prog * 100)}%)")
+                except AttributeError:
+                    box.label(text=f"{st} ({int(prog * 100)}%)")
+
+            for qi, spec in enumerate(queued_specs):
+                qid = spec.get("id", "")
+                box = layout.box()
+                r = box.row(align=True)
+                r.label(text=f"#{qi + 1}  {spec.get('filename_prefix', qid)}")
+                sub_up = r.row(align=True)
+                sub_up.enabled = (qi > 0)
+                op_u = sub_up.operator("dumb_ir.queue_action", text="", icon="TRIA_UP")
+                op_u.action = "MOVE_UP"
+                op_u.job_id = qid
+                sub_dn = r.row(align=True)
+                sub_dn.enabled = (qi < len(queued_specs) - 1)
+                op_d = sub_dn.operator("dumb_ir.queue_action", text="", icon="TRIA_DOWN")
+                op_d.action = "MOVE_DOWN"
+                op_d.job_id = qid
+                op_x = r.operator("dumb_ir.queue_action", text="", icon="X")
+                op_x.action = "CANCEL"
+                op_x.job_id = qid
+
     class DUMB_IR_OT_fit_view(bpy.types.Operator):
         bl_idname = "dumb_ir.fit_view"
         bl_label = "Fit Canvas to View"
@@ -5849,6 +6950,8 @@ if bpy is not None:
         def draw(self, context):
             layout = self.layout
             layout.operator("dumb_ir.add_image_layer", text="Add Image Layer...", icon="ADD")
+            layout.operator("dumb_ir.layer_action", text="New Sketch Layer", icon="GREASEPENCIL").action = "ADD_PAINT"
+            layout.operator("dumb_ir.layer_action", text="New Solid Fill Layer", icon="COLOR").action = "ADD_SOLID"
             layout.operator("dumb_ir.layer_action", text="Duplicate Layer", icon="DUPLICATE").action = "DUP"
             layout.operator("dumb_ir.layer_action", text="Delete Layer", icon="REMOVE").action = "DEL"
             layout.separator()
@@ -5878,6 +6981,8 @@ if bpy is not None:
             layout = self.layout
             layout.operator("dumb_ir.fit_view", text="Fit View (F)", icon="ZOOM_ALL")
             layout.operator("dumb_ir.toggle_before_after", text="Before / After (\\)", icon="IMAGE_ALPHA")
+            layout.operator("dumb_ir.toggle_overlays", text="Show Overlays (O)", icon="OVERLAY", depress=STATE.show_overlays)
+            layout.operator("dumb_ir.toggle_masks", text="Show Masks (Shift+M)", icon="MOD_MASK", depress=STATE.show_masks)
 
     # -----------------------------------------------------------------------
     # Tree, Handlers, Keymaps & Registration
@@ -5900,9 +7005,12 @@ if bpy is not None:
         DUMB_IR_OT_wheel,
         DUMB_IR_OT_click,
         DUMB_IR_OT_key,
+        DUMB_IR_OT_brush_radial,
         DUMB_IR_OT_set_tool,
         DUMB_IR_OT_fit_view,
         DUMB_IR_OT_toggle_before_after,
+        DUMB_IR_OT_toggle_overlays,
+        DUMB_IR_OT_toggle_masks,
         DUMB_IR_OT_layer_action,
         DUMB_IR_OT_mask_action,
         DUMB_IR_OT_job_action,
@@ -5923,6 +7031,8 @@ if bpy is not None:
         DUMB_IR_PT_layers,
         DUMB_IR_PT_transform,
         DUMB_IR_PT_mask,
+        DUMB_IR_OT_pick_swatch,
+        DUMB_IR_PT_paint,
         DUMB_IR_PT_comfy,
         DUMB_IR_PT_refine_settings,
         DUMB_IR_OT_comfy_refresh_stats,
@@ -5933,6 +7043,8 @@ if bpy is not None:
         DUMB_IR_OT_comfy_download_models,
         DUMB_IR_OT_comfy_install_nodes,
         DUMB_IR_PT_comfy_server,
+        DUMB_IR_OT_queue_action,
+        DUMB_IR_PT_comfy_queue,
         DUMB_IR_MT_menu_image,
         DUMB_IR_MT_menu_layer,
         DUMB_IR_MT_menu_refine,
@@ -5941,6 +7053,8 @@ if bpy is not None:
 
     @persistent
     def _on_load_pre(_dummy):
+        global _SUBMIT_PREFS_LOADED
+        _SUBMIT_PREFS_LOADED = False
         STATE.reset_empty()
         _cleanup_all_temp_images()
 
@@ -5977,13 +7091,20 @@ if bpy is not None:
         _add("dumb_ir.key", "V", "PRESS", head=True, action="TOOL_SELECT")
         _add("dumb_ir.key", "B", "PRESS", head=True, action="TOOL_REFINE_BOX")
         _add("dumb_ir.key", "G", "PRESS", head=True, action="TOOL_TRANSFORM")
+        _add("dumb_ir.key", "P", "PRESS", head=True, action="TOOL_PAINT")
         _add("dumb_ir.key", "M", "PRESS", head=True, action="TOOL_MASK_PAINT")
+        _add("dumb_ir.key", "Z", "PRESS", ctrl=True, head=True, action="PAINT_UNDO")
+        _add("dumb_ir.key", "Z", "PRESS", ctrl=True, shift=True, head=True, action="PAINT_REDO")
         _add("dumb_ir.key", "X", "PRESS", head=True, action="FLIP_BRUSH")
         _add("dumb_ir.key", "LEFT_BRACKET", "PRESS", head=True, action="BRACKET_LEFT")
         _add("dumb_ir.key", "RIGHT_BRACKET", "PRESS", head=True, action="BRACKET_RIGHT")
-        _add("dumb_ir.key", "F", "PRESS", head=True, action="FIT")
+        _add("dumb_ir.brush_radial", "F", "PRESS", head=True, mode="RADIUS")
+        _add("dumb_ir.brush_radial", "F", "PRESS", shift=True, head=True, mode="STRENGTH")
+        _add("dumb_ir.brush_radial", "F", "PRESS", ctrl=True, head=True, mode="HARDNESS")
         _add("dumb_ir.key", "HOME", "PRESS", head=True, action="FIT")
         _add("dumb_ir.key", "BACK_SLASH", "PRESS", head=True, action="BEFORE_AFTER")
+        _add("dumb_ir.key", "O", "PRESS", head=True, action="TOGGLE_OVERLAYS")
+        _add("dumb_ir.key", "M", "PRESS", shift=True, head=True, action="TOGGLE_MASKS")
         _add("dumb_ir.key", "ESC", "PRESS", head=True, action="CLEAR_BOX")
         _add("dumb_ir.key", "T", "PRESS", head=True, action="NOOP")
 
@@ -6050,17 +7171,24 @@ if bpy is not None:
         global _DRAW_HANDLE, _AUTO_CHECK_RUNNING, _DIRECT_WORKER_RUNNING
         _AUTO_CHECK_RUNNING = False
         _DIRECT_WORKER_RUNNING = False
-        global _DOWNLOAD_WORKER_RUNNING
+        global _DOWNLOAD_WORKER_RUNNING, _WET_SIM_RUNNING
         _DOWNLOAD_WORKER_RUNNING = False
+        _WET_SIM_RUNNING = False
         STATE.tex_cache.clear()
         STATE.mask_arrays.clear()
         STATE.mask_textures.clear()
+        STATE.mask_overlay_textures.clear()
+        STATE.paint_arrays.clear()
+        STATE.paint_textures.clear()
+        STATE.wet_canvases.clear()
+        STATE.paint_undo.clear()
+        STATE.paint_redo.clear()
         _cleanup_all_temp_images()
 
         _ACTIVATED_UI_AREAS.clear()
         dumb_ui.unregister_hide_regions(TREE_ID)
 
-        for t_fn in (_auto_check_tick, _direct_worker_tick, _download_worker_tick):
+        for t_fn in (_auto_check_tick, _direct_worker_tick, _download_worker_tick, _wet_sim_tick):
             try:
                 if bpy.app.timers.is_registered(t_fn):
                     bpy.app.timers.unregister(t_fn)

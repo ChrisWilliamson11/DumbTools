@@ -74,6 +74,7 @@ if _LIB_DIR not in sys.path:
 
 import dumb_ui  # noqa: E402
 import dumb_paint  # noqa: E402
+import dumb_paint_gpu  # noqa: E402
 
 TREE_ID = "DUMB_ImageRefinerTree"
 TEMP_IMG_PREFIX = ".__ir_"
@@ -1391,13 +1392,15 @@ if bpy is not None:
             self.paint_grain = 0.65
             self.paint_smoothing = 0.35
             self.paper_type = "COLD_PRESS"
+            self.use_gpu_paint = True
             self.radial_brush = None
             self.mask_arrays = {}    # layer_id -> 2D float32 numpy array (H, W)
             self.mask_textures = {}  # layer_id -> GPUTexture
             self.mask_overlay_textures = {}  # layer_id -> GPUTexture (rubylith)
-            self.paint_arrays = {}   # layer_id -> (H, W, 4) float32 numpy array
-            self.paint_textures = {} # layer_id -> GPUTexture
+            self.paint_arrays = {}   # layer_id -> dumb_paint.SparseTileBuffer
+            self.paint_textures = {} # layer_id -> dict[(tx, ty), (GPUTexture, x0, y0, x1, y1)]
             self.wet_canvases = {}   # layer_id -> dumb_paint.WetCanvas
+            self.wet_gpu_canvases = {}  # layer_id -> dumb_paint_gpu.WetCanvasGPU
             self.paint_undo = []
             self.paint_redo = []
             self.pan_x = 0.0
@@ -1438,6 +1441,12 @@ if bpy is not None:
             self.paint_arrays.clear()
             self.paint_textures.clear()
             self.wet_canvases.clear()
+            for wc_gpu in self.wet_gpu_canvases.values():
+                try:
+                    wc_gpu.free()
+                except Exception:
+                    pass
+            self.wet_gpu_canvases.clear()
             self.paint_undo.clear()
             self.paint_redo.clear()
             self.need_fit = True
@@ -1468,10 +1477,16 @@ if bpy is not None:
         def get_layer_texture(self, lyr, scene=None, force_reload=False):
             if lyr.get("kind") == "PAINT":
                 lid = lyr.get("id", "")
+                if self.use_gpu_paint and dumb_paint_gpu.is_gpu_available():
+                    wc_gpu = self.wet_gpu_canvases.get(lid)
+                    if wc_gpu is not None and not force_reload:
+                        tex = wc_gpu.get_preview_texture()
+                        if tex is not None:
+                            return tex, wc_gpu.w, wc_gpu.h
                 if lid in self.paint_textures and not force_reload:
-                    arr = self.paint_arrays.get(lid)
-                    if arr is not None:
-                        return self.paint_textures[lid], int(arr.shape[1]), int(arr.shape[0])
+                    sbuf = self.paint_arrays.get(lid)
+                    if sbuf is not None:
+                        return self.paint_textures[lid], int(sbuf.w), int(sbuf.h)
             mode, fpath, bname = self.get_layer_source(lyr)
             if mode == "FILE":
                 return self.tex_cache.get_file_texture(fpath)
@@ -1698,7 +1713,7 @@ if bpy is not None:
             pass
 
     def _ensure_layer_paint_array(lyr):
-        """Return (H, W, 4) float32 paint array for a PAINT layer, loading or allocating if needed."""
+        """Return SparseTileBuffer for a PAINT layer, loading or allocating if needed."""
         lid = lyr.get("id", "")
         if lid in STATE.paint_arrays:
             return STATE.paint_arrays[lid]
@@ -1706,45 +1721,104 @@ if bpy is not None:
         if bname and bname in bpy.data.images:
             try:
                 arr = _load_blender_image_rgba_numpy(bname)
-                STATE.paint_arrays[lid] = arr.astype(np.float32, copy=False)
-                return STATE.paint_arrays[lid]
+                sbuf = dumb_paint.SparseTileBuffer.from_full_rgba(arr.astype(np.float32, copy=False))
+                STATE.paint_arrays[lid] = sbuf
+                return sbuf
             except Exception:
                 pass
         u0, v0, u1, v1 = lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
         pw = max(64, int(round(abs(u1 - u0) * max(1, STATE.canvas_w))))
         ph = max(64, int(round(abs(v1 - v0) * max(1, STATE.canvas_h))))
-        arr = np.zeros((ph, pw, 4), dtype=np.float32)
-        STATE.paint_arrays[lid] = arr
-        return arr
+        sbuf = dumb_paint.SparseTileBuffer(pw, ph)
+        STATE.paint_arrays[lid] = sbuf
+        return sbuf
 
     def _ensure_wet_canvas(lyr):
         lid = lyr.get("id", "")
-        arr = _ensure_layer_paint_array(lyr)
+        sbuf = _ensure_layer_paint_array(lyr)
         wc = STATE.wet_canvases.get(lid)
-        if wc is None or wc.w != arr.shape[1] or wc.h != arr.shape[0]:
-            wc = dumb_paint.WetCanvas(arr.shape[1], arr.shape[0])
+        if wc is None or wc.w != sbuf.w or wc.h != sbuf.h:
+            wc = dumb_paint.WetCanvas(sbuf.w, sbuf.h)
             STATE.wet_canvases[lid] = wc
         return wc
 
-    def _refresh_paint_texture(lyr):
-        """Upload paint buffer (with live wet preview if active) to GPU texture."""
+    def _ensure_wet_gpu_canvas(lyr):
+        if not (STATE.use_gpu_paint and dumb_paint_gpu.is_gpu_available()):
+            return None
         lid = lyr.get("id", "")
-        arr = STATE.paint_arrays.get(lid)
-        if arr is None:
+        sbuf = _ensure_layer_paint_array(lyr)
+        wc_gpu = STATE.wet_gpu_canvases.get(lid)
+        if wc_gpu is None or wc_gpu.w != sbuf.w or wc_gpu.h != sbuf.h:
+            if wc_gpu is not None:
+                try:
+                    wc_gpu.free()
+                except Exception:
+                    pass
+            wc_gpu = dumb_paint_gpu.WetCanvasGPU(sbuf.w, sbuf.h)
+            if not dumb_paint_gpu.is_gpu_available():
+                return None
+            if sbuf.tiles:
+                wc_gpu.upload_rgba(sbuf.to_full_rgba())
+            STATE.wet_gpu_canvases[lid] = wc_gpu
+        return wc_gpu
+
+    def _refresh_paint_texture(lyr, dirty_tiles=None):
+        """Upload only touched 128x128 sparse tiles (no-op when GPU offscreen is active)."""
+        lid = lyr.get("id", "")
+        if STATE.use_gpu_paint and dumb_paint_gpu.is_gpu_available() and lid in STATE.wet_gpu_canvases:
+            return STATE.wet_gpu_canvases[lid].get_preview_texture()
+        sbuf = STATE.paint_arrays.get(lid)
+        if sbuf is None:
             return None
         wc = STATE.wet_canvases.get(lid)
-        disp = wc.composite_preview(arr) if (wc is not None and wc.is_wet()) else arr
-        tex = dumb_ui.create_rgba8_texture(disp)
-        STATE.paint_textures[lid] = tex
-        return tex
+        tex_map = STATE.paint_textures.get(lid)
+        if not isinstance(tex_map, dict):
+            tex_map = {}
+            STATE.paint_textures[lid] = tex_map
+
+        if dirty_tiles is None:
+            tiles_to_up = set(sbuf.tiles.keys())
+            if wc is not None and wc.is_wet():
+                tiles_to_up |= set(wc.water_tiles.keys()) | set(wc.pigment_tiles.keys())
+        else:
+            tiles_to_up = set(dirty_tiles)
+
+        ts = dumb_paint.TILE_SIZE
+        for tx, ty in tiles_to_up:
+            x0 = tx * ts
+            y0 = ty * ts
+            x1 = min(sbuf.w, x0 + ts)
+            y1 = min(sbuf.h, y0 + ts)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            dry_tile = sbuf.get_tile(tx, ty, create=False)
+            if wc is not None and wc.is_wet():
+                tile_arr = wc.composite_tile(tx, ty, dry_tile)
+            elif dry_tile is not None:
+                tile_arr = dry_tile[:y1 - y0, :x1 - x0]
+            else:
+                tex_map.pop((tx, ty), None)
+                continue
+            if tile_arr is None or float(np.max(tile_arr[..., 3])) <= 1e-4:
+                tex_map.pop((tx, ty), None)
+                continue
+            tex = dumb_ui.create_rgba8_texture(tile_arr[:y1 - y0, :x1 - x0])
+            tex_map[(tx, ty)] = (tex, x0, y0, x1, y1)
+        return tex_map
 
     def _sync_paint_to_bpy_image(lyr):
-        """Persist STATE.paint_arrays[lid] to a packed bpy.data.images datablock."""
+        """Persist paint layer (from GPU offscreen or SparseTileBuffer) to a packed bpy.data.images datablock."""
         lid = lyr.get("id", "")
-        arr = STATE.paint_arrays.get(lid)
-        if arr is None:
+        wc_gpu = STATE.wet_gpu_canvases.get(lid)
+        if STATE.use_gpu_paint and dumb_paint_gpu.is_gpu_available() and wc_gpu is not None:
+            full_arr = wc_gpu.readback_rgba()
+            if full_arr is not None:
+                STATE.paint_arrays[lid] = dumb_paint.SparseTileBuffer.from_full_rgba(full_arr)
+        sbuf = STATE.paint_arrays.get(lid)
+        if sbuf is None:
             return
-        ph, pw = arr.shape[:2]
+        pw, ph = int(sbuf.w), int(sbuf.h)
+        full_arr = sbuf.to_full_rgba()
         bname = lyr.get("blender_image_name") or f"IR_Paint_{lid}"
         lyr["source_mode"] = "BLENDER_IMAGE"
         lyr["blender_image_name"] = bname
@@ -1756,7 +1830,7 @@ if bpy is not None:
                 except Exception:
                     pass
             bimg = bpy.data.images.new(bname, width=pw, height=ph, alpha=True)
-        bimg.pixels.foreach_set(np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False).ravel())
+        bimg.pixels.foreach_set(np.clip(full_arr, 0.0, 1.0).astype(np.float32, copy=False).ravel())
         try:
             bimg.pack()
         except Exception:
@@ -1825,19 +1899,40 @@ if bpy is not None:
             if lyr.get("kind") != "PAINT":
                 continue
             lid = lyr.get("id", "")
+            wc_gpu = STATE.wet_gpu_canvases.get(lid)
+            if STATE.use_gpu_paint and dumb_paint_gpu.is_gpu_available() and wc_gpu is not None and wc_gpu.is_wet():
+                changed, still_wet, _dirty = wc_gpu.step(
+                    STATE.paper_type, grain_strength=STATE.paint_grain, dt=1.0
+                )
+                if changed:
+                    any_changed = True
+                if still_wet:
+                    any_wet = True
+                else:
+                    finished_layers.append(lyr)
+                continue
+
             wc = STATE.wet_canvases.get(lid)
             if wc is None or not wc.is_wet():
                 continue
-            arr = STATE.paint_arrays.get(lid)
-            if arr is None:
+            sbuf = STATE.paint_arrays.get(lid)
+            if sbuf is None:
                 wc.clear()
                 continue
-            changed, still_wet, _dirty = wc.step(
-                arr, paper_h, paper_gx, paper_gy, grain_strength=STATE.paint_grain, dt=1.0
+            changed, still_wet, dirty = wc.step(
+                sbuf, paper_h, paper_gx, paper_gy, grain_strength=STATE.paint_grain, dt=1.0
             )
             if changed:
                 any_changed = True
-                _refresh_paint_texture(lyr)
+                dtiles = None
+                if dirty is not None:
+                    ts = dumb_paint.TILE_SIZE
+                    dtiles = {
+                        (tx, ty)
+                        for ty in range(dirty[1] // ts, (dirty[3] - 1) // ts + 1)
+                        for tx in range(dirty[0] // ts, (dirty[2] - 1) // ts + 1)
+                    }
+                _refresh_paint_texture(lyr, dirty_tiles=dtiles)
             if still_wet:
                 any_wet = True
             else:
@@ -1862,7 +1957,9 @@ if bpy is not None:
 
     def _ensure_wet_sim_timer():
         global _WET_SIM_RUNNING
-        if not _WET_SIM_RUNNING and any(wc.is_wet() for wc in STATE.wet_canvases.values()):
+        has_cpu_wet = any(wc.is_wet() for wc in STATE.wet_canvases.values())
+        has_gpu_wet = any(wc.is_wet() for wc in STATE.wet_gpu_canvases.values())
+        if not _WET_SIM_RUNNING and (has_cpu_wet or has_gpu_wet):
             _WET_SIM_RUNNING = True
             bpy.app.timers.register(_wet_sim_tick, first_interval=0.06)
 
@@ -1893,10 +1990,15 @@ if bpy is not None:
                 continue
             try:
                 lid = lyr.get("id", "")
-                if lyr.get("kind") == "PAINT" and lid in state.paint_arrays:
-                    wc = state.wet_canvases.get(lid)
-                    base_arr = state.paint_arrays[lid]
-                    patch = wc.composite_preview(base_arr) if (wc is not None and wc.is_wet()) else base_arr
+                if lyr.get("kind") == "PAINT" and (lid in state.paint_arrays or lid in state.wet_gpu_canvases):
+                    wc_gpu = state.wet_gpu_canvases.get(lid)
+                    if state.use_gpu_paint and dumb_paint_gpu.is_gpu_available() and wc_gpu is not None:
+                        patch = wc_gpu.readback_rgba()
+                    else:
+                        wc = state.wet_canvases.get(lid)
+                        sbuf = state.paint_arrays[lid]
+                        full_arr = sbuf.to_full_rgba()
+                        patch = wc.composite_preview(full_arr) if (wc is not None and wc.is_wet()) else full_arr
                 elif mode == "FILE":
                     patch = _load_file_rgba_numpy(fpath)
                 elif mode in ("BLENDER_IMAGE", "RENDER_RESULT"):
@@ -3389,13 +3491,29 @@ if bpy is not None:
                 feather_px = float(lyr.get("feather", 0.0))
                 f_uv_x = feather_px / max(1.0, abs(u1 - u0) * STATE.canvas_w)
                 f_uv_y = feather_px / max(1.0, abs(v1 - v0) * STATE.canvas_h)
-                ui.image(
-                    tex, lx0, ly0, lx1, ly1,
-                    alpha=lyr.get("opacity", 1.0),
-                    blend=lyr.get("blend_mode", "NORMAL"),
-                    feather_uv=(f_uv_x, f_uv_y),
-                    mask_tex=_get_layer_mask_texture(lyr),
-                )
+                if isinstance(tex, dict):
+                    sw = max(1.0, float(lw))
+                    sh = max(1.0, float(lh))
+                    for (_tx, _ty), (t_tex, x0, y0, x1, y1) in tex.items():
+                        sx0 = lx0 + (x0 / sw) * (lx1 - lx0)
+                        sy0 = ly0 + (y0 / sh) * (ly1 - ly0)
+                        sx1 = lx0 + (x1 / sw) * (lx1 - lx0)
+                        sy1 = ly0 + (y1 / sh) * (ly1 - ly0)
+                        ui.image(
+                            t_tex, sx0, sy0, sx1, sy1,
+                            alpha=lyr.get("opacity", 1.0),
+                            blend=lyr.get("blend_mode", "NORMAL"),
+                            feather_uv=(0.0, 0.0),
+                            mask_tex=None,
+                        )
+                else:
+                    ui.image(
+                        tex, lx0, ly0, lx1, ly1,
+                        alpha=lyr.get("opacity", 1.0),
+                        blend=lyr.get("blend_mode", "NORMAL"),
+                        feather_uv=(f_uv_x, f_uv_y),
+                        mask_tex=_get_layer_mask_texture(lyr),
+                    )
 
             if STATE.show_masks and not STATE.before_after:
                 for idx in range(1, len(STATE.layers)):
@@ -3913,6 +4031,12 @@ if bpy is not None:
                     STATE.paint_arrays.pop(lid, None)
                     STATE.paint_textures.pop(lid, None)
                     STATE.wet_canvases.pop(lid, None)
+                    wc_gpu = STATE.wet_gpu_canvases.pop(lid, None)
+                    if wc_gpu is not None:
+                        try:
+                            wc_gpu.free()
+                        except Exception:
+                            pass
                     _cancel_jobs_for_layer(lid, scene=context.scene, final_status="Discarded")
                     for job in STATE.pending_jobs:
                         if job.get("layer_id") == lid:
@@ -3955,6 +4079,12 @@ if bpy is not None:
                     STATE.paint_arrays.pop(lid, None)
                     STATE.paint_textures.pop(lid, None)
                     STATE.wet_canvases.pop(lid, None)
+                    wc_gpu = STATE.wet_gpu_canvases.pop(lid, None)
+                    if wc_gpu is not None:
+                        try:
+                            wc_gpu.free()
+                        except Exception:
+                            pass
                     mname = act.get("mask_image_name", "")
                     if mname and mname in bpy.data.images:
                         try:
@@ -4049,14 +4179,16 @@ if bpy is not None:
                         _save_state_to_scene(context.scene)
                         _sync_state_to_ui_props(context.scene)
                     if act is not None:
-                        arr = _ensure_layer_paint_array(act)
-                        wc = _ensure_wet_canvas(act) if STATE.paint_brush in ("WATERCOLOR", "ERASER") else None
-                        px, py = self._screen_to_layer_px(mx, my, act, arr.shape[1], arr.shape[0])
+                        sbuf = _ensure_layer_paint_array(act)
+                        wc_gpu = _ensure_wet_gpu_canvas(act)
+                        wc = None if wc_gpu is not None else (_ensure_wet_canvas(act) if STATE.paint_brush in ("WATERCOLOR", "ERASER") else None)
+                        px, py = self._screen_to_layer_px(mx, my, act, sbuf.w, sbuf.h)
                         self._paint_layer_id = act["id"]
-                        self._paint_before = arr.copy()
+                        self._paint_gpu = wc_gpu
+                        self._paint_before_tiles = {k: v.copy() for k, v in sbuf.tiles.items()}
                         u0, v0, u1, v1 = act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0])
                         lw_px = max(1.0, abs(u1 - u0) * STATE.canvas_w)
-                        rad_buf = max(1.2, STATE.paint_radius * (arr.shape[1] / lw_px))
+                        rad_buf = max(1.2, STATE.paint_radius * (sbuf.w / lw_px))
                         self._paint_stroke = dumb_paint.PaintStroke()
                         pres = getattr(event, "pressure", 1.0)
                         if pres <= 0.0:
@@ -4073,8 +4205,14 @@ if bpy is not None:
                             "smoothing": STATE.paint_smoothing,
                             "paper_type": STATE.paper_type,
                         }
-                        self._paint_stroke.begin(arr, px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]), cfg=cfg, wet_canvas=wc)
-                        _refresh_paint_texture(act)
+                        if wc_gpu is not None:
+                            self._gpu_last = (px, py)
+                            self._gpu_cfg = cfg
+                            self._gpu_stamp_or_deposit(wc_gpu, px, py, pres, (tilt[0], tilt[1]), (1.0, 0.0), cfg)
+                        else:
+                            self._paint_stroke.begin(sbuf, px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]), cfg=cfg, wet_canvas=wc)
+                            _refresh_paint_texture(act, dirty_tiles=self._paint_stroke.get_dirty_tiles())
+                            self._paint_stroke.clear_dirty_tiles()
                         self._drag_mode = "PAINT_STROKE"
                         context.window_manager.modal_handler_add(self)
                         region.tag_redraw()
@@ -4117,6 +4255,42 @@ if bpy is not None:
                 return {"RUNNING_MODAL"}
 
             return {"FINISHED"}
+
+        def _gpu_stamp_or_deposit(self, wc_gpu, px, py, pres, tilt_xy, tang_xy, cfg):
+            btype = cfg["brush"]
+            rad = cfg["radius"]
+            if btype == "WATERCOLOR" and cfg["wetness"] > 0.08:
+                pad = int(math.ceil(rad)) + 2
+                x0 = max(0, int(math.floor(px - pad)))
+                x1 = min(wc_gpu.w, int(math.ceil(px + pad)) + 1)
+                y0 = max(0, int(math.floor(py - pad)))
+                y1 = min(wc_gpu.h, int(math.ceil(py + pad)) + 1)
+                if x1 > x0 and y1 > y0:
+                    yy, xx = np.mgrid[y0:y1, x0:x1]
+                    dist = np.sqrt((xx - px) ** 2 + (yy - py) ** 2) / max(1.0, rad)
+                    soft = np.clip(1.0 - dist, 0.0, 1.0).astype(np.float32)
+                    pig_a = soft * cfg["strength"] * (0.28 + 0.55 * pres) * 0.72
+                    wat_a = soft * cfg["wetness"] * (0.45 + 0.55 * pres)
+                    wc_gpu.deposit(x0, y0, x1, y1, cfg["color"], pig_a, wat_a)
+            else:
+                wc_gpu.stamp_dab(
+                    btype, px, py, rad,
+                    pressure=pres, tilt_xy=tilt_xy, tx=tang_xy[0], ty=tang_xy[1],
+                    hardness=cfg["hardness"], strength=cfg["strength"],
+                    wetness=cfg["wetness"], grain=cfg["grain"],
+                    color=cfg["color"], paper_type=cfg["paper_type"],
+                )
+                if btype == "ERASER" and wc_gpu.is_wet():
+                    pad = int(math.ceil(rad)) + 2
+                    x0 = max(0, int(math.floor(px - pad)))
+                    x1 = min(wc_gpu.w, int(math.ceil(px + pad)) + 1)
+                    y0 = max(0, int(math.floor(py - pad)))
+                    y1 = min(wc_gpu.h, int(math.ceil(py + pad)) + 1)
+                    if x1 > x0 and y1 > y0:
+                        yy, xx = np.mgrid[y0:y1, x0:x1]
+                        dist = np.sqrt((xx - px) ** 2 + (yy - py) ** 2) / max(1.0, rad)
+                        er = np.clip(1.0 - dist, 0.0, 1.0).astype(np.float32) * cfg["strength"]
+                        wc_gpu.lift(x0, y0, x1, y1, er)
 
         def _screen_to_layer_px(self, mx, my, lyr, buf_w, buf_h):
             crect = _canvas_screen_rect()
@@ -4275,24 +4449,36 @@ if bpy is not None:
                     self._paint_stroke = None
                     lid = getattr(self, "_paint_layer_id", "")
                     _idx, act = STATE.get_layer_by_id(lid) if lid else (-1, None)
-                    before = getattr(self, "_paint_before", None)
-                    self._paint_before = None
-                    if act is not None and dirty is not None and before is not None:
-                        arr = _ensure_layer_paint_array(act)
-                        dx0, dy0, dx1, dy1 = dirty
-                        dx0 = max(0, dx0); dy0 = max(0, dy0)
-                        dx1 = min(arr.shape[1], dx1); dy1 = min(arr.shape[0], dy1)
-                        if dx1 > dx0 and dy1 > dy0:
-                            STATE.paint_undo.append({
-                                "layer_id": lid,
-                                "bbox": (dx0, dy0, dx1, dy1),
-                                "before": before[dy0:dy1, dx0:dx1].copy(),
-                                "after": arr[dy0:dy1, dx0:dx1].copy(),
-                            })
-                            if len(STATE.paint_undo) > 25:
-                                STATE.paint_undo.pop(0)
-                            STATE.paint_redo.clear()
-                    if act is not None:
+                    before_tiles = getattr(self, "_paint_before_tiles", None)
+                    self._paint_before_tiles = None
+                    wc_gpu = getattr(self, "_paint_gpu", None)
+                    self._paint_gpu = None
+                    if act is not None and wc_gpu is not None:
+                        if wc_gpu.is_wet():
+                            _ensure_wet_sim_timer()
+                        else:
+                            _sync_paint_to_bpy_image(act)
+                            _save_state_to_scene(context.scene)
+                            if STATE.auto_sync_comp:
+                                sync_compositor_graph(context.scene, STATE)
+                    elif act is not None:
+                        sbuf = _ensure_layer_paint_array(act)
+                        if dirty is not None and before_tiles is not None:
+                            dx0, dy0, dx1, dy1 = dirty
+                            dx0 = max(0, dx0); dy0 = max(0, dy0)
+                            dx1 = min(sbuf.w, dx1); dy1 = min(sbuf.h, dy1)
+                            if dx1 > dx0 and dy1 > dy0:
+                                tmp_before = dumb_paint.SparseTileBuffer(sbuf.w, sbuf.h)
+                                tmp_before.tiles = before_tiles
+                                STATE.paint_undo.append({
+                                    "layer_id": lid,
+                                    "bbox": (dx0, dy0, dx1, dy1),
+                                    "before": tmp_before.get_region(dx0, dy0, dx1, dy1),
+                                    "after": sbuf.get_region(dx0, dy0, dx1, dy1),
+                                })
+                                if len(STATE.paint_undo) > 25:
+                                    STATE.paint_undo.pop(0)
+                                STATE.paint_redo.clear()
                         wc = STATE.wet_canvases.get(lid)
                         if wc is not None and wc.is_wet():
                             _ensure_wet_sim_timer()
@@ -4342,17 +4528,39 @@ if bpy is not None:
                 elif self._drag_mode == "PAINT_STROKE":
                     lid = getattr(self, "_paint_layer_id", "")
                     _idx, act = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                    wc_gpu = getattr(self, "_paint_gpu", None)
                     stroke = getattr(self, "_paint_stroke", None)
-                    if act is not None and stroke is not None:
-                        arr = _ensure_layer_paint_array(act)
-                        px, py = self._screen_to_layer_px(mx, my, act, arr.shape[1], arr.shape[0])
+                    if act is not None and wc_gpu is not None:
+                        px, py = self._screen_to_layer_px(mx, my, act, wc_gpu.w, wc_gpu.h)
+                        cfg = self._gpu_cfg
+                        lx, ly = self._gpu_last
+                        dx, dy = px - lx, py - ly
+                        dist = math.hypot(dx, dy)
+                        step = max(1.2, cfg["radius"] * 0.25)
+                        if dist >= step * 0.5:
+                            pres = getattr(event, "pressure", 1.0)
+                            if pres <= 0.0:
+                                pres = 1.0
+                            tilt = getattr(event, "tilt", (0.0, 0.0))
+                            tang = (dx / max(1e-5, dist), dy / max(1e-5, dist))
+                            n_steps = max(1, int(dist / step))
+                            for i in range(1, n_steps + 1):
+                                t = i / float(n_steps)
+                                self._gpu_stamp_or_deposit(
+                                    wc_gpu, lx + dx * t, ly + dy * t, pres, (tilt[0], tilt[1]), tang, cfg
+                                )
+                            self._gpu_last = (px, py)
+                    elif act is not None and stroke is not None:
+                        sbuf = _ensure_layer_paint_array(act)
+                        px, py = self._screen_to_layer_px(mx, my, act, sbuf.w, sbuf.h)
                         pres = getattr(event, "pressure", 1.0)
                         if pres <= 0.0:
                             pres = 1.0
                         tilt = getattr(event, "tilt", (0.0, 0.0))
                         dirty, _roi = stroke.move(px, py, pressure=pres, tilt_xy=(tilt[0], tilt[1]))
                         if dirty:
-                            _refresh_paint_texture(act)
+                            _refresh_paint_texture(act, dirty_tiles=stroke.get_dirty_tiles())
+                            stroke.clear_dirty_tiles()
                 elif self._drag_mode == "MASK_PAINT":
                     act = STATE.get_active_layer()
                     if act is not None and act.get("kind") != "BASE":
@@ -4452,11 +4660,15 @@ if bpy is not None:
                 rec = STATE.paint_undo.pop()
                 _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
                 if lyr is not None:
-                    arr = _ensure_layer_paint_array(lyr)
+                    sbuf = _ensure_layer_paint_array(lyr)
                     x0, y0, x1, y1 = rec["bbox"]
-                    arr[y0:y1, x0:x1] = rec["before"]
+                    sbuf.set_region(x0, y0, x1, y1, rec["before"])
                     STATE.paint_redo.append(rec)
-                    _refresh_paint_texture(lyr)
+                    wc_gpu = STATE.wet_gpu_canvases.get(lyr.get("id", ""))
+                    if wc_gpu is not None:
+                        wc_gpu.upload_rgba(sbuf.to_full_rgba())
+                    else:
+                        _refresh_paint_texture(lyr)
                     _sync_paint_to_bpy_image(lyr)
                     _save_state_to_scene(context.scene)
                     if STATE.auto_sync_comp:
@@ -4467,11 +4679,15 @@ if bpy is not None:
                 rec = STATE.paint_redo.pop()
                 _idx, lyr = STATE.get_layer_by_id(rec["layer_id"])
                 if lyr is not None:
-                    arr = _ensure_layer_paint_array(lyr)
+                    sbuf = _ensure_layer_paint_array(lyr)
                     x0, y0, x1, y1 = rec["bbox"]
-                    arr[y0:y1, x0:x1] = rec["after"]
+                    sbuf.set_region(x0, y0, x1, y1, rec["after"])
                     STATE.paint_undo.append(rec)
-                    _refresh_paint_texture(lyr)
+                    wc_gpu = STATE.wet_gpu_canvases.get(lyr.get("id", ""))
+                    if wc_gpu is not None:
+                        wc_gpu.upload_rgba(sbuf.to_full_rgba())
+                    else:
+                        _refresh_paint_texture(lyr)
                     _sync_paint_to_bpy_image(lyr)
                     _save_state_to_scene(context.scene)
                     if STATE.auto_sync_comp:
@@ -5323,6 +5539,7 @@ if bpy is not None:
             ir_p.paint_grain = float(STATE.paint_grain)
             ir_p.paint_smoothing = float(STATE.paint_smoothing)
             ir_p.paper_type = STATE.paper_type
+            ir_p.use_gpu_paint = bool(STATE.use_gpu_paint)
             ir_p.before_after = bool(STATE.before_after)
             ir_p.auto_check_outputs = bool(STATE.auto_check_outputs)
             ir_p.auto_sync_comp = bool(STATE.auto_sync_comp)
@@ -5418,6 +5635,7 @@ if bpy is not None:
         STATE.paint_grain = float(self.paint_grain)
         STATE.paint_smoothing = float(self.paint_smoothing)
         STATE.paper_type = str(self.paper_type)
+        STATE.use_gpu_paint = bool(self.use_gpu_paint)
         _tag_redraw_all()
 
     def _on_ui_option_changed(self, context):
@@ -5734,6 +5952,12 @@ if bpy is not None:
             default="COLD_PRESS",
             update=_on_ui_paint_changed,
         )
+        use_gpu_paint: BoolProperty(
+            name="GPU Paint Acceleration",
+            description="Use GPU ping-pong shaders for 60 FPS brush strokes & watercolor sim (disable if sharing local GPU with ComfyUI)",
+            default=True,
+            update=_on_ui_paint_changed,
+        )
         before_after: BoolProperty(name="Before / After", default=False, update=_on_ui_option_changed)
         auto_check_outputs: BoolProperty(name="Auto-Check Outputs", default=True, update=_on_ui_option_changed)
         auto_sync_comp: BoolProperty(name="Auto-Sync Compositor", default=True, update=_on_ui_option_changed)
@@ -5956,6 +6180,12 @@ if bpy is not None:
                 STATE.paint_arrays.pop(lid, None)
                 STATE.paint_textures.pop(lid, None)
                 STATE.wet_canvases.pop(lid, None)
+                wc_gpu = STATE.wet_gpu_canvases.pop(lid, None)
+                if wc_gpu is not None:
+                    try:
+                        wc_gpu.free()
+                    except Exception:
+                        pass
                 _cancel_jobs_for_layer(lid, scene=context.scene, final_status="Discarded")
                 for job in STATE.pending_jobs:
                     if job.get("layer_id") == lid:
@@ -5974,14 +6204,21 @@ if bpy is not None:
             elif act_name == "FILL_SOLID" and act is not None:
                 col = STATE.paint_color
                 if act.get("kind") == "PAINT":
-                    arr = _ensure_layer_paint_array(act)
-                    arr[..., 0] = col[0]
-                    arr[..., 1] = col[1]
-                    arr[..., 2] = col[2]
-                    arr[..., 3] = 1.0
-                    wc = STATE.wet_canvases.get(act.get("id", ""))
+                    sbuf = _ensure_layer_paint_array(act)
+                    fill_arr = np.empty((sbuf.h, sbuf.w, 4), dtype=np.float32)
+                    fill_arr[..., 0] = col[0]
+                    fill_arr[..., 1] = col[1]
+                    fill_arr[..., 2] = col[2]
+                    fill_arr[..., 3] = 1.0
+                    sbuf.from_full_rgba(fill_arr)
+                    lid = act.get("id", "")
+                    wc = STATE.wet_canvases.get(lid)
                     if wc is not None:
                         wc.clear()
+                    wc_gpu = STATE.wet_gpu_canvases.get(lid)
+                    if wc_gpu is not None:
+                        wc_gpu.clear_wet()
+                        wc_gpu.upload_rgba(fill_arr)
                     _refresh_paint_texture(act)
                     _sync_paint_to_bpy_image(act)
                 elif act.get("kind") == "SOLID":
@@ -6001,22 +6238,32 @@ if bpy is not None:
                             pass
                         STATE.tex_cache.invalidate_prefix(f"BIMG|{bname}")
             elif act_name == "CLEAR_PAINT" and act is not None and act.get("kind") == "PAINT":
-                arr = _ensure_layer_paint_array(act)
-                arr.fill(0.0)
-                wc = STATE.wet_canvases.get(act.get("id", ""))
+                sbuf = _ensure_layer_paint_array(act)
+                sbuf.tiles.clear()
+                lid = act.get("id", "")
+                wc = STATE.wet_canvases.get(lid)
                 if wc is not None:
                     wc.clear()
+                wc_gpu = STATE.wet_gpu_canvases.get(lid)
+                if wc_gpu is not None:
+                    wc_gpu.upload_rgba(np.zeros((wc_gpu.h, wc_gpu.w, 4), dtype=np.float32))
+                STATE.paint_textures.pop(lid, None)
                 _refresh_paint_texture(act)
                 _sync_paint_to_bpy_image(act)
             elif act_name == "DRY_PAINT" and act is not None and act.get("kind") == "PAINT":
                 lid = act.get("id", "")
-                wc = STATE.wet_canvases.get(lid)
-                if wc is not None and wc.is_wet():
-                    arr = _ensure_layer_paint_array(act)
-                    paper_h, _gx, _gy = dumb_paint.get_paper_grain(STATE.paper_type)
-                    wc.dry_all(arr, paper_h, STATE.paint_grain)
-                    _refresh_paint_texture(act)
+                wc_gpu = STATE.wet_gpu_canvases.get(lid)
+                if wc_gpu is not None and wc_gpu.is_wet():
+                    wc_gpu.dry_all(STATE.paper_type, STATE.paint_grain)
                     _sync_paint_to_bpy_image(act)
+                else:
+                    wc = STATE.wet_canvases.get(lid)
+                    if wc is not None and wc.is_wet():
+                        sbuf = _ensure_layer_paint_array(act)
+                        paper_h, _gx, _gy = dumb_paint.get_paper_grain(STATE.paper_type)
+                        wc.dry_all(sbuf, paper_h, STATE.paint_grain)
+                        _refresh_paint_texture(act)
+                        _sync_paint_to_bpy_image(act)
             elif act_name == "ADD_FRAME":
                 if not STATE.has_canvas():
                     return {"CANCELLED"}
@@ -6371,12 +6618,15 @@ if bpy is not None:
             if act is not None and act.get("kind") in ("PAINT", "SOLID"):
                 arow = layout.row(align=True)
                 if act.get("kind") == "PAINT":
-                    wc = STATE.wet_canvases.get(act.get("id", ""))
-                    if wc is not None and wc.is_wet():
+                    lid = act.get("id", "")
+                    wc = STATE.wet_canvases.get(lid)
+                    wc_gpu = STATE.wet_gpu_canvases.get(lid)
+                    if (wc is not None and wc.is_wet()) or (wc_gpu is not None and wc_gpu.is_wet()):
                         arow.operator("dumb_ir.layer_action", text="Dry Now", icon="MOD_FLUIDSIM").action = "DRY_PAINT"
                     arow.operator("dumb_ir.layer_action", text="Clear", icon="X").action = "CLEAR_PAINT"
                 arow.operator("dumb_ir.layer_action", text="Fill Color", icon="COLOR").action = "FILL_SOLID"
 
+            layout.prop(ir_p, "use_gpu_paint")
             layout.label(text="Alt+Click: Eyedropper | Ctrl+Z: Undo | F: Size", icon="INFO")
 
     class DUMB_IR_PT_comfy(bpy.types.Panel):
@@ -7181,6 +7431,12 @@ if bpy is not None:
         STATE.paint_arrays.clear()
         STATE.paint_textures.clear()
         STATE.wet_canvases.clear()
+        for wc_gpu in STATE.wet_gpu_canvases.values():
+            try:
+                wc_gpu.free()
+            except Exception:
+                pass
+        STATE.wet_gpu_canvases.clear()
         STATE.paint_undo.clear()
         STATE.paint_redo.clear()
         _cleanup_all_temp_images()

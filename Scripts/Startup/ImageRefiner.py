@@ -1050,27 +1050,6 @@ def comfy_check_workflow(server_url, wf_data, timeout=20, http_fn=None):
     }
 
 
-def comfy_download_model_file(url, dest_path, progress_cb=None, timeout=60):
-    """Stream-download a model file atomically via a .part temp file."""
-    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-    part_path = dest_path + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    downloaded = 0
-    with opener.open(req, timeout=timeout) as resp, open(part_path, "wb") as out:
-        total = int(resp.headers.get("Content-Length") or 0)
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if progress_cb is not None:
-                progress_cb(downloaded, total)
-    os.replace(part_path, dest_path)
-    return dest_path
-
-
 def comfy_install_nodes_via_manager(server_url, missing_node_types, timeout=30):
     """Attempt to install missing custom node packs via ComfyUI-Manager HTTP endpoints."""
     url = (server_url or "").strip().rstrip("/")
@@ -1491,8 +1470,6 @@ if bpy is not None:
             self.checked_preset_id = ""
             self.missing_nodes = []
             self.missing_models = []
-            self.download_active = False
-            self.download_status = ""
             self.cursor_canvas_px = None
             self.cursor_screen = None
             self.status_msg = ""
@@ -2501,7 +2478,6 @@ if bpy is not None:
         comfy_url=None,
         direct_outputs=None,
         match_crop_size=None,
-        comfy_models_dir=None,
         preset=None,
     ):
         try:
@@ -2517,8 +2493,6 @@ if bpy is not None:
                 existing["direct_outputs"] = int(direct_outputs)
             if match_crop_size is not None:
                 existing["match_crop_size"] = bool(match_crop_size)
-            if comfy_models_dir is not None:
-                existing["comfy_models_dir"] = comfy_models_dir
             if preset is not None:
                 existing["preset"] = str(preset)
             with open(_get_user_config_path(), "w", encoding="utf-8") as f:
@@ -3347,72 +3321,6 @@ if bpy is not None:
         if not _DIRECT_WORKER_RUNNING:
             _DIRECT_WORKER_RUNNING = True
             bpy.app.timers.register(_direct_worker_tick, first_interval=0.25)
-
-    _DOWNLOAD_EVENTS = queue.Queue()
-    _DOWNLOAD_WORKER_RUNNING = False
-
-    def _run_model_download_worker(models_list, models_dir):
-        total_models = len(models_list)
-        try:
-            for idx, m in enumerate(models_list, 1):
-                name = m["name"]
-                url = m.get("url", "")
-                subdir = m.get("directory", "")
-                if not url:
-                    _DOWNLOAD_EVENTS.put({"type": "status", "text": f"Skipped {name} (no URL)"})
-                    continue
-                dest_dir = os.path.join(models_dir, subdir) if subdir else models_dir
-                dest_path = os.path.join(dest_dir, os.path.basename(name))
-                if os.path.isfile(dest_path):
-                    _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] Already exists: {name}"})
-                    continue
-
-                def _prog(dl, tot):
-                    mb = dl / (1024.0 * 1024.0)
-                    if tot > 0:
-                        pct = int(round((dl / tot) * 100.0))
-                        t_mb = tot / (1024.0 * 1024.0)
-                        _DOWNLOAD_EVENTS.put({
-                            "type": "status",
-                            "text": f"[{idx}/{total_models}] {name}: {pct}% ({mb:.0f}/{t_mb:.0f} MB)",
-                        })
-                    else:
-                        _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] {name}: {mb:.0f} MB"})
-
-                _DOWNLOAD_EVENTS.put({"type": "status", "text": f"[{idx}/{total_models}] Starting {name}..."})
-                comfy_download_model_file(url, dest_path, progress_cb=_prog, timeout=120)
-
-            _DOWNLOAD_EVENTS.put({"type": "done", "text": f"Downloaded {total_models} model(s)."})
-        except Exception as exc:
-            _DOWNLOAD_EVENTS.put({"type": "error", "text": f"Download error: {str(exc)[:80]}"})
-
-    def _download_worker_tick():
-        global _DOWNLOAD_WORKER_RUNNING
-        changed = False
-        while True:
-            try:
-                ev = _DOWNLOAD_EVENTS.get_nowait()
-            except queue.Empty:
-                break
-            etype = ev.get("type")
-            STATE.download_status = ev.get("text", "")
-            changed = True
-            if etype in ("done", "error"):
-                STATE.download_active = False
-                if etype == "done":
-                    STATE.missing_models = []
-        if changed:
-            _tag_redraw_all()
-        if not STATE.download_active and _DOWNLOAD_EVENTS.empty():
-            _DOWNLOAD_WORKER_RUNNING = False
-            return None
-        return 0.4
-
-    def _ensure_download_worker_timer():
-        global _DOWNLOAD_WORKER_RUNNING
-        if not _DOWNLOAD_WORKER_RUNNING:
-            _DOWNLOAD_WORKER_RUNNING = True
-            bpy.app.timers.register(_download_worker_tick, first_interval=0.25)
 
     def _has_polling_deadline_jobs():
         for j in STATE.pending_jobs:
@@ -5881,8 +5789,6 @@ if bpy is not None:
             if not _SUBMIT_PREFS_LOADED:
                 if prefs.get("comfy_url"):
                     ir_p.comfy_url = prefs["comfy_url"]
-                if prefs.get("comfy_models_dir"):
-                    ir_p.comfy_models_dir = prefs["comfy_models_dir"]
                 if prefs.get("backend") in ("COMFY_DIRECT", "DEADLINE"):
                     ir_p.submit_backend = prefs["backend"]
                 if prefs.get("direct_outputs"):
@@ -6082,7 +5988,6 @@ if bpy is not None:
             prefs.get("priority", 50),
             backend=self.submit_backend,
             comfy_url=self.comfy_url,
-            comfy_models_dir=self.comfy_models_dir,
             preset=self.submit_preset,
         )
 
@@ -6296,13 +6201,6 @@ if bpy is not None:
         auto_check_outputs: BoolProperty(name="Auto-Check Outputs", default=True, update=_on_ui_option_changed)
         auto_sync_comp: BoolProperty(name="Auto-Sync Compositor", default=True, update=_on_ui_option_changed)
         comfy_url: StringProperty(name="Server URL", default="http://127.0.0.1:8188", update=_on_ui_server_changed)
-        comfy_models_dir: StringProperty(
-            name="Models Folder",
-            description="Path to ComfyUI/models directory for one-click model downloads",
-            subtype="DIR_PATH",
-            default="",
-            update=_on_ui_server_changed,
-        )
         check_preset: EnumProperty(name="Workflow", items=_get_preset_items)
 
     class DUMB_IR_UL_layers(bpy.types.UIList):
@@ -7350,38 +7248,6 @@ if bpy is not None:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
 
-    class DUMB_IR_OT_comfy_download_models(bpy.types.Operator):
-        bl_idname = "dumb_ir.comfy_download_models"
-        bl_label = "Download Missing Models"
-        bl_description = "Download all missing models for this workflow into ComfyUI/models/"
-
-        def execute(self, context):
-            ir_p = context.scene.dumb_ir
-            raw_dir = (ir_p.comfy_models_dir or "").strip()
-            if not raw_dir:
-                self.report({"ERROR"}, "Please set a valid ComfyUI/models folder first.")
-                return {"CANCELLED"}
-            models_dir = os.path.normpath(bpy.path.abspath(raw_dir))
-            if not models_dir or not os.path.isdir(models_dir):
-                self.report({"ERROR"}, "Please set a valid ComfyUI/models folder first.")
-                return {"CANCELLED"}
-            if not STATE.missing_models:
-                self.report({"INFO"}, "No missing models to download.")
-                return {"FINISHED"}
-            if STATE.download_active:
-                self.report({"WARNING"}, "A model download is already in progress.")
-                return {"CANCELLED"}
-            STATE.download_active = True
-            STATE.download_status = f"Starting download of {len(STATE.missing_models)} model(s)..."
-            threading.Thread(
-                target=_run_model_download_worker,
-                args=(list(STATE.missing_models), models_dir),
-                daemon=True,
-            ).start()
-            _ensure_download_worker_timer()
-            _tag_redraw_all()
-            return {"FINISHED"}
-
     class DUMB_IR_OT_comfy_install_nodes(bpy.types.Operator):
         bl_idname = "dumb_ir.comfy_install_nodes"
         bl_label = "Install Missing Nodes"
@@ -7463,16 +7329,9 @@ if bpy is not None:
 
             if STATE.missing_models:
                 box = layout.box()
-                box.label(text=f"Missing Models ({len(STATE.missing_models)}):", icon="ERROR")
+                box.label(text=f"Missing Models on Server ({len(STATE.missing_models)}):", icon="ERROR")
                 for m in STATE.missing_models:
                     box.label(text=f"  • {m['directory']}/{m['name']}")
-                box.prop(ir_p, "comfy_models_dir", text="Models Dir")
-                col = box.column()
-                col.enabled = not STATE.download_active
-                col.operator("dumb_ir.comfy_download_models", text="Download All Missing Models", icon="IMPORT")
-
-            if STATE.download_status:
-                layout.label(text=STATE.download_status, icon="SORTTIME" if STATE.download_active else "CHECKMARK")
 
     class DUMB_IR_OT_queue_action(bpy.types.Operator):
         bl_idname = "dumb_ir.queue_action"
@@ -7809,7 +7668,6 @@ if bpy is not None:
         DUMB_IR_OT_comfy_free_vram,
         DUMB_IR_OT_comfy_open_in_browser,
         DUMB_IR_OT_comfy_check_workflow,
-        DUMB_IR_OT_comfy_download_models,
         DUMB_IR_OT_comfy_install_nodes,
         DUMB_IR_PT_comfy_server,
         DUMB_IR_OT_queue_action,
@@ -7940,8 +7798,7 @@ if bpy is not None:
         global _DRAW_HANDLE, _AUTO_CHECK_RUNNING, _DIRECT_WORKER_RUNNING
         _AUTO_CHECK_RUNNING = False
         _DIRECT_WORKER_RUNNING = False
-        global _DOWNLOAD_WORKER_RUNNING, _WET_SIM_RUNNING
-        _DOWNLOAD_WORKER_RUNNING = False
+        global _WET_SIM_RUNNING
         _WET_SIM_RUNNING = False
         STATE.tex_cache.clear()
         STATE.mask_arrays.clear()
@@ -7963,7 +7820,7 @@ if bpy is not None:
         _ACTIVATED_UI_AREAS.clear()
         dumb_ui.unregister_hide_regions(TREE_ID)
 
-        for t_fn in (_auto_check_tick, _direct_worker_tick, _download_worker_tick, _wet_sim_tick):
+        for t_fn in (_auto_check_tick, _direct_worker_tick, _wet_sim_tick):
             try:
                 if bpy.app.timers.is_registered(t_fn):
                     bpy.app.timers.unregister(t_fn)

@@ -238,18 +238,48 @@ def convert_ui_workflow_to_api(wf_data):
         if isinstance(link, (list, tuple)) and len(link) >= 5:
             link_map[link[0]] = [str(link[1]), int(link[2])]
 
+    node_by_id = {str(node.get("id")): node for node in nodes_list}
     skipped_ids = set()
+    bypassed_ids = set()
     for node in nodes_list:
         nid = str(node.get("id"))
         ntype = node.get("type", "")
         mode = node.get("mode", 0)
-        if ntype in NON_EXECUTABLE_NODE_TYPES or mode in (2, 4):
+        if ntype in NON_EXECUTABLE_NODE_TYPES or mode == 2:
             skipped_ids.add(nid)
+        elif mode == 4:
+            bypassed_ids.add(nid)
+
+    def _resolve_link(origin_id, origin_slot, depth=0):
+        if depth > 64 or origin_id in skipped_ids:
+            return None
+        if origin_id not in bypassed_ids:
+            return [origin_id, origin_slot]
+        bnode = node_by_id.get(origin_id)
+        if not bnode:
+            return None
+        outs = bnode.get("outputs") or []
+        out_type = outs[origin_slot].get("type") if 0 <= origin_slot < len(outs) else None
+        inps = bnode.get("inputs") or []
+        cand_link = None
+        for inp in inps:
+            lid = inp.get("link")
+            if lid is None or lid not in link_map:
+                continue
+            if cand_link is None:
+                cand_link = lid
+            if out_type is None or inp.get("type") in (out_type, "*"):
+                cand_link = lid
+                break
+        if cand_link is None:
+            return None
+        next_id, next_slot = link_map[cand_link]
+        return _resolve_link(next_id, next_slot, depth + 1)
 
     api_prompt = {}
     for node in nodes_list:
         nid = str(node.get("id"))
-        if nid in skipped_ids:
+        if nid in skipped_ids or nid in bypassed_ids:
             continue
         ntype = node.get("type")
         if not ntype:
@@ -279,8 +309,9 @@ def convert_ui_workflow_to_api(wf_data):
             link_id = inp.get("link")
             if inp_name and link_id is not None and link_id in link_map:
                 origin_id, origin_slot = link_map[link_id]
-                if origin_id not in skipped_ids:
-                    inputs[inp_name] = [origin_id, origin_slot]
+                resolved = _resolve_link(origin_id, origin_slot)
+                if resolved is not None:
+                    inputs[inp_name] = resolved
 
         entry = {"inputs": inputs, "class_type": ntype}
         title = node.get("title")

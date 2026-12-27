@@ -1,0 +1,21 @@
+{
+  "name": "Tatami Image to Material (PBR)",
+  "description": "Generate PBR material maps (BaseColor, Roughness, AO, Height, Normal) from an image or crop, and build a Blender PBR material.",
+  "workflow": "comfy-tatami-image-to-material.json",
+  "is_pbr_material": true,
+  "source_image": {
+    "node_id": "99",
+    "input_name": "image"
+  },
+  "output": {
+    "node_id": "69",
+    "input_name": "filename_prefix"
+  },
+  "outputs_map": {
+    "basecolor": { "node_id": "69", "input_name": "filename_prefix" },
+    "roughness": { "node_id": "66", "input_name": "filename_prefix" },
+    "ao":        { "node_id": "79", "input_name": "filename_prefix" },
+    "height":    { "node_id": "82", "input_name": "filename_prefix" },
+    "normal":    { "node_id": "91", "input_name": "filename_prefix" }
+  }
+}

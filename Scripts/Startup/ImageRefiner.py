@@ -501,13 +501,24 @@ def build_patched_api_workflow(
             if nid in api_prompt:
                 api_prompt[nid]["inputs"][inp] = extra_param_values[key]
 
-    out_spec = preset.get("output")
-    if out_spec and filename_prefix:
-        nid = str(out_spec["node_id"])
-        inp = out_spec["input_name"]
-        if nid not in api_prompt:
-            raise ValueError(f"Output node ID '{nid}' not found in workflow.")
-        api_prompt[nid]["inputs"][inp] = filename_prefix
+    outputs_map = preset.get("outputs_map")
+    if isinstance(outputs_map, dict) and outputs_map and filename_prefix:
+        for role, spec in outputs_map.items():
+            if not isinstance(spec, dict):
+                continue
+            nid = str(spec.get("node_id", ""))
+            inp = spec.get("input_name", "filename_prefix")
+            if nid not in api_prompt:
+                raise ValueError(f"Output node ID '{nid}' ({role}) not found in workflow.")
+            api_prompt[nid]["inputs"][inp] = f"{filename_prefix}_{role}"
+    else:
+        out_spec = preset.get("output")
+        if out_spec and filename_prefix:
+            nid = str(out_spec["node_id"])
+            inp = out_spec["input_name"]
+            if nid not in api_prompt:
+                raise ValueError(f"Output node ID '{nid}' not found in workflow.")
+            api_prompt[nid]["inputs"][inp] = filename_prefix
 
     pb = preset.get("prompt_batch")
     if isinstance(pb, dict) and pb.get("mode") == "json_keys":
@@ -760,6 +771,7 @@ def comfy_apply_task_overrides(
                     inputs[key] = _compute_seed(seed_mode, base_seed, frame_num)
 
     target_out_ids = set(str(x) for x in output_node_ids) if output_node_ids else None
+    preserve_per_node = bool(target_out_ids and len(target_out_ids) > 1)
     for nid, node in patched.items():
         if not isinstance(node, dict):
             continue
@@ -769,10 +781,13 @@ def comfy_apply_task_overrides(
             continue
         is_target = (
             (target_out_ids is not None and nid in target_out_ids)
-            or (target_out_ids is None and class_type in ("SaveImage", "SaveVideo", "VHS_VideoCombine"))
+            or (target_out_ids is None and class_type in ("SaveImage", "SaveImageAdvanced", "SaveVideo", "VHS_VideoCombine"))
         )
         if is_target and "filename_prefix" in inputs and not isinstance(inputs["filename_prefix"], list):
-            base_prefix = filename_prefix if filename_prefix else (inputs.get("filename_prefix") or "ComfyUI")
+            if preserve_per_node and inputs.get("filename_prefix"):
+                base_prefix = str(inputs["filename_prefix"])
+            else:
+                base_prefix = filename_prefix if filename_prefix else (inputs.get("filename_prefix") or "ComfyUI")
             inputs["filename_prefix"] = f"{base_prefix}{frame_suffix}"
 
     return patched
@@ -2542,6 +2557,132 @@ if bpy is not None:
     # Output Locator & Auto-Check Timer
     # -----------------------------------------------------------------------
 
+    PBR_MAP_ROLES = ("basecolor", "roughness", "ao", "height", "normal")
+
+    def _extract_pbr_maps(filepaths):
+        """Group downloaded output filepaths by PBR map role (basecolor, roughness, ao, height, normal)."""
+        maps = {}
+        for fp in filepaths or []:
+            if not fp:
+                continue
+            bn = os.path.basename(fp).lower()
+            for role in PBR_MAP_ROLES:
+                if f"_{role}_" in bn or f"_{role}." in bn or bn.startswith(f"{role}_"):
+                    if role not in maps:
+                        maps[role] = fp
+                    break
+        return maps
+
+    def _load_pbr_image(filepath, colorspace="Non-Color"):
+        """Load an image into bpy.data.images and apply the requested colorspace safely."""
+        if not filepath or not os.path.isfile(filepath):
+            return None
+        img = bpy.data.images.load(filepath, check_existing=True)
+        try:
+            img.colorspace_settings.name = colorspace
+        except Exception:
+            if colorspace != "sRGB":
+                try:
+                    img.colorspace_settings.name = "Raw"
+                except Exception:
+                    pass
+        return img
+
+    def create_or_update_pbr_material(mat_name, pbr_files):
+        """Build or update a Blender Principled BSDF material from a dict of PBR map filepaths."""
+        if not pbr_files:
+            return None
+        clean_name = (mat_name or "Tatami_PBR").strip() or "Tatami_PBR"
+        mat = bpy.data.materials.get(clean_name) or bpy.data.materials.new(name=clean_name)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nodes = nt.nodes
+        links = nt.links
+        nodes.clear()
+
+        out_node = nodes.new("ShaderNodeOutputMaterial")
+        out_node.location = (600, 0)
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (260, 0)
+        links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
+
+        tex_coord = nodes.new("ShaderNodeTexCoord")
+        tex_coord.location = (-820, 0)
+        mapping = nodes.new("ShaderNodeMapping")
+        mapping.location = (-620, 0)
+        links.new(tex_coord.outputs["UV"], mapping.inputs["Vector"])
+
+        def _add_tex(role, label, colorspace, y_pos):
+            fp = pbr_files.get(role)
+            img = _load_pbr_image(fp, colorspace=colorspace)
+            if img is None:
+                return None
+            tex = nodes.new("ShaderNodeTexImage")
+            tex.label = label
+            tex.name = f"PBR_{role}"
+            tex.image = img
+            tex.location = (-360, y_pos)
+            links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
+            return tex
+
+        tex_base = _add_tex("basecolor", "Base Color", "sRGB", 360)
+        tex_ao = _add_tex("ao", "Ambient Occlusion", "Non-Color", 120)
+        tex_rough = _add_tex("roughness", "Roughness", "Non-Color", -140)
+        tex_normal = _add_tex("normal", "Normal", "Non-Color", -400)
+        tex_height = _add_tex("height", "Height", "Non-Color", -660)
+
+        if tex_base and tex_ao:
+            try:
+                mix_ao = nodes.new("ShaderNodeMix")
+                mix_ao.data_type = "RGBA"
+                mix_ao.blend_type = "MULTIPLY"
+                mix_ao.inputs["Factor"].default_value = 1.0
+                mix_ao.location = (-20, 260)
+                links.new(tex_base.outputs["Color"], mix_ao.inputs[6])
+                links.new(tex_ao.outputs["Color"], mix_ao.inputs[7])
+                links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])
+            except Exception:
+                links.new(tex_base.outputs["Color"], bsdf.inputs["Base Color"])
+        elif tex_base:
+            links.new(tex_base.outputs["Color"], bsdf.inputs["Base Color"])
+
+        if tex_rough:
+            links.new(tex_rough.outputs["Color"], bsdf.inputs["Roughness"])
+
+        if tex_normal:
+            nmap = nodes.new("ShaderNodeNormalMap")
+            nmap.location = (-20, -400)
+            links.new(tex_normal.outputs["Color"], nmap.inputs["Color"])
+            links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+
+        if tex_height:
+            disp = nodes.new("ShaderNodeDisplacement")
+            disp.location = (260, -420)
+            disp.inputs["Midlevel"].default_value = 0.5
+            disp.inputs["Scale"].default_value = 0.05
+            links.new(tex_height.outputs["Color"], disp.inputs["Height"])
+            links.new(disp.outputs["Displacement"], out_node.inputs["Displacement"])
+
+        return mat
+
+    def _apply_pbr_outputs_to_layer(lyr, found_files, build_material=False):
+        """Update a PBR layer's maps, prefer basecolor for canvas preview, and optionally build material."""
+        pbr_maps = _extract_pbr_maps(found_files)
+        if pbr_maps:
+            lyr["pbr_maps"] = pbr_maps
+            bc = pbr_maps.get("basecolor")
+            if bc:
+                lyr["filepath"] = bc
+                if bc in found_files:
+                    lyr["active_variant"] = found_files.index(bc)
+        if build_material and pbr_maps:
+            mat_name = lyr.get("pbr_material_name") or lyr.get("filename_prefix") or lyr.get("name") or "Tatami_PBR"
+            mat = create_or_update_pbr_material(mat_name, pbr_maps)
+            if mat is not None:
+                lyr["pbr_material_name"] = mat.name
+                return mat
+        return None
+
     def locate_outputs_for_jobs(scene, target_job_id=None):
         """Scan pending jobs' output directories and create/update REFINE layers. Returns count of newly found files."""
         new_files_total = 0
@@ -2600,6 +2741,9 @@ if bpy is not None:
                         if not lyr.get("home_bbox_uv"):
                             lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
                     changed = True
+            if lyr is not None and (job.get("is_pbr_material") or lyr.get("is_pbr_material")):
+                lyr["is_pbr_material"] = True
+                _apply_pbr_outputs_to_layer(lyr, found, build_material=len(found) >= 2)
 
         if changed:
             _save_state_to_scene(scene)
@@ -3113,6 +3257,7 @@ if bpy is not None:
                             pending_confirm=True,
                             refine_stage="REVIEW",
                             home_bbox_uv=job.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]),
+                            is_pbr_material=bool(job.get("is_pbr_material", False)),
                         )
                         STATE.layers.append(lyr)
                         STATE.active_layer_idx = len(STATE.layers) - 1
@@ -3126,12 +3271,24 @@ if bpy is not None:
                             lyr["refine_stage"] = "REVIEW"
                             if not lyr.get("home_bbox_uv"):
                                 lyr["home_bbox_uv"] = list(lyr.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
+                    if job.get("is_pbr_material") or lyr.get("is_pbr_material"):
+                        lyr["is_pbr_material"] = True
+                        _apply_pbr_outputs_to_layer(lyr, found, build_material=False)
                     graph_changed = True
             elif etype == "done":
                 job["progress"] = 1.0
                 job["status_text"] = "Done"
                 job["is_active_direct"] = False
-                STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
+                lid = job.get("layer_id", "")
+                _idx, lyr = STATE.get_layer_by_id(lid) if lid else (-1, None)
+                if lyr is not None and (job.get("is_pbr_material") or lyr.get("is_pbr_material")):
+                    mat = _apply_pbr_outputs_to_layer(lyr, job.get("found_files", []), build_material=True)
+                    if mat is not None:
+                        STATE.status_msg = f"PBR Material '{mat.name}' created ({len(lyr.get('pbr_maps', {}))} maps)"
+                    else:
+                        STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
+                else:
+                    STATE.status_msg = f"{job.get('filename_prefix', 'Comfy')}: Done ({len(job.get('found_files', []))} output(s))"
                 graph_changed = True
             elif etype == "cancelled":
                 job["status_text"] = "Cancelled"
@@ -5237,19 +5394,50 @@ if bpy is not None:
             self.report({"INFO"} if ok else {"ERROR"}, f"ComfyUI ({self.server_url}): {msg}")
             return {"FINISHED"}
 
+    class DUMB_IR_OT_create_pbr_material(bpy.types.Operator):
+        bl_idname = "dumb_ir.create_pbr_material"
+        bl_label = "Build / Assign PBR Material"
+        bl_description = "Build a Blender Principled BSDF material from the layer's PBR maps and optionally assign it to the active object"
+
+        assign_to_active: bpy.props.BoolProperty(default=False)
+
+        def execute(self, context):
+            act = STATE.get_active_layer()
+            if act is None:
+                self.report({"ERROR"}, "No active layer.")
+                return {"CANCELLED"}
+            pbr_maps = act.get("pbr_maps") or _extract_pbr_maps(act.get("variants") or [])
+            if not pbr_maps:
+                self.report({"ERROR"}, "No PBR maps found on the active layer.")
+                return {"CANCELLED"}
+            mat_name = act.get("pbr_material_name") or act.get("filename_prefix") or act.get("name") or "Tatami_PBR"
+            mat = create_or_update_pbr_material(mat_name, pbr_maps)
+            if mat is None:
+                self.report({"ERROR"}, "Failed to create PBR material.")
+                return {"CANCELLED"}
+            act["pbr_material_name"] = mat.name
+            act["pbr_maps"] = pbr_maps
+            if self.assign_to_active:
+                obj = getattr(context, "active_object", None)
+                if obj is not None and hasattr(obj, "data") and hasattr(obj.data, "materials"):
+                    if len(obj.data.materials) == 0:
+                        obj.data.materials.append(mat)
+                    else:
+                        obj.active_material = mat
+                    self.report({"INFO"}, f"Assigned '{mat.name}' to '{obj.name}' ({len(pbr_maps)} maps)")
+                else:
+                    self.report({"INFO"}, f"Built material '{mat.name}' (select a mesh object to assign)")
+            else:
+                self.report({"INFO"}, f"Built material '{mat.name}' ({len(pbr_maps)} maps)")
+            _save_state_to_scene(context.scene)
+            return {"FINISHED"}
+
     class DUMB_IR_OT_submit_refine(bpy.types.Operator):
         bl_idname = "dumb_ir.submit_refine"
         bl_label = "Refine Active Frame"
         bl_description = "Crop the active Refine Frame and send to ComfyUI (Direct Server or Deadline Farm)"
 
         def execute(self, context):
-            if not STATE.has_canvas():
-                self.report({"ERROR"}, "Open a base image first.")
-                return {"CANCELLED"}
-            act = STATE.get_active_layer()
-            if not _is_refine_frame(act):
-                self.report({"ERROR"}, "Select an empty Refine Frame layer first (draw one with B).")
-                return {"CANCELLED"}
             ir_p = getattr(context.scene, "dumb_ir", None)
             if ir_p is None:
                 return {"CANCELLED"}
@@ -5261,6 +5449,18 @@ if bpy is not None:
             if not preset:
                 self.report({"ERROR"}, "No valid ComfyUI preset selected.")
                 return {"CANCELLED"}
+
+            needs_source_image = bool(preset.get("source_image"))
+            act = STATE.get_active_layer()
+            has_frame = _is_refine_frame(act)
+            is_base_selected = bool(act is not None and act.get("kind") == "BASE")
+            if needs_source_image:
+                if not STATE.has_canvas():
+                    self.report({"ERROR"}, "Open a base image first.")
+                    return {"CANCELLED"}
+                if not has_frame and not is_base_selected:
+                    self.report({"ERROR"}, "Select the Background layer or an empty Refine Frame layer first.")
+                    return {"CANCELLED"}
 
             backend = ir_p.submit_backend
             comfy_url = ir_p.comfy_url
@@ -5300,10 +5500,15 @@ if bpy is not None:
                 self.report({"ERROR"}, f"Cannot access Output Folder '{out_dir}': {exc}")
                 return {"CANCELLED"}
 
-            bbox_uv = list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
-            px0, py0, px1, py1 = uv_to_pixel_bbox(bbox_uv, STATE.canvas_w, STATE.canvas_h)
+            if has_frame and STATE.has_canvas():
+                bbox_uv = list(act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]))
+                px0, py0, px1, py1 = uv_to_pixel_bbox(bbox_uv, STATE.canvas_w, STATE.canvas_h)
+            else:
+                bbox_uv = [0.0, 0.0, 1.0, 1.0]
+                px0, py0, px1, py1 = 0, 0, max(1, STATE.canvas_w or 1024), max(1, STATE.canvas_h or 1024)
             stamp = datetime.datetime.now().strftime("%H%M%S")
             prefix = (ir_p.submit_filename_prefix or f"refine_{stamp}").strip()
+            is_pbr = bool(preset.get("is_pbr_material"))
 
             try:
                 with open(preset["workflow_path"], "r", encoding="utf-8") as f:
@@ -5314,22 +5519,35 @@ if bpy is not None:
                     for s in (preset.get("seeds") or [])
                     if s.get("node_id") and s.get("input_name")
                 ]
+                outputs_map = preset.get("outputs_map") or {}
                 out_spec = preset.get("output") or {}
-                out_node_ids = [str(out_spec["node_id"])] if out_spec.get("node_id") else None
+                if isinstance(outputs_map, dict) and outputs_map:
+                    out_node_ids = [
+                        str(v["node_id"])
+                        for v in outputs_map.values()
+                        if isinstance(v, dict) and v.get("node_id")
+                    ] or None
+                else:
+                    out_node_ids = [str(out_spec["node_id"])] if out_spec.get("node_id") else None
 
-                max_flat_idx = max(0, STATE.active_layer_idx - 1)
-                canvas_arr = flatten_canvas_rgba(STATE, context.scene, max_layer_index=max_flat_idx)
-                crop_arr = canvas_arr[py0:py1, px0:px1, :]
+                crop_arr = None
+                if needs_source_image:
+                    max_flat_idx = STATE.active_layer_idx if is_base_selected else max(0, STATE.active_layer_idx - 1)
+                    canvas_arr = flatten_canvas_rgba(STATE, context.scene, max_layer_index=max_flat_idx)
+                    crop_arr = canvas_arr[py0:py1, px0:px1, :]
 
                 def _lock_active_frame():
+                    if not has_frame or act is None:
+                        return
                     act["home_bbox_uv"] = list(bbox_uv)
                     act["refine_stage"] = "GENERATING"
                     act["feather"] = feather
                     act["prompt"] = prompt_text
                     act["filename_prefix"] = prefix
                     act["output_dir"] = out_dir
+                    act["is_pbr_material"] = is_pbr
                     if act.get("name", "").startswith("Refine Frame"):
-                        short_p = (prompt_text or "Refine").strip()
+                        short_p = (prompt_text or ("PBR Material" if is_pbr else "Refine")).strip()
                         if len(short_p) > 22:
                             short_p = short_p[:19] + "..."
                         act["name"] = f"Refine: {short_p}"
@@ -5341,10 +5559,13 @@ if bpy is not None:
                         return {"CANCELLED"}
 
                     tmp_dir = tempfile.mkdtemp(prefix="ir_direct_")
-                    crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
-                    _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
-
-                    staged_images = [crop_png]
+                    staged_images = []
+                    crop_name = ""
+                    if crop_arr is not None:
+                        crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
+                        _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
+                        staged_images.append(crop_png)
+                        crop_name = os.path.basename(crop_png)
                     ref_filenames = []
                     if ref_image_path and ref_image_path.strip():
                         abs_ref = os.path.normpath(bpy.path.abspath(ref_image_path))
@@ -5362,7 +5583,7 @@ if bpy is not None:
                         wf_data=wf_data,
                         preset=preset,
                         prompt_text=prompt_text,
-                        source_image_filename=os.path.basename(crop_png),
+                        source_image_filename=crop_name,
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
@@ -5388,9 +5609,10 @@ if bpy is not None:
                         "prompt": prompt_text,
                         "expected_count": direct_outputs,
                         "submitted_at": time.time(),
-                        "layer_id": act["id"],
+                        "layer_id": act["id"] if (has_frame and act is not None) else "",
                         "found_files": [],
                         "is_active_direct": True,
+                        "is_pbr_material": is_pbr,
                         "status_text": "Queued...",
                         "progress": 0.0,
                     }
@@ -5431,10 +5653,13 @@ if bpy is not None:
                     return {"CANCELLED"}
 
                 with tempfile.TemporaryDirectory(prefix="ir_comfy_") as tmp_dir:
-                    crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
-                    _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
-
-                    staged_images = [crop_png]
+                    staged_images = []
+                    crop_name = ""
+                    if crop_arr is not None:
+                        crop_png = os.path.join(tmp_dir, f"pic1_{prefix}.png")
+                        _save_numpy_rgba_to_png(crop_arr, crop_png, scene=context.scene)
+                        staged_images.append(crop_png)
+                        crop_name = os.path.basename(crop_png)
                     ref_filenames = []
                     if ref_image_path and ref_image_path.strip():
                         abs_ref = os.path.normpath(bpy.path.abspath(ref_image_path))
@@ -5453,7 +5678,7 @@ if bpy is not None:
                         wf_data=wf_data,
                         preset=preset,
                         prompt_text=prompt_text,
-                        source_image_filename=os.path.basename(crop_png),
+                        source_image_filename=crop_name,
                         ref_image_filenames=ref_filenames,
                         filename_prefix=prefix,
                         extra_param_values={
@@ -5486,7 +5711,7 @@ if bpy is not None:
                         f.write(f"Pool={deadline_pool}\n")
                         f.write(f"OutputDirectory0={out_dir}\n")
 
-                    out_node_ids_str = str(out_spec.get("node_id", "")) if out_spec.get("node_id") else ""
+                    out_node_ids_str = ",".join(out_node_ids) if out_node_ids else (str(out_spec.get("node_id", "")) if out_spec.get("node_id") else "")
                     with open(plugin_info_path, "w", encoding="utf-8") as f:
                         f.write("WorkflowFile=workflow_api.json\n")
                         f.write(f"OutputDirectory={out_dir}\n")
@@ -6606,6 +6831,23 @@ if bpy is not None:
                 crow.operator("dumb_ir.layer_action", text="Confirm Best", icon="CHECKMARK").action = "CONFIRM"
                 crow.operator("dumb_ir.layer_action", text="Discard", icon="X").action = "DISCARD"
 
+            pbr_maps = act.get("pbr_maps") or _extract_pbr_maps(act.get("variants") or [])
+            if pbr_maps or act.get("is_pbr_material"):
+                mbox = layout.box()
+                mname = act.get("pbr_material_name") or ""
+                if mname and mname in bpy.data.materials:
+                    mbox.label(text=f"PBR Material: {mname} ({len(pbr_maps)} maps)", icon="MATERIAL")
+                elif pbr_maps:
+                    mbox.label(text=f"PBR Maps Ready ({len(pbr_maps)})", icon="MATERIAL")
+                else:
+                    mbox.label(text="PBR Material (waiting for maps...)", icon="MATERIAL")
+                if pbr_maps:
+                    mrow = mbox.row(align=True)
+                    op_b = mrow.operator("dumb_ir.create_pbr_material", text="Build Material", icon="NODE_MATERIAL")
+                    op_b.assign_to_active = False
+                    op_a = mrow.operator("dumb_ir.create_pbr_material", text="Assign Active", icon="MATERIAL_DATA")
+                    op_a.assign_to_active = True
+
             box = layout.box()
             if act.get("kind") != "BASE":
                 if _is_layer_transform_locked(act) and act.get("kind") == "REFINE":
@@ -6812,30 +7054,51 @@ if bpy is not None:
                 return
 
             _refresh_preset_cache()
+            preset_obj = _PRESET_OBJECTS.get(ir_p.submit_preset)
+            needs_source = bool(preset_obj.get("source_image")) if preset_obj else True
+            is_pbr_preset = bool(preset_obj and preset_obj.get("is_pbr_material"))
             act = STATE.get_active_layer()
             is_frame = _is_refine_frame(act)
+            is_base = bool(act is not None and act.get("kind") == "BASE")
 
             fbox = layout.box()
-            if is_frame and STATE.has_canvas():
-                px0, py0, px1, py1 = uv_to_pixel_bbox(
-                    act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h
-                )
-                cw, ch = px1 - px0, py1 - py0
+            if not needs_source:
+                fbox.label(text="Text-to-Material: no Refine Frame required", icon="MATERIAL")
+            elif (is_frame or is_base) and STATE.has_canvas():
+                if is_frame:
+                    px0, py0, px1, py1 = uv_to_pixel_bbox(
+                        act.get("bbox_uv", [0.0, 0.0, 1.0, 1.0]), STATE.canvas_w, STATE.canvas_h
+                    )
+                    cw, ch = px1 - px0, py1 - py0
+                    lbl_prefix = act.get("name", "Frame")
+                else:
+                    cw, ch = STATE.canvas_w, STATE.canvas_h
+                    lbl_prefix = "Full Image"
                 eff_mp = crop_megapixels(cw, ch) if ir_p.submit_match_crop_size else ir_p.submit_megapixels
                 out_dims = compute_output_dimensions(cw, ch, eff_mp)
-                info = f"{act.get('name', 'Frame')}: {cw}x{ch} px"
+                info = f"{lbl_prefix}: {cw}x{ch} px"
                 if out_dims:
                     info += f" -> {out_dims[0]}x{out_dims[1]}"
                 fbox.label(text=info, icon="IMAGE_PLANE")
             elif act is not None and act.get("refine_stage") in ("GENERATING", "REVIEW"):
                 fbox.label(text=f"{act.get('name', 'Refine')}: Locked ({act.get('refine_stage').title()})", icon="LOCKED")
             else:
-                fbox.label(text="Draw a Refine Frame (B) or select one in Layers", icon="SELECT_SET")
+                fbox.label(text="Draw a Refine Frame (B) or select Background", icon="SELECT_SET")
 
             col = layout.column(align=True)
             col.scale_y = 1.35
-            col.enabled = bool(STATE.has_canvas() and is_frame)
-            col.operator("dumb_ir.submit_refine", text="Refine Active Frame", icon="SHADERFX")
+            col.enabled = bool((STATE.has_canvas() and (is_frame or is_base)) or (preset_obj and not needs_source))
+            if is_pbr_preset and (not needs_source or (is_base and not is_frame)):
+                btn_text = "Generate Material"
+            elif is_base and not is_frame:
+                btn_text = "Refine Image"
+            else:
+                btn_text = "Refine Active Frame"
+            col.operator(
+                "dumb_ir.submit_refine",
+                text=btn_text,
+                icon="MATERIAL" if is_pbr_preset else "SHADERFX",
+            )
 
             layout.prop(ir_p, "submit_preset", text="Workflow")
 
@@ -7528,6 +7791,7 @@ if bpy is not None:
         DUMB_IR_OT_pick_job_output,
         DUMB_IR_OT_refresh_pools,
         DUMB_IR_OT_test_comfy_server,
+        DUMB_IR_OT_create_pbr_material,
         DUMB_IR_OT_submit_refine,
         DUMB_IR_PT_layers,
         DUMB_IR_PT_transform,

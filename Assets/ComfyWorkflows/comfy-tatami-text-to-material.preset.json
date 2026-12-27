@@ -1,0 +1,36 @@
+{
+  "name": "Tatami Text to Material (PBR)",
+  "description": "Generate tileable PBR material maps (BaseColor, Roughness, AO, Height, Normal) from a text prompt, and build a Blender PBR material.",
+  "workflow": "comfy-tatami-text-to-material.json",
+  "is_pbr_material": true,
+  "prompt": {
+    "node_id": "115",
+    "input_name": "prompt"
+  },
+  "output": {
+    "node_id": "69",
+    "input_name": "filename_prefix"
+  },
+  "outputs_map": {
+    "basecolor": { "node_id": "69", "input_name": "filename_prefix" },
+    "roughness": { "node_id": "66", "input_name": "filename_prefix" },
+    "ao":        { "node_id": "79", "input_name": "filename_prefix" },
+    "height":    { "node_id": "82", "input_name": "filename_prefix" },
+    "normal":    { "node_id": "91", "input_name": "filename_prefix" }
+  },
+  "seeds": [
+    { "node_id": "117", "input_name": "seed" }
+  ],
+  "extra_params": [
+    {
+      "key": "steps",
+      "node_id": "117",
+      "input_name": "steps"
+    },
+    {
+      "key": "cfg",
+      "node_id": "117",
+      "input_name": "cfg"
+    }
+  ]
+}

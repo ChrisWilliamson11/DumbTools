@@ -2761,19 +2761,37 @@ if bpy is not None:
 
     PBR_MAP_ROLES = ("basecolor", "roughness", "ao", "height", "normal")
 
-    def _extract_pbr_maps(filepaths):
-        """Group downloaded output filepaths by PBR map role (basecolor, roughness, ao, height, normal)."""
-        maps = {}
+    def _extract_pbr_map_sets(filepaths):
+        """Group downloaded PBR output filepaths into per-variation {role: filepath} dicts."""
+        grouped = {}
+        role_counts = {}
         for fp in filepaths or []:
             if not fp:
                 continue
             bn = os.path.basename(fp).lower()
+            matched_role = None
             for role in PBR_MAP_ROLES:
                 if f"_{role}_" in bn or f"_{role}." in bn or bn.startswith(f"{role}_"):
-                    if role not in maps:
-                        maps[role] = fp
+                    matched_role = role
                     break
-        return maps
+            if not matched_role:
+                continue
+            m = re.search(rf"(?:^|_){re.escape(matched_role)}_(\d{{4}})(?:_|\.|$)", bn)
+            if m:
+                set_key = (0, int(m.group(1)))
+            else:
+                idx = role_counts.get(matched_role, 0)
+                role_counts[matched_role] = idx + 1
+                set_key = (1, idx)
+            bucket = grouped.setdefault(set_key, {})
+            if matched_role not in bucket:
+                bucket[matched_role] = fp
+        return [grouped[k] for k in sorted(grouped.keys())]
+
+    def _extract_pbr_maps(filepaths):
+        """Return the first PBR map set dict from filepaths."""
+        sets = _extract_pbr_map_sets(filepaths)
+        return sets[0] if sets else {}
 
     def _load_pbr_image(filepath, colorspace="Non-Color"):
         """Load an image into bpy.data.images and apply the requested colorspace safely."""
@@ -2869,23 +2887,39 @@ if bpy is not None:
         return mat
 
     def _apply_pbr_outputs_to_layer(lyr, found_files, build_material=False):
-        """Update a PBR layer's maps, prefer basecolor for canvas preview, and optionally build material."""
-        pbr_maps = _extract_pbr_maps(found_files)
-        if pbr_maps:
-            lyr["pbr_maps"] = pbr_maps
-            bc = pbr_maps.get("basecolor")
-            if bc:
-                lyr["filepath"] = bc
-                if bc in found_files:
-                    lyr["active_variant"] = found_files.index(bc)
-        if build_material and pbr_maps:
-            base_name = lyr.get("pbr_material_name") or lyr.get("filename_prefix") or lyr.get("name") or "Tatami"
-            if not base_name.lower().endswith("_pbr"):
-                base_name = f"{base_name}_PBR"
-            mat = create_or_update_pbr_material(base_name, pbr_maps)
-            if mat is not None:
-                lyr["pbr_material_name"] = mat.name
-                return mat
+        """Update a PBR layer's variation sets, preview basecolor, and optionally build all PBR materials."""
+        pbr_sets = _extract_pbr_map_sets(found_files)
+        if not pbr_sets:
+            return None
+        lyr["pbr_sets"] = pbr_sets
+        preview_variants = [
+            s.get("basecolor") or next((s[r] for r in PBR_MAP_ROLES if r in s), "")
+            for s in pbr_sets
+        ]
+        preview_variants = [p for p in preview_variants if p]
+        vi = 0
+        if preview_variants:
+            lyr["variants"] = preview_variants
+            vi = max(0, min(len(preview_variants) - 1, int(lyr.get("active_variant", 0))))
+            lyr["active_variant"] = vi
+            lyr["filepath"] = preview_variants[vi]
+            lyr["pbr_maps"] = pbr_sets[vi]
+
+        if build_material:
+            base_name = (lyr.get("filename_prefix") or lyr.get("name") or "Tatami").strip()
+            if base_name.lower().endswith("_pbr"):
+                base_name = base_name[:-4]
+            mats = []
+            for idx, mset in enumerate(pbr_sets, 1):
+                mat_name = f"{base_name}_PBR" if len(pbr_sets) == 1 else f"{base_name}_PBR_{idx:02d}"
+                mat = create_or_update_pbr_material(mat_name, mset)
+                if mat is not None:
+                    mats.append(mat)
+            if mats:
+                lyr["pbr_material_names"] = [m.name for m in mats]
+                active_mat = mats[min(vi, len(mats) - 1)]
+                lyr["pbr_material_name"] = active_mat.name
+                return active_mat
         return None
 
     def locate_outputs_for_jobs(scene, target_job_id=None):
@@ -5586,11 +5620,20 @@ if bpy is not None:
             if act is None:
                 self.report({"ERROR"}, "No active layer.")
                 return {"CANCELLED"}
-            pbr_maps = act.get("pbr_maps") or _extract_pbr_maps(act.get("variants") or [])
+            pbr_sets = act.get("pbr_sets") or []
+            vi = max(0, int(act.get("active_variant", 0)))
+            if pbr_sets and vi < len(pbr_sets):
+                pbr_maps = pbr_sets[vi]
+            else:
+                pbr_maps = act.get("pbr_maps") or _extract_pbr_maps(act.get("variants") or [])
             if not pbr_maps:
                 self.report({"ERROR"}, "No PBR maps found on the active layer.")
                 return {"CANCELLED"}
-            mat_name = act.get("pbr_material_name") or act.get("filename_prefix") or act.get("name") or "Tatami_PBR"
+            mat_names = act.get("pbr_material_names") or []
+            if mat_names and vi < len(mat_names):
+                mat_name = mat_names[vi]
+            else:
+                mat_name = act.get("pbr_material_name") or act.get("filename_prefix") or act.get("name") or "Tatami_PBR"
             mat = create_or_update_pbr_material(mat_name, pbr_maps)
             if mat is None:
                 self.report({"ERROR"}, "Failed to create PBR material.")
@@ -6926,6 +6969,12 @@ if bpy is not None:
                     vi = (int(act.get("active_variant", 0)) + delta) % len(vs)
                     act["active_variant"] = vi
                     act["filepath"] = vs[vi]
+                    pbr_sets = act.get("pbr_sets") or []
+                    if pbr_sets and vi < len(pbr_sets):
+                        act["pbr_maps"] = pbr_sets[vi]
+                    mat_names = act.get("pbr_material_names") or []
+                    if mat_names and vi < len(mat_names):
+                        act["pbr_material_name"] = mat_names[vi]
             else:
                 return {"CANCELLED"}
 
